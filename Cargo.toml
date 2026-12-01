@@ -13,7 +13,6 @@ blake3 = "1.8"
 bytemuck = { version = "1", features = ["derive"] }
 half = "2"
 chacha20poly1305 = "0.11"
-chrono = "0.4"
 clap = { version = "4.6", features = ["derive"] }
 codes-iso-3166 = { version = "0.1", features = ["part_2"] }
 country-boundaries = "1.2"
@@ -55,7 +54,7 @@ rustdct = "0.7"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 siphasher = "1"
-solar-positioning = "0.7"
+solar-positioning = "0.8"
 sysinfo = "0.40"
 toml = "1"
 transpose = "0.2"

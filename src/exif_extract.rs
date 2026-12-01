@@ -1,10 +1,9 @@
 // EXIF extraction functions that convert exif crate data to our storage format.
-// Integrates functionality from helper_exif.rs.
 // Filters out thumbnails and large binary blobs.
 use std::{collections::BTreeMap, path::Path, str::FromStr};
 
-use chrono::{NaiveDate, NaiveDateTime, NaiveTime};
 use exif::{In, Tag, Value};
+use jiff::{Timestamp, civil::DateTime as CivilDateTime, tz::Offset};
 use num_integer::gcd;
 
 use crate::{
@@ -18,7 +17,7 @@ use crate::{
 };
 
 // =============================================================================
-// Core EXIF Reading (from helper_exif.rs)
+// Core EXIF Reading
 // =============================================================================
 
 /// Read EXIF data from a file path or preloaded bytes
@@ -149,10 +148,14 @@ fn parse_exif_datetime_tag(exif: &exif::Exif, tag: Tag) -> Option<i64> {
         && let Some(first) = vec.first()
         && let Ok(dt) = exif::DateTime::from_ascii(first)
     {
-        let date = NaiveDate::from_ymd_opt(dt.year as i32, dt.month as u32, dt.day as u32)?;
-        let time = NaiveTime::from_hms_opt(dt.hour as u32, dt.minute as u32, dt.second as u32)?;
-        let naive_dt = NaiveDateTime::new(date, time);
-        return Some(naive_dt.and_utc().timestamp());
+        let year = i16::try_from(dt.year).ok()?;
+        let month = i8::try_from(dt.month).ok()?;
+        let day = i8::try_from(dt.day).ok()?;
+        let hour = i8::try_from(dt.hour).ok()?;
+        let minute = i8::try_from(dt.minute).ok()?;
+        let second = i8::try_from(dt.second).ok()?;
+        let civil_dt = CivilDateTime::new(year, month, day, hour, minute, second, 0).ok()?;
+        return Offset::UTC.to_timestamp(civil_dt).ok().map(Timestamp::as_second);
     }
     None
 }

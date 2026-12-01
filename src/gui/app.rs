@@ -16,6 +16,7 @@ use crossbeam_channel::{Receiver, Sender, unbounded};
 use eframe::egui;
 use egui_wgpu::wgpu;
 use geo::Point;
+use jiff::Timestamp;
 use notify::{Event, RecommendedWatcher, RecursiveMode, Result as NotifyResult, Watcher};
 
 use super::{
@@ -143,7 +144,7 @@ pub struct GuiApp {
     pub(super) show_dir_picker: bool,
     pub(super) dir_list: Vec<std::path::PathBuf>,
     /// Cached modification times for `dir_list`, populated alongside it in `open_dir_picker`.
-    pub(super) dir_list_mtime: Vec<Option<chrono::DateTime<chrono::Utc>>>,
+    pub(super) dir_list_mtime: Vec<Option<Timestamp>>,
     pub(super) dir_picker_selection: usize,
     pub(super) dir_picker_scroll_to_selection: bool, /* True when keyboard nav should scroll to selection */
     pub(super) subdirs: Vec<std::path::PathBuf>,     // Subdirectories in current directory
@@ -885,14 +886,8 @@ impl GuiApp {
         let modified_display = fs::metadata(path)
             .ok()
             .and_then(|meta| meta.modified().ok())
-            .map(|modified| {
-                let dt: chrono::DateTime<chrono::Utc> = modified.into();
-                if show_relative {
-                    crate::relative_time_str(&dt)
-                } else {
-                    dt.format("%Y-%m-%d %H:%M").to_string()
-                }
-            })
+            .and_then(|modified| Timestamp::try_from(modified).ok())
+            .map(|ts| crate::format_timestamp(ts, show_relative, "%Y-%m-%d %H:%M"))
             .unwrap_or_default();
 
         let display_name = path
@@ -1040,7 +1035,10 @@ impl GuiApp {
                             && let Ok(meta) = entry.metadata()
                         {
                             let size = meta.len();
-                            let modified = meta.modified().unwrap_or(std::time::UNIX_EPOCH).into();
+                            let modified = meta
+                                .modified()
+                                .ok()
+                                .map_or(Timestamp::UNIX_EPOCH, crate::system_time_to_timestamp);
 
                             if let Some(unique_file_id) = crate::fileops::get_file_key(&canonical) {
                                 if let Some(old) = existing.get(&unique_file_id) {
@@ -1767,7 +1765,12 @@ impl GuiApp {
         self.dir_list_mtime = self
             .dir_list
             .iter()
-            .map(|p| fs::metadata(p).ok().and_then(|m| m.modified().ok()).map(|t| t.into()))
+            .map(|p| {
+                fs::metadata(p)
+                    .ok()
+                    .and_then(|m| m.modified().ok())
+                    .and_then(|t| Timestamp::try_from(t).ok())
+            })
             .collect();
         self.dir_picker_selection = 0;
         self.show_dir_picker = true;
@@ -2859,14 +2862,14 @@ impl GuiApp {
         ui.label(format!("filename: {}", file.path.display()));
         ui.label(format!("unique_file_id: {:032x}", file.unique_file_id));
         ui.label(format!("size: {} bytes", file.size));
-        ui.label(format!("modified: {}", file.modified.format("%Y-%m-%d %H:%M:%S.%f")));
+        ui.label(format!("modified: {}", file.modified.strftime("%Y-%m-%d %H:%M:%S.%9f")));
         ui.label(format!(
             "exif_timestamp: {}",
             file.exif_timestamp
                 .map(|ts| {
-                    chrono::DateTime::from_timestamp(ts, 0)
-                        .map(|dt| dt.format("%Y-%m-%d %H:%M:%S").to_string())
-                        .unwrap_or_else(|| format!("{}", ts))
+                    Timestamp::from_second(ts)
+                        .map(|t| t.strftime("%Y-%m-%d %H:%M:%S").to_string())
+                        .unwrap_or_else(|_| ts.to_string())
                 })
                 .unwrap_or_else(|| "None".to_string())
         ));
@@ -2942,17 +2945,17 @@ impl GuiApp {
         // - Otherwise use file modification time
         let display_time = if use_exif_time {
             file.exif_timestamp
-                .and_then(|ts| chrono::DateTime::<chrono::Utc>::from_timestamp(ts, 0))
+                .and_then(|ts| Timestamp::from_second(ts).ok())
                 .unwrap_or(file.modified)
         } else {
             file.modified
         };
 
-        let time_str = if self.state.show_relative_times {
-            crate::relative_time_str(&display_time)
-        } else {
-            display_time.format("%Y-%m-%d %H:%M:%S").to_string()
-        };
+        let time_str = crate::format_timestamp(
+            display_time,
+            self.state.show_relative_times,
+            "%Y-%m-%d %H:%M:%S",
+        );
 
         let max_side = u32::try_from(MAX_TEXTURE_SIDE).unwrap_or(u32::MAX);
         let res_str = file

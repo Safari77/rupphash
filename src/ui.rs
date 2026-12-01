@@ -10,14 +10,13 @@ use crossterm::{
     execute,
     terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
 };
-use jiff::Timestamp;
 use ratatui::{
     prelude::*,
     widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap},
 };
 
 use crate::{
-    GroupStatus, format_relative_time,
+    GroupStatus, format_relative_time, format_timestamp,
     state::{
         AppState, InputIntent, format_path_depth, get_bit_identical_counts, get_hardlink_groups,
     },
@@ -548,22 +547,11 @@ impl TuiApp {
 
                 let size_kb = file.size / 1024;
 
-                let time_str = if self.state.show_relative_times {
-                    Timestamp::from_second(file.modified.timestamp())
-                        .ok()
-                        .and_then(|ts| {
-                            ts.checked_add(jiff::SignedDuration::from_nanos(i64::from(
-                                file.modified.timestamp_subsec_nanos(),
-                            )))
-                            .ok()
-                        })
-                        .map_or_else(
-                            || file.modified.format("%Y-%m-%d %H:%M:%S").to_string(),
-                            format_relative_time,
-                        )
-                } else {
-                    file.modified.format("%Y-%m-%d %H:%M:%S").to_string()
-                };
+                let time_str = format_timestamp(
+                    file.modified,
+                    self.state.show_relative_times,
+                    "%Y-%m-%d %H:%M:%S",
+                );
 
                 let res_str = if let Some((w, h)) = file.resolution {
                     format!("{w}x{h}")

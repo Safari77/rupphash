@@ -10,10 +10,10 @@ use std::{
 };
 
 use bytemuck::cast_slice;
-use chrono::{DateTime, Utc};
 use crossbeam_channel::{Sender, bounded};
 use geo::Point;
 use image::{DynamicImage, GenericImageView, ImageBuffer, Rgb, Rgba};
+use jiff::{Timestamp, tz::TimeZone};
 use jpeg_decoder::Decoder as Tier2Decoder;
 use libheif_rs::{ColorSpace, HeifContext, LibHeif, RgbChroma};
 use rayon::prelude::*;
@@ -29,6 +29,7 @@ use crate::{
     },
     exif_extract::{
         derive_location, extract_gps_lat_lon, format_dms_from_decimal, format_exif_value,
+        get_altitude, get_date_str, get_exif_timestamp,
     },
     exif_types::{
         ExifValue, TAG_DERIVED_PDQ_QUALITY, TAG_DERIVED_TIMESTAMP, TAG_GPS_LATITUDE,
@@ -37,10 +38,10 @@ use crate::{
     fileops,
     fileops::get_file_key,
     hamminghash::{HammingHash, MIHIndex, SparseBitSet},
-    helper_exif::{get_altitude, get_date_str, get_exif_timestamp},
     image_features::ImageFeatures,
     position, raw_exif,
     raw_exif::dms_to_decimal,
+    system_time_to_timestamp,
 };
 
 pub const RAW_EXTS: &[&str] = &[
@@ -315,9 +316,13 @@ fn get_exif_tags_from_rsraw(
             "lensmake" => {
                 (!info.lens_info.lens_make.is_empty()).then(|| info.lens_info.lens_make.clone())
             },
-            "datetime" | "datetimeoriginal" => {
-                info.datetime.as_ref().map(|dt| dt.format("%Y-%m-%d %H:%M:%S").to_string())
-            },
+            "datetime" | "datetimeoriginal" => raw_exif::get_timestamp_from_raw(raw)
+                .and_then(|ts| Timestamp::from_second(ts).ok())
+                .map(|ts| {
+                    ts.to_zoned_datetime(TimeZone::system())
+                        .strftime("%Y-%m-%d %H:%M:%S")
+                        .to_string()
+                }),
             "gpslatitude" => {
                 if has_gps {
                     let lat = dms_to_decimal(&info.gps.latitude);
@@ -1090,7 +1095,7 @@ pub struct ScanConfig {
 struct ScannedFile {
     pub path: std::path::PathBuf,
     pub size: u64,
-    pub modified: DateTime<Utc>,
+    pub modified: Timestamp,
     pub resolution: Option<(u32, u32)>,
     pub content_hash: [u8; 32],
     pub orientation: u8,
@@ -1196,7 +1201,7 @@ pub fn scan_and_group(
                 let metadata = fs::metadata(path).ok()?;
                 let size = metadata.len();
                 let mtime = metadata.modified().ok().unwrap_or(UNIX_EPOCH);
-                let mtime_utc: DateTime<Utc> = DateTime::from(mtime);
+                let mtime_utc = system_time_to_timestamp(mtime);
                 let mtime_ns =
                     u64::try_from(mtime.duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos())
                         .unwrap_or(u64::MAX);
@@ -2248,7 +2253,10 @@ pub fn scan_for_view(
 
                     let metadata = fs::metadata(path).ok()?;
                     let size = metadata.len();
-                    let modified = DateTime::from(metadata.modified().ok().unwrap_or(UNIX_EPOCH));
+                    let modified = metadata
+                        .modified()
+                        .ok()
+                        .map_or(Timestamp::UNIX_EPOCH, system_time_to_timestamp);
 
                     let mut gps_pos = None;
                     let mut exif_timestamp = None;
@@ -2559,7 +2567,7 @@ pub fn spawn_background_enrichment(
 pub struct DirEntry {
     pub path: std::path::PathBuf,
     pub size: u64,
-    pub modified: DateTime<Utc>,
+    pub modified: Timestamp,
     pub mtime_ns: u64,
     pub unique_file_id: u128,
 }
@@ -2572,7 +2580,7 @@ fn try_make_dir_entry(canonical: std::path::PathBuf, meta: fs::Metadata) -> Opti
     Some(DirEntry {
         path: canonical,
         size: meta.len(),
-        modified: mtime.into(),
+        modified: system_time_to_timestamp(mtime),
         mtime_ns,
         unique_file_id,
     })
@@ -2722,7 +2730,7 @@ mod tests {
         ScannedFile {
             path: PathBuf::from(name),
             size: 100,
-            modified: DateTime::from(UNIX_EPOCH),
+            modified: Timestamp::UNIX_EPOCH,
             resolution: Some((100, 100)),
             content_hash: [0u8; 32],
             orientation: 1,

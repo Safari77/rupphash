@@ -8,7 +8,6 @@ use std::{
     path::PathBuf,
 };
 
-use chrono::{DateTime, Utc};
 use clap::Parser;
 use geo::Point;
 #[cfg(not(target_os = "windows"))]
@@ -46,15 +45,13 @@ mod search_index;
 mod state;
 mod ui;
 
-use rupphash::{
-    exif_extract, exif_types, hamminghash, helper_exif, image_features, pdqhash, position,
-};
+use rupphash::{exif_extract, exif_types, hamminghash, image_features, pdqhash, position};
 
 #[derive(Debug, Clone)]
 pub struct FileMetadata {
     pub path: PathBuf,
     pub size: u64,
-    pub modified: DateTime<Utc>,
+    pub modified: Timestamp,
     pub pdqhash: Option<[u8; 32]>,
     pub pdq_quality: Option<u16>, // PDQ quality 0-100, None if never hashed
     pub resolution: Option<(u32, u32)>,
@@ -458,20 +455,17 @@ impl Cli {
 
 // --- CLI Helpers ---
 
-/// Convert a chrono UTC time to a relative-time string via jiff.
-/// Falls back to absolute formatting when the value is outside jiff's supported timestamp range.
+/// Convert a [`std::time::SystemTime`] to a [`jiff::Timestamp`], falling back to
+/// [`Timestamp::UNIX_EPOCH`] when out of jiff's supported range.
 #[must_use]
-pub(crate) fn relative_time_str(modified: &DateTime<Utc>) -> String {
-    Timestamp::from_second(modified.timestamp())
-        .ok()
-        .and_then(|ts| {
-            ts.checked_add(jiff::SignedDuration::from_nanos(i64::from(
-                modified.timestamp_subsec_nanos(),
-            )))
-            .ok()
-        })
-        .map(format_relative_time)
-        .unwrap_or_else(|| modified.format("%Y-%m-%d %H:%M:%S").to_string())
+pub(crate) fn system_time_to_timestamp(time: std::time::SystemTime) -> Timestamp {
+    Timestamp::try_from(time).unwrap_or(Timestamp::UNIX_EPOCH)
+}
+
+/// Format a UTC [`Timestamp`] as either a relative duration string or an absolute `strftime` string.
+#[must_use]
+pub(crate) fn format_timestamp(ts: Timestamp, relative: bool, fmt: &str) -> String {
+    if relative { format_relative_time(ts) } else { ts.strftime(fmt).to_string() }
 }
 
 #[must_use]
@@ -494,10 +488,10 @@ fn format_size(bytes: u64) -> String {
 /// Format an ignored-entry Unix epoch timestamp as UTC string, or raw integer if out of range.
 #[must_use]
 fn format_ignored_timestamp(timestamp: u64) -> String {
-    i64::try_from(timestamp)
-        .ok()
-        .and_then(|secs| chrono::DateTime::<Utc>::from_timestamp(secs, 0))
-        .map_or_else(|| timestamp.to_string(), |dt| dt.format("%Y-%m-%d %H:%M:%S UTC").to_string())
+    i64::try_from(timestamp).ok().and_then(|secs| Timestamp::from_second(secs).ok()).map_or_else(
+        || timestamp.to_string(),
+        |ts| ts.strftime("%Y-%m-%d %H:%M:%S UTC").to_string(),
+    )
 }
 
 /// Parse the text output produced by `--show-ignored` into `(content_hash, IgnoredEntry)` tuples.
@@ -564,9 +558,12 @@ fn parse_show_ignored_output(input: &str) -> Result<Vec<([u8; 32], db::IgnoredEn
             let timestamp = if let Ok(secs) = ts_str.parse::<u64>() {
                 secs
             } else {
-                let ndt = chrono::NaiveDateTime::parse_from_str(ts_str, "%Y-%m-%d %H:%M:%S UTC")
+                let dt = jiff::civil::DateTime::strptime("%Y-%m-%d %H:%M:%S UTC", ts_str)
                     .map_err(|e| format!("Line {line_no}: invalid timestamp '{ts_str}': {e}"))?;
-                u64::try_from(ndt.and_utc().timestamp()).map_err(|_| {
+                let ts = jiff::tz::Offset::UTC
+                    .to_timestamp(dt)
+                    .map_err(|e| format!("Line {line_no}: invalid timestamp '{ts_str}': {e}"))?;
+                u64::try_from(ts.as_second()).map_err(|_| {
                     format!("Line {line_no}: timestamp '{ts_str}' cannot be before Unix epoch")
                 })?
             };
@@ -619,11 +616,8 @@ fn run_interactive_cli_delete(
         let counts = get_bit_identical_counts(group);
 
         for (i, file) in group.iter().enumerate() {
-            let time_str = if show_relative_times {
-                relative_time_str(&file.modified)
-            } else {
-                file.modified.format("%Y-%m-%d %H:%M:%S").to_string()
-            };
+            let time_str =
+                format_timestamp(file.modified, show_relative_times, "%Y-%m-%d %H:%M:%S");
             let res_str =
                 file.resolution.map_or_else(|| "???x???".to_string(), |(w, h)| format!("{w}x{h}"));
             let is_identical = *counts.get(&file.content_hash).unwrap_or(&0) > 1;
@@ -1227,11 +1221,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let counts = get_bit_identical_counts(group);
 
             for file in group {
-                let time_str = if args.relative_times {
-                    relative_time_str(&file.modified)
-                } else {
-                    file.modified.format("%Y-%m-%d %H:%M:%S.%f").to_string()
-                };
+                let time_str =
+                    format_timestamp(file.modified, args.relative_times, "%Y-%m-%d %H:%M:%S.%9f");
                 let res_str =
                     file.resolution.map_or_else(|| "?".to_string(), |(w, h)| format!("{w}x{h}"));
                 let is_identical = *counts.get(&file.content_hash).unwrap_or(&0) > 1;
@@ -1281,6 +1272,22 @@ mod tests {
         assert_eq!(map.get("jpg"), Some(&0));
         assert_eq!(map.get("cr3"), Some(&1));
         assert_eq!(map.get("png"), Some(&2));
+    }
+
+    #[test]
+    fn test_format_timestamp_and_ignored_timestamp() {
+        let ts = Timestamp::new(1_736_944_200, 123_456_000).expect("valid timestamp");
+        assert_eq!(format_timestamp(ts, false, "%Y-%m-%d %H:%M:%S"), "2025-01-15 12:30:00");
+        assert_eq!(
+            format_timestamp(ts, false, "%Y-%m-%d %H:%M:%S.%9f"),
+            "2025-01-15 12:30:00.123456000"
+        );
+        assert_eq!(
+            format_timestamp(Timestamp::UNIX_EPOCH, false, "%Y-%m-%d %H:%M:%S.%9f"),
+            "1970-01-01 00:00:00.000000000"
+        );
+        assert_eq!(format_ignored_timestamp(1_736_944_200), "2025-01-15 12:30:00 UTC");
+        assert_eq!(format_ignored_timestamp(u64::MAX), u64::MAX.to_string());
     }
 
     #[test]

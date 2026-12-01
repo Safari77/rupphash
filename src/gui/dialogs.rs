@@ -1,12 +1,11 @@
 use std::{cell::RefCell, fs, path::Path};
 
 use eframe::egui;
-use jiff::Timestamp;
 use regex::RegexBuilder;
 
 use super::{app::GuiApp, image::ViewMode};
 use crate::{
-    format_relative_time,
+    format_relative_time, format_timestamp,
     position::GeoDistanceFilter,
     scanner,
     search_index::{SearchCriterion, parse_search_query},
@@ -1529,22 +1528,13 @@ pub(super) fn handle_dialogs(
                                 && app.current_dir.as_ref().and_then(|c| c.parent()).is_some();
 
                             // Use the mtime cache populated in open_dir_picker.
-                            let mod_time_str = match app.dir_list_mtime.get(idx).copied().flatten()
-                            {
-                                Some(dt) => {
-                                    if show_relative {
-                                        if let Ok(ts) = Timestamp::from_second(dt.timestamp()) {
-                                            format_relative_time(ts)
-                                        } else {
-                                            // Fallback to absolute time if mtime is out of jiff's range
-                                            dt.format("%Y-%m-%d %H:%M").to_string()
-                                        }
-                                    } else {
-                                        dt.format("%Y-%m-%d %H:%M").to_string()
-                                    }
-                                },
-                                None => String::new(),
-                            };
+                            let mod_time_str = app
+                                .dir_list_mtime
+                                .get(idx)
+                                .copied()
+                                .flatten()
+                                .map(|ts| format_timestamp(ts, show_relative, "%Y-%m-%d %H:%M"))
+                                .unwrap_or_default();
 
                             let dir_name = if is_parent {
                                 "📁 .. ".to_string()

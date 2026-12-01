@@ -148,11 +148,17 @@ pub fn get_gps_point_from_raw(raw: &RawImage) -> Option<Point<f64>> {
 }
 
 /// Get EXIF timestamp from an rsraw RawImage as Unix epoch seconds.
-/// Returns None if datetime is not available.
+/// Returns None if LibRaw did not parse a timestamp (reported as 0) or it is out of range.
 ///
 /// Thread Safety: Only reads from RawImage.
+#[must_use]
 pub fn get_timestamp_from_raw(raw: &RawImage) -> Option<i64> {
-    raw.full_info().datetime.as_ref().map(chrono::DateTime::timestamp)
+    #[allow(clippy::unnecessary_cast)]
+    let ts = raw.as_ref().other.timestamp as i64;
+    if ts == 0 {
+        return None;
+    }
+    jiff::Timestamp::from_second(ts).ok().map(jiff::Timestamp::as_second)
 }
 
 /// Map LibRaw's `sizes.flip` orientation code to a standard EXIF Orientation
@@ -280,8 +286,8 @@ fn populate_features_from_raw_info(
     }
 
     // Timestamp
-    if let Some(ref dt) = info.datetime {
-        insert_if_needed(TAG_DERIVED_TIMESTAMP, &|| ExifValue::Long64(dt.timestamp()));
+    if let Some(ts) = get_timestamp_from_raw(raw) {
+        insert_if_needed(TAG_DERIVED_TIMESTAMP, &|| ExifValue::Long64(ts));
     }
 }
 

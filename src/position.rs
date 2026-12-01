@@ -1,8 +1,7 @@
 use std::{borrow::Cow, sync::OnceLock};
 
-use chrono::Datelike;
 use geo::{Bearing, Distance, Geodesic, Point};
-use jiff::{ZonedDateTime, civil::DateTime as CivilDateTime};
+use jiff::{ZonedDateTime, civil::DateTime as CivilDateTime, tz::TimeZone};
 use rayon::prelude::*;
 use solar_positioning::{Location, RefractionCorrection, SolarPositions, delta_t};
 use tzf_rs::DefaultFinder;
@@ -96,17 +95,10 @@ pub fn sun_alt_and_azimuth(
 
     let tz_display = format!("{tz_name} ({sign}{hours:02}:{minutes:02})");
 
-    let timestamp_secs = zoned_time.timestamp().as_second();
-    let timestamp_nanos = zoned_time.timestamp().subsec_nanosecond();
+    let timestamp = zoned_time.timestamp();
+    let utc_date = timestamp.to_zoned_datetime(TimeZone::UTC).date();
 
-    let chrono_time = chrono::DateTime::from_timestamp(
-        timestamp_secs,
-        u32::try_from(timestamp_nanos).unwrap_or(0),
-    )
-    .ok_or("Invalid timestamp conversion")?
-    .with_timezone(&chrono::Utc);
-
-    let delta_t = delta_t::estimate_from_date(chrono_time.year(), chrono_time.month())
+    let delta_t = delta_t::estimate_from_civil_date(utc_date)
         .map_err(|_| "solar_positioning DeltaT estimation failed")?;
 
     let elev_meters = altitude.filter(|a| a.is_finite()).unwrap_or(0.0);
@@ -114,7 +106,7 @@ pub fn sun_alt_and_azimuth(
     let location = Location { latitude: lat, longitude: lon };
 
     let pos = SolarPositions::new()
-        .at(&chrono_time, location, elev_meters, delta_t, Some(RefractionCorrection::standard()))
+        .at(timestamp, location, elev_meters, delta_t, Some(RefractionCorrection::standard()))
         .map_err(|_| "SPA calculation failed")?;
 
     Ok((pos.elevation_angle(), pos.azimuth(), tz_display))
@@ -550,6 +542,28 @@ mod tests {
     fn exact_matches(target: (f64, f64), point: (f64, f64), min_km: f64, max_km: f64) -> bool {
         let d_km = distance(point, target) / 1000.0;
         d_km >= min_km && d_km <= max_km
+    }
+
+    #[test]
+    fn test_sun_alt_and_azimuth_solstice_and_formats() {
+        // Helsinki near summer solstice local solar noon (UTC+3 in summer, ~13:20 EEST)
+        let (alt, az, tz) =
+            sun_alt_and_azimuth("2025:06:21 13:20:00", 60.1699, 24.9384, Some(10.0), false)
+                .expect("valid Helsinki summer solstice calculation");
+        assert!(tz.starts_with("Europe/Helsinki (+03:00)"), "unexpected tz: {tz}");
+        assert!((52.5..=54.0).contains(&alt), "unexpected summer solstice elevation: {alt}");
+        assert!((175.0..=185.0).contains(&az), "unexpected solar noon azimuth: {az}");
+
+        // Same instant expressed in GPS UTC (10:20:00 UTC) must match closely
+        let (alt_utc, az_utc, tz_utc) =
+            sun_alt_and_azimuth("2025-06-21 10:20:00", 60.1699, 24.9384, Some(10.0), true)
+                .expect("valid GPS UTC calculation");
+        assert_eq!(tz_utc, "UTC (+00:00)");
+        assert!((alt - alt_utc).abs() < 1e-6);
+        assert!((az - az_utc).abs() < 1e-6);
+
+        // Out-of-bounds coordinates rejected
+        assert!(sun_alt_and_azimuth("2025-06-21 12:00:00", 95.0, 0.0, None, true).is_err());
     }
 
     #[test]

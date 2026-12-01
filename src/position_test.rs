@@ -2,7 +2,7 @@ use std::{fs::File, io::BufReader};
 
 use clap::Parser;
 use exif::Reader;
-use rupphash::{exif_extract, helper_exif, position};
+use rupphash::{exif_extract, position};
 
 /// Simple program to calculate sun position from EXIF data
 #[derive(Parser, Debug)]
@@ -50,10 +50,10 @@ fn main() {
     };
 
     let coords = exif_extract::extract_gps_lat_lon(&exif);
-    let alt = helper_exif::get_altitude(&exif);
+    let alt = exif_extract::get_altitude(&exif);
 
     // 2. Pass the gpstime flag to our date parser
-    let date_str = helper_exif::get_date_str(&exif, args.gpstime);
+    let date_str = exif_extract::get_date_str(&exif, args.gpstime);
 
     match (coords, date_str.clone()) {
         (Some((latitude, longitude)), Some(clean_date)) => {
