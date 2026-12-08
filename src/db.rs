@@ -781,7 +781,7 @@ impl AppContext {
     }
 
     #[cfg(test)]
-    fn open_for_test(db_path: &Path, master_key: [u8; 32]) -> Result<Self, DbError> {
+    pub(crate) fn open_for_test(db_path: &Path, master_key: [u8; 32]) -> Result<Self, DbError> {
         let (content_key, meta_key, cipher) = Self::derive_keys(&master_key);
         let env = Self::open_database_with_retry(db_path, 16 * 1024 * 1024)?;
         Self::ensure_tables(&env)?;

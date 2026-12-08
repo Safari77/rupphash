@@ -572,6 +572,51 @@ impl ImagePlacement {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImageLoadFailureKind {
+    /// File could not be read due to permissions (e.g. mode 600 owned by another user).
+    PermissionDenied,
+    /// File appears incomplete or mid-write (premature EOF, empty, truncated).
+    Transient,
+    /// Non-transient failure (corrupt/unsupported format, missing file, etc.).
+    Permanent,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImageLoadFailure {
+    pub kind: ImageLoadFailureKind,
+    pub message: String,
+}
+
+impl ImageLoadFailure {
+    pub(super) fn from_read_error(err: &std::io::Error) -> Self {
+        let kind = match err.kind() {
+            std::io::ErrorKind::PermissionDenied => ImageLoadFailureKind::PermissionDenied,
+            std::io::ErrorKind::UnexpectedEof
+            | std::io::ErrorKind::Interrupted
+            | std::io::ErrorKind::WouldBlock => ImageLoadFailureKind::Transient,
+            _ => ImageLoadFailureKind::Permanent,
+        };
+        Self { kind, message: format!("Failed to read file: {err}") }
+    }
+
+    pub(super) fn from_decode_error(message: String) -> Self {
+        let lower = message.to_lowercase();
+        let kind = if lower.contains("premature")
+            || lower.contains("eof")
+            || lower.contains("unexpected end")
+            || lower.contains("0 bytes")
+            || lower.contains("empty")
+            || lower.contains("truncated")
+        {
+            ImageLoadFailureKind::Transient
+        } else {
+            ImageLoadFailureKind::Permanent
+        };
+        Self { kind, message }
+    }
+}
+
 pub enum ImageLoadResult {
     Loaded(egui::ColorImage, (u32, u32), u8, [u8; 32], Option<i64>, Option<HistPalette>), /* image, resolution, orientation, content_hash, exif_timestamp, histogram+palette */
     /// Deep-colour variant of `Loaded`. `width`/`height` are the texture
@@ -595,7 +640,7 @@ pub enum ImageLoadResult {
         content_hash: [u8; 32],
         exif_timestamp: Option<i64>,
     },
-    Failed(String), // Failure with error message
+    Failed(ImageLoadFailure),
 }
 
 /// Playback state for an animated image (e.g. animated WebP)
@@ -1162,8 +1207,20 @@ pub(super) fn spawn_image_loader_pool(
                 // path underneath it both need the bytes, and a still GIF or
                 // WebP used to be read from disk twice — once here to look for
                 // an ANIM/second frame, then again to hash and decode it.
-                let prefetched: Option<Vec<u8>> =
-                    if is_webp || is_gif { std::fs::read(&path).ok() } else { None };
+                let prefetched: Option<Vec<u8>> = if is_webp || is_gif {
+                    match std::fs::read(&path) {
+                        Ok(bytes) => Some(bytes),
+                        Err(err) => {
+                            let _ = tx_clone.send((
+                                (path, g_idx, f_idx),
+                                ImageLoadResult::Failed(ImageLoadFailure::from_read_error(&err)),
+                            ));
+                            continue;
+                        },
+                    }
+                } else {
+                    None
+                };
 
                 if let Some(bytes) = prefetched.as_deref() {
                     let animated_result = if is_webp && is_animated_webp(bytes) {
@@ -1198,7 +1255,9 @@ pub(super) fn spawn_image_loader_pool(
                                     exif_timestamp,
                                 }
                             },
-                            Err(e) => ImageLoadResult::Failed(e),
+                            Err(e) => {
+                                ImageLoadResult::Failed(ImageLoadFailure::from_decode_error(e))
+                            },
                         };
                         let _ = tx_clone.send(((path, g_idx, f_idx), result));
                         continue;
@@ -1276,7 +1335,7 @@ pub(super) fn spawn_image_loader_pool(
                             },
                         }
                     },
-                    Err(err_msg) => ImageLoadResult::Failed(err_msg),
+                    Err(failure) => ImageLoadResult::Failed(failure),
                 };
                 let _ = tx_clone.send(((path, g_idx, f_idx), result));
             }
@@ -1303,13 +1362,13 @@ fn load_and_process_image_with_hash(
     hdr_config: crate::db::HdrConfig,
     caps: &DeepColorCaps,
     prefetched: Option<Vec<u8>>,
-) -> Result<ProcessedImageWithHash, String> {
+) -> Result<ProcessedImageWithHash, ImageLoadFailure> {
     // Read file once for both hashing and image processing — or reuse what the
     // caller already read, which the GIF/WebP animation probe in the worker
     // loop has in hand by the time it gets here.
     let bytes = match prefetched {
         Some(b) => b,
-        None => fs::read(path).map_err(|e| format!("Failed to read file: {}", e))?,
+        None => fs::read(path).map_err(|e| ImageLoadFailure::from_read_error(&e))?,
     };
 
     // Compute content_hash using BLAKE3
@@ -1335,7 +1394,8 @@ fn load_and_process_image_with_hash(
 
     // Process the image using existing logic
     let (img, dims, orientation) =
-        load_and_process_image_from_bytes(path, &bytes, use_thumbnails, hdr_config, caps)?;
+        load_and_process_image_from_bytes(path, &bytes, use_thumbnails, hdr_config, caps)
+            .map_err(ImageLoadFailure::from_decode_error)?;
 
     Ok((img, dims, orientation, content_hash, exif_timestamp))
 }
@@ -3910,4 +3970,122 @@ pub(super) fn render_exif(
         egui::Id::unique("exif_overlay_shield"),
         egui::Sense::click_and_drag(),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn image_load_failure_classifies_read_errors() {
+        let perm = ImageLoadFailure::from_read_error(&std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "permission denied",
+        ));
+        assert_eq!(perm.kind, ImageLoadFailureKind::PermissionDenied);
+        assert!(perm.message.contains("Failed to read file:"));
+
+        for kind in [
+            std::io::ErrorKind::UnexpectedEof,
+            std::io::ErrorKind::Interrupted,
+            std::io::ErrorKind::WouldBlock,
+        ] {
+            let transient = ImageLoadFailure::from_read_error(&std::io::Error::new(kind, "io"));
+            assert_eq!(transient.kind, ImageLoadFailureKind::Transient);
+        }
+
+        let missing = ImageLoadFailure::from_read_error(&std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "no such file",
+        ));
+        assert_eq!(missing.kind, ImageLoadFailureKind::Permanent);
+    }
+
+    #[test]
+    fn image_load_failure_classifies_decode_errors() {
+        for msg in [
+            "Premature EOF while reading JPEG",
+            "unexpected end of file",
+            "image has 0 bytes",
+            "empty input buffer",
+            "truncated stream",
+        ] {
+            let failure = ImageLoadFailure::from_decode_error(msg.to_string());
+            assert_eq!(failure.kind, ImageLoadFailureKind::Transient, "for message: {msg}");
+        }
+
+        let permanent = ImageLoadFailure::from_decode_error("Invalid JPEG header".to_string());
+        assert_eq!(permanent.kind, ImageLoadFailureKind::Permanent);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn loader_pool_reports_permission_denied_then_loads_after_chmod()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::fs::PermissionsExt;
+
+        struct RestoreModeGuard {
+            path: PathBuf,
+        }
+        impl Drop for RestoreModeGuard {
+            fn drop(&mut self) {
+                let _ =
+                    std::fs::set_permissions(&self.path, std::fs::Permissions::from_mode(0o644));
+            }
+        }
+
+        let dir = tempfile::tempdir()?;
+        let img_path = dir.path().join("sample.png");
+        let img = image::RgbImage::from_pixel(2, 2, image::Rgb([10, 20, 30]));
+        img.save(&img_path)?;
+
+        let _guard = RestoreModeGuard { path: img_path.clone() };
+        std::fs::set_permissions(&img_path, std::fs::Permissions::from_mode(0o000))?;
+
+        // Root ignores mode 000 on Unix; skip the permission assertion in that environment.
+        if std::fs::File::open(&img_path).is_ok() {
+            return Ok(());
+        }
+
+        let gui_cfg = crate::configs::GuiConfig::default();
+        let (tx, rx) = spawn_image_loader_pool(
+            false,
+            [0u8; 32],
+            crate::db::PaletteConfig::from_gui_config(&gui_cfg),
+            crate::db::HdrConfig::from_gui_config(&gui_cfg),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(DeepColorCaps::default()),
+        );
+
+        tx.send((img_path.clone(), 0, 0))?;
+        let ((resp_path, _, _), result) = rx.recv_timeout(Duration::from_secs(5))?;
+        assert_eq!(resp_path, img_path);
+        match result {
+            ImageLoadResult::Failed(failure) => {
+                assert_eq!(failure.kind, ImageLoadFailureKind::PermissionDenied);
+            },
+            _ => return Err("expected PermissionDenied failure for mode 000 file".into()),
+        }
+
+        std::fs::set_permissions(&img_path, std::fs::Permissions::from_mode(0o644))?;
+        tx.send((img_path.clone(), 0, 0))?;
+        let ((resp_path, _, _), result) = rx.recv_timeout(Duration::from_secs(5))?;
+        assert_eq!(resp_path, img_path);
+        match result {
+            ImageLoadResult::Loaded(_, dims, _, _, _, _) => {
+                assert_eq!(dims, (2, 2));
+            },
+            ImageLoadResult::LoadedDeep { resolution, .. } => {
+                assert_eq!(resolution, (2, 2));
+            },
+            ImageLoadResult::AnimatedLoaded { .. } => {
+                return Err("unexpected AnimatedLoaded for static PNG".into());
+            },
+            ImageLoadResult::Failed(failure) => {
+                return Err(format!("expected load success after chmod, got: {:?}", failure).into());
+            },
+        }
+
+        Ok(())
+    }
 }

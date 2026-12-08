@@ -28,7 +28,7 @@ use crate::{
     db::{AppContext, EnrichmentResult},
     gui::{
         APP_TITLE,
-        image::{ImageLoadResult, MAX_TEXTURE_SIDE},
+        image::{ImageLoadFailureKind, ImageLoadResult, MAX_TEXTURE_SIDE},
         slideshow::SlideshowEffectChoice,
     },
     img_debug, position,
@@ -88,6 +88,41 @@ fn truncate_to_width(
 }
 type ScanResult = (Vec<Vec<FileMetadata>>, Vec<GroupInfo>, Vec<std::path::PathBuf>);
 type GroupHashEntry = ([u8; 32], Option<[u8; 32]>);
+
+const UNREADABLE_PROBE_INTERVAL: Duration = Duration::from_secs(1);
+const TRANSIENT_RETRY_DELAY: Duration = Duration::from_millis(500);
+const MAX_TRANSIENT_RETRIES: u8 = 5;
+
+#[derive(Debug, Clone)]
+enum LoadFailureState {
+    /// Temporarily unreadable (e.g. mode 600 owned by another user).
+    /// Displays `message` while probing readability periodically whenever the
+    /// path is in the active window or currently selected.
+    Unreadable { message: String, next_probe: Instant, g_idx: usize, f_idx: usize },
+    /// Transient read/decode error (e.g. file still being written / premature EOF).
+    /// Shows the loading spinner and retries automatically after `retry_at`.
+    Transient { retry_at: Instant, g_idx: usize, f_idx: usize },
+    /// Non-transient failure (corrupt/unsupported format, missing file, GPU upload error).
+    Permanent { message: String },
+}
+
+fn should_wake_for_fs_event(res: &NotifyResult<Event>) -> bool {
+    let Ok(event) = res else { return false };
+    matches!(
+        event.kind,
+        notify::EventKind::Create(_)
+            | notify::EventKind::Remove(_)
+            | notify::EventKind::Access(notify::event::AccessKind::Close(
+                notify::event::AccessMode::Write,
+            ))
+            | notify::EventKind::Modify(_)
+    ) && !matches!(
+        event.kind,
+        notify::EventKind::Modify(notify::event::ModifyKind::Metadata(
+            notify::event::MetadataKind::AccessTime,
+        ))
+    )
+}
 
 pub struct GuiApp {
     pub(super) state: AppState,
@@ -201,6 +236,7 @@ pub struct GuiApp {
     //
     pub(super) watcher: Option<RecommendedWatcher>,
     pub(super) fs_event_rx: Option<StdReceiver<NotifyResult<Event>>>,
+    pub(super) egui_ctx: Option<egui::Context>,
     pub(super) subdirs_cache: Vec<DirCacheEntry>,
     pub(super) parent_cache: Option<DirCacheEntry>,
 
@@ -214,8 +250,8 @@ pub struct GuiApp {
     pub(super) enrichment_rx: Option<Receiver<EnrichmentResult>>,
     // View mode: Maps unique_file_id -> file_idx within the single group
     pub(super) file_index: HashMap<u128, usize>,
-    // View mode: Map of images that failed to load -> error message
-    failed_images: HashMap<PathBuf, String>,
+    // Map of images that failed to load -> typed failure/retry state
+    failed_images: HashMap<PathBuf, LoadFailureState>,
     // Animation state for animated images (e.g. animated WebP)
     pub(super) animation_cache: HashMap<PathBuf, super::image::AnimationState>,
     // View mode: Track size of failed_images to detect changes
@@ -226,8 +262,9 @@ pub struct GuiApp {
     pub(super) search_or_mode: bool,
     pub(super) search_index: crate::search_index::SearchIndex,
     pub(super) search_index_dirty: bool,
-    // View mode: Map of paths to Instant when retry is allowed
-    retry_after: HashMap<PathBuf, Instant>,
+    // Consecutive transient retry attempts per path so permanently truncated/empty
+    // files promote to Permanent after MAX_TRANSIENT_RETRIES.
+    transient_retry_counts: HashMap<PathBuf, u8>,
     // Channel to send database updates (view mode caches features without coefficients)
     pub(super) db_tx: Option<Sender<crate::db::DbUpdate>>,
     // Channel to receive file batches from background directory scan
@@ -476,6 +513,7 @@ impl GuiApp {
             cache_dirty: true,
             watcher: None,
             fs_event_rx: None,
+            egui_ctx: None,
             subdirs_cache: Vec::new(),
             parent_cache: None,
             fs_mod_files: HashSet::new(),
@@ -494,7 +532,7 @@ impl GuiApp {
             search_or_mode: false,
             search_index: crate::search_index::SearchIndex::new(),
             search_index_dirty: true,
-            retry_after: HashMap::new(),
+            transient_retry_counts: HashMap::new(),
             db_tx: None,
             dir_scan_rx: None,
             dir_total_count: None,
@@ -724,17 +762,126 @@ impl GuiApp {
     }
 
     #[inline]
-    fn enqueue_image_load(&mut self, path: &std::path::Path, g_idx: usize, f_idx: usize) {
+    fn enqueue_image_load(&mut self, path: &std::path::Path, g_idx: usize, f_idx: usize) -> bool {
+        if self.is_cached(path) || self.raw_loading.contains(path) {
+            return false;
+        }
         if self.failed_images.contains_key(path) {
-            return;
+            return false;
         }
-        if let Some(until) = self.retry_after.get(path)
-            && Instant::now() < *until
-        {
-            return;
-        }
+        self.raw_loading.insert(path.to_path_buf());
         eprintln!("[DEBUG] enqueue_image_load sending to preload: {:?}", path);
-        let _ = self.image_preload_tx.send((path.to_path_buf(), g_idx, f_idx));
+        if self.image_preload_tx.send((path.to_path_buf(), g_idx, f_idx)).is_err() {
+            self.raw_loading.remove(path);
+            return false;
+        }
+        true
+    }
+
+    fn clear_retry_state_for_path(&mut self, path: &std::path::Path) {
+        self.failed_images.remove(path);
+        self.raw_loading.remove(path);
+        self.transient_retry_counts.remove(path);
+        self.histogram_pending.remove(path);
+        self.exif_search_cache.remove(path);
+        if self.cached_exif.as_ref().is_some_and(|(p, _)| p == path) {
+            self.cached_exif = None;
+        }
+    }
+
+    fn poll_pending_retries_at<F>(
+        &mut self,
+        now: Instant,
+        mut probe_readable: F,
+    ) -> (bool, Option<Duration>)
+    where
+        F: FnMut(&std::path::Path) -> std::io::Result<()>,
+    {
+        if self.failed_images.is_empty() {
+            return (false, None);
+        }
+
+        // Only probe/retry paths in the active preload window or currently displayed,
+        // so large recursive --view-flatten trees never poll off-screen files.
+        let mut candidates: Vec<PathBuf> =
+            self.active_window.read().map(|w| w.iter().cloned().collect()).unwrap_or_default();
+        if let Some(current) = self.state.get_current_image_path()
+            && !candidates.contains(current)
+        {
+            candidates.push(current.clone());
+        }
+
+        let mut ready_to_reload: Vec<(PathBuf, usize, usize)> = Vec::new();
+        let mut next_wakeup: Option<Duration> = None;
+        let mut schedule_wakeup = |deadline: Instant| {
+            let remaining = deadline.saturating_duration_since(now);
+            next_wakeup = Some(match next_wakeup {
+                Some(prev) => prev.min(remaining),
+                None => remaining,
+            });
+        };
+
+        for path in candidates {
+            match self.failed_images.get_mut(&path) {
+                Some(LoadFailureState::Unreadable { next_probe, g_idx, f_idx, .. }) => {
+                    if now < *next_probe {
+                        schedule_wakeup(*next_probe);
+                        continue;
+                    }
+                    let (g, f) = (*g_idx, *f_idx);
+                    match probe_readable(&path) {
+                        Ok(()) => {
+                            ready_to_reload.push((path, g, f));
+                        },
+                        Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
+                            let next = now.checked_add(UNREADABLE_PROBE_INTERVAL).unwrap_or(now);
+                            *next_probe = next;
+                            schedule_wakeup(next);
+                        },
+                        Err(err) => {
+                            let message = format!("Failed to read file: {err}");
+                            self.failed_images
+                                .insert(path, LoadFailureState::Permanent { message });
+                        },
+                    }
+                },
+                Some(LoadFailureState::Transient { retry_at, g_idx, f_idx }) => {
+                    if now < *retry_at {
+                        schedule_wakeup(*retry_at);
+                    } else {
+                        ready_to_reload.push((path, *g_idx, *f_idx));
+                    }
+                },
+                Some(LoadFailureState::Permanent { .. }) | None => {},
+            }
+        }
+
+        let mut triggered_reload = false;
+        for (path, g_idx, f_idx) in ready_to_reload {
+            self.failed_images.remove(&path);
+            self.raw_loading.remove(&path);
+            self.histogram_pending.remove(&path);
+            self.exif_search_cache.remove(&path);
+            if self.cached_exif.as_ref().is_some_and(|(p, _)| p == &path) {
+                self.cached_exif = None;
+            }
+            if self.enqueue_image_load(&path, g_idx, f_idx) {
+                triggered_reload = true;
+            }
+        }
+
+        (triggered_reload, next_wakeup)
+    }
+
+    fn poll_pending_retries(&mut self, ctx: &egui::Context) {
+        let (triggered_reload, next_wakeup) = self
+            .poll_pending_retries_at(Instant::now(), |path| std::fs::File::open(path).map(|_| ()));
+        if triggered_reload {
+            ctx.request_repaint();
+        }
+        if let Some(delay) = next_wakeup {
+            ctx.request_repaint_after(delay);
+        }
     }
 
     /// Helper to batch-process files and add them to the GPS map if they have coordinates.
@@ -906,7 +1053,14 @@ impl GuiApp {
         let Some(dir) = &self.current_dir else { return };
 
         let (tx, rx) = channel();
-        match notify::recommended_watcher(tx) {
+        let repaint_ctx = self.egui_ctx.clone();
+        match notify::recommended_watcher(move |res| {
+            let should_wake = should_wake_for_fs_event(&res);
+            let _ = tx.send(res);
+            if should_wake && let Some(ref ctx) = repaint_ctx {
+                ctx.request_repaint();
+            }
+        }) {
             Ok(mut watcher) => {
                 if let Err(e) = watcher.watch(dir, RecursiveMode::NonRecursive) {
                     eprintln!("Notify watch error: {:?}", e);
@@ -941,6 +1095,9 @@ impl GuiApp {
             self.blur_textures.clear();
             self.histogram_pending.clear();
             self.raw_loading.clear();
+            self.failed_images.clear();
+            self.transient_retry_counts.clear();
+            self.cached_exif = None;
             self.exif_search_cache.clear();
             self.gps_map.clear_markers();
             if let Ok(mut w) = self.active_window.write() {
@@ -1138,8 +1295,12 @@ impl GuiApp {
         }
     }
 
-    fn clear_failed_under(&mut self, path: &std::path::Path) {
+    fn clear_failed_under(&mut self, path: &std::path::Path) -> bool {
+        let before = self.failed_images.len();
         self.failed_images.retain(|p, _| !p.starts_with(path));
+        self.raw_loading.retain(|p| !p.starts_with(path));
+        self.transient_retry_counts.retain(|p, _| !p.starts_with(path));
+        self.failed_images.len() != before
     }
 
     fn invalidate_image_cache(&mut self, path: &std::path::Path) {
@@ -1149,6 +1310,10 @@ impl GuiApp {
         self.cached_histogram.remove(path);
         self.blur_textures.clear();
         self.histogram_pending.remove(path);
+        self.exif_search_cache.remove(path);
+        if self.cached_exif.as_ref().is_some_and(|(p, _)| p == path) {
+            self.cached_exif = None;
+        }
     }
 
     fn drain_fs_summary(
@@ -1203,7 +1368,8 @@ impl GuiApp {
                 notify::event::RenameMode::Both,
             )) = event.kind
             {
-                if let (Some(_source), Some(dest)) = (event.paths.first(), event.paths.get(1)) {
+                if let (Some(source), Some(dest)) = (event.paths.first(), event.paths.get(1)) {
+                    self.clear_retry_state_for_path(source);
                     if let Some(name) = dest.file_name() {
                         let name_str = name.to_string_lossy().to_string();
                         if classify(dest) {
@@ -1214,6 +1380,7 @@ impl GuiApp {
                     }
                     self.clear_failed_under(dest);
                     self.invalidate_image_cache(dest);
+                    self.last_preload_pos = None;
                 }
                 continue;
             }
@@ -1222,7 +1389,7 @@ impl GuiApp {
             match event.kind {
                 notify::EventKind::Remove(_) => {
                     for path in &event.paths {
-                        self.failed_images.remove(path);
+                        self.clear_retry_state_for_path(path);
                         self.clear_failed_under(path);
                         self.invalidate_image_cache(path);
 
@@ -1230,11 +1397,9 @@ impl GuiApp {
                             let name_str = name.to_string_lossy().to_string();
                             if classify(path) {
                                 self.fs_rem_files.insert(name_str);
-                                self.retry_after.remove(path);
                                 self.gps_map.remove_marker(path);
                             } else {
                                 self.fs_rem_dirs.insert(name_str);
-                                self.retry_after.retain(|p, _| !p.starts_with(path));
                             }
                         }
                     }
@@ -1242,6 +1407,29 @@ impl GuiApp {
                 notify::EventKind::Modify(notify::event::ModifyKind::Metadata(
                     notify::event::MetadataKind::AccessTime,
                 )) => {},
+                // Permission/ownership/metadata changes (e.g. chmod/chown) do not emit
+                // Access(Close(Write)). Retry failed files immediately without evicting
+                // already-loaded healthy textures.
+                notify::EventKind::Modify(notify::event::ModifyKind::Metadata(_)) => {
+                    for path in &event.paths {
+                        if classify(path) {
+                            if self.failed_images.contains_key(path) {
+                                self.clear_retry_state_for_path(path);
+                                self.last_preload_pos = None;
+                            }
+                            if let Some(name) = path.file_name() {
+                                self.fs_mod_files.insert(name.to_string_lossy().to_string());
+                            }
+                        } else {
+                            if self.clear_failed_under(path) {
+                                self.last_preload_pos = None;
+                            }
+                            if let Some(name) = path.file_name() {
+                                self.fs_mod_dirs.insert(name.to_string_lossy().to_string());
+                            }
+                        }
+                    }
+                },
                 // File finished being written (inotify CLOSE_WRITE).
                 notify::EventKind::Access(notify::event::AccessKind::Close(
                     notify::event::AccessMode::Write,
@@ -1249,17 +1437,16 @@ impl GuiApp {
                     for path in &event.paths {
                         if classify(path) {
                             self.invalidate_image_cache(path);
-                            self.failed_images.remove(path);
-                            self.retry_after.remove(path);
-                            self.raw_loading.remove(path);
+                            self.clear_retry_state_for_path(path);
                             eprintln!("[DEBUG-NOTIFY] CloseWrite — loading image: {:?}", path);
                             self.enqueue_image_load(path, 0, 0);
                             if let Some(name) = path.file_name() {
                                 self.fs_mod_files.insert(name.to_string_lossy().to_string());
                             }
                         } else {
-                            self.clear_failed_under(path);
-                            self.retry_after.retain(|p, _| !p.starts_with(path));
+                            if self.clear_failed_under(path) {
+                                self.last_preload_pos = None;
+                            }
                             if let Some(name) = path.file_name() {
                                 self.fs_mod_dirs.insert(name.to_string_lossy().to_string());
                             }
@@ -1272,14 +1459,14 @@ impl GuiApp {
                             // Invalidate cache — do NOT load here, file may be incomplete.
                             // Actual reload triggered by Access(Close(Write)) above.
                             self.invalidate_image_cache(path);
-                            self.failed_images.remove(path);
-                            self.retry_after.remove(path);
+                            self.clear_retry_state_for_path(path);
                             if let Some(name) = path.file_name() {
                                 self.fs_mod_files.insert(name.to_string_lossy().to_string());
                             }
                         } else {
-                            self.clear_failed_under(path);
-                            self.retry_after.retain(|p, _| !p.starts_with(path));
+                            if self.clear_failed_under(path) {
+                                self.last_preload_pos = None;
+                            }
                             if let Some(name) = path.file_name() {
                                 self.fs_mod_dirs.insert(name.to_string_lossy().to_string());
                             }
@@ -1671,10 +1858,7 @@ impl GuiApp {
         for (path, is_current, g_idx, f_idx) in &paths_to_preload {
             if *is_current {
                 // Load EVERYTHING via the pool, not just RAW
-                if !self.is_cached(path) && !self.raw_loading.contains(path) {
-                    self.raw_loading.insert(path.clone());
-                    self.enqueue_image_load(path, *g_idx, *f_idx);
-                }
+                self.enqueue_image_load(path, *g_idx, *f_idx);
                 break;
             }
         }
@@ -1684,10 +1868,7 @@ impl GuiApp {
             if *is_current {
                 continue;
             }
-            if !self.is_cached(path) && !self.raw_loading.contains(path) {
-                self.raw_loading.insert(path.clone());
-                self.enqueue_image_load(path, *g_idx, *f_idx);
-            }
+            self.enqueue_image_load(path, *g_idx, *f_idx);
         }
 
         // Active worker tasks should still be cancelled strictly based on the active window
@@ -2082,6 +2263,9 @@ impl GuiApp {
                             let name = format!("img_{}", path.display());
                             let texture = ctx.load_texture(name, color_image, Default::default());
                             self.raw_cache.insert(path.clone(), texture);
+                            self.failed_images.remove(&path);
+                            self.transient_retry_counts.remove(&path);
+                            self.histogram_pending.remove(&path);
                         },
                         ImageLoadResult::LoadedDeep {
                             pixels,
@@ -2128,6 +2312,9 @@ impl GuiApp {
                             match uploaded {
                                 Some(gpu) => {
                                     self.gpu_cache.insert(path.clone(), gpu);
+                                    self.failed_images.remove(&path);
+                                    self.transient_retry_counts.remove(&path);
+                                    self.histogram_pending.remove(&path);
                                 },
                                 None => {
                                     eprintln!(
@@ -2136,7 +2323,9 @@ impl GuiApp {
                                     );
                                     self.failed_images.insert(
                                         path.clone(),
-                                        "GPU texture upload failed".to_string(),
+                                        LoadFailureState::Permanent {
+                                            message: "GPU texture upload failed".to_string(),
+                                        },
                                     );
                                 },
                             }
@@ -2187,29 +2376,69 @@ impl GuiApp {
                                     last_frame_time: Instant::now(),
                                 },
                             );
+                            self.failed_images.remove(&path);
+                            self.transient_retry_counts.remove(&path);
+                            self.histogram_pending.remove(&path);
                         },
-                        ImageLoadResult::Failed(err_msg) => {
-                            let lower = err_msg.to_lowercase();
-                            let is_transient = lower.contains("premature")
-                                || lower.contains("eof")
-                                || lower.contains("unexpected end")
-                                || lower.contains("0 bytes")
-                                || lower.contains("empty")
-                                || lower.contains("truncated");
-
-                            if is_transient {
-                                eprintln!(
-                                    "[DEBUG-RETRY] transient failure for {:?}: {}",
-                                    path, err_msg
-                                );
-                                self.retry_after.insert(
-                                    path.clone(),
-                                    Instant::now()
-                                        .checked_add(Duration::from_millis(500))
-                                        .unwrap_or_else(Instant::now),
-                                );
-                            } else {
-                                self.failed_images.insert(path.clone(), err_msg);
+                        ImageLoadResult::Failed(failure) => {
+                            let now = Instant::now();
+                            match failure.kind {
+                                ImageLoadFailureKind::PermissionDenied => {
+                                    eprintln!(
+                                        "[DEBUG-RETRY] unreadable file {:?}: {}",
+                                        path, failure.message
+                                    );
+                                    self.transient_retry_counts.remove(&path);
+                                    self.failed_images.insert(
+                                        path.clone(),
+                                        LoadFailureState::Unreadable {
+                                            message: failure.message,
+                                            next_probe: now
+                                                .checked_add(UNREADABLE_PROBE_INTERVAL)
+                                                .unwrap_or(now),
+                                            g_idx,
+                                            f_idx,
+                                        },
+                                    );
+                                },
+                                ImageLoadFailureKind::Transient => {
+                                    let count = self
+                                        .transient_retry_counts
+                                        .entry(path.clone())
+                                        .or_insert(0);
+                                    *count = count.saturating_add(1);
+                                    if *count <= MAX_TRANSIENT_RETRIES {
+                                        eprintln!(
+                                            "[DEBUG-RETRY] transient failure ({}/{}) for {:?}: {}",
+                                            *count, MAX_TRANSIENT_RETRIES, path, failure.message
+                                        );
+                                        self.failed_images.insert(
+                                            path.clone(),
+                                            LoadFailureState::Transient {
+                                                retry_at: now
+                                                    .checked_add(TRANSIENT_RETRY_DELAY)
+                                                    .unwrap_or(now),
+                                                g_idx,
+                                                f_idx,
+                                            },
+                                        );
+                                    } else {
+                                        self.transient_retry_counts.remove(&path);
+                                        self.failed_images.insert(
+                                            path.clone(),
+                                            LoadFailureState::Permanent {
+                                                message: failure.message,
+                                            },
+                                        );
+                                    }
+                                },
+                                ImageLoadFailureKind::Permanent => {
+                                    self.transient_retry_counts.remove(&path);
+                                    self.failed_images.insert(
+                                        path.clone(),
+                                        LoadFailureState::Permanent { message: failure.message },
+                                    );
+                                },
                             }
                         },
                     }
@@ -2301,6 +2530,7 @@ impl GuiApp {
             }
         }
         if received_any {
+            self.last_preload_pos = None;
             ctx.request_repaint();
         }
     }
@@ -2395,6 +2625,9 @@ impl GuiApp {
     }
 
     fn handle_refresh_intent(&mut self) {
+        self.failed_images.clear();
+        self.transient_retry_counts.clear();
+        self.cached_exif = None;
         if self.state.view_mode && !self.state.view_mode_flatten {
             self.refresh_dir_cache(true);
             self.cache_dirty = true;
@@ -3800,7 +4033,11 @@ impl GuiApp {
                             available_rect,
                             current_group_idx,
                         );
-                    } else if let Some(err_msg) = self.failed_images.get(&path) {
+                    } else if let Some(
+                        LoadFailureState::Unreadable { message: err_msg, .. }
+                        | LoadFailureState::Permanent { message: err_msg },
+                    ) = self.failed_images.get(&path)
+                    {
                         // 2. Failed to load - display error message
                         ui.centered_and_justified(|ui| {
                             ui.vertical_centered(|ui| {
@@ -3827,21 +4064,18 @@ impl GuiApp {
                             });
                         });
                     } else {
-                        // 3. Not in cache and not failed? It's loading.
+                        // 3. Not in cache and not failed? It's loading (or waiting on transient retry).
                         ui.centered_and_justified(|ui| {
                             ui.spinner();
                             ui.label("Loading...");
                         });
 
                         // Trigger load if missed (failsafe)
-                        if !self.raw_loading.contains(&path) {
-                            self.raw_loading.insert(path.clone());
-                            self.enqueue_image_load(
-                                &path,
-                                current_group_idx,
-                                self.state.current_file_idx,
-                            );
-                        }
+                        self.enqueue_image_load(
+                            &path,
+                            current_group_idx,
+                            self.state.current_file_idx,
+                        );
                     }
                 }
 
@@ -3911,6 +4145,9 @@ impl eframe::App for GuiApp {
         // just a reference into it.
         let ctx_owned = ui.ctx().clone();
         let ctx = &ctx_owned;
+        if self.egui_ctx.is_none() {
+            self.egui_ctx = Some(ctx_owned.clone());
+        }
         // Invalidated every frame; render_image_texture re-stashes it whenever
         // an image is actually drawn.
         self.last_image_placement = None;
@@ -3973,6 +4210,7 @@ impl eframe::App for GuiApp {
 
         self.check_reload(ctx);
         self.perform_preload(ctx);
+        self.poll_pending_retries(ctx);
 
         let intent = RefCell::new(None::<InputIntent>);
 
@@ -4135,5 +4373,448 @@ impl eframe::App for GuiApp {
         } else {
             visuals.panel_fill.to_normalized_gamma_f32()
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gui::image::ImageLoadFailure;
+
+    fn make_test_app(
+        temp_dir: &std::path::Path,
+        view_flatten: bool,
+        files: Vec<PathBuf>,
+    ) -> Result<(GuiApp, Receiver<super::super::image::ImageLoadRequest>), Box<dyn std::error::Error>>
+    {
+        let ctx = AppContext::open_for_test(&temp_dir.join("test.redb"), [7u8; 32])?;
+        let group: Vec<FileMetadata> = files
+            .into_iter()
+            .enumerate()
+            .map(|(i, path)| FileMetadata {
+                path,
+                size: 128,
+                modified: Timestamp::UNIX_EPOCH,
+                pdqhash: None,
+                pdq_quality: None,
+                resolution: None,
+                content_hash: [0u8; 32],
+                pixel_hash: None,
+                orientation: 1,
+                gps_pos: None,
+                unique_file_id: i as u128 + 1,
+                exif_timestamp: None,
+            })
+            .collect();
+
+        let mut state = AppState::new(
+            vec![group],
+            vec![GroupInfo { max_dist: 0, status: GroupStatus::None }],
+            false,
+            false,
+            "name".to_string(),
+            HashMap::new(),
+        );
+        state.view_mode = true;
+        state.view_mode_flatten = view_flatten;
+
+        let scan_config = ScanConfig {
+            paths: vec![temp_dir.to_string_lossy().to_string()],
+            rehash: false,
+            similarity: 0,
+            group_by: "name".to_string(),
+            extensions: Vec::new(),
+            ignore_same_stem: false,
+            calc_pixel_hash: false,
+        };
+
+        let mut app = GuiApp::from_parts(ctx, state, scan_config, false);
+        // Replace preload channel with a test channel so we can observe enqueued requests directly.
+        let (test_tx, test_rx) = unbounded();
+        app.image_preload_tx = test_tx;
+        Ok((app, test_rx))
+    }
+
+    #[test]
+    fn enqueue_image_load_does_not_strand_path_in_raw_loading()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let img = dir.path().join("secret.jpg");
+        let (mut app, rx) = make_test_app(dir.path(), false, vec![img.clone()])?;
+
+        let now = Instant::now();
+        app.failed_images.insert(
+            img.clone(),
+            LoadFailureState::Unreadable {
+                message: "Failed to read file: permission denied".to_string(),
+                next_probe: now + UNREADABLE_PROBE_INTERVAL,
+                g_idx: 0,
+                f_idx: 0,
+            },
+        );
+
+        assert!(!app.enqueue_image_load(&img, 0, 0));
+        assert!(
+            !app.raw_loading.contains(&img),
+            "rejected enqueue must not strand path in raw_loading"
+        );
+        assert!(rx.try_recv().is_err());
+
+        // Once failure state is cleared, enqueue succeeds and records in raw_loading.
+        app.failed_images.remove(&img);
+        assert!(app.enqueue_image_load(&img, 0, 0));
+        assert!(app.raw_loading.contains(&img));
+        let (queued_path, g_idx, f_idx) = rx.try_recv()?;
+        assert_eq!(queued_path, img);
+        assert_eq!((g_idx, f_idx), (0, 0));
+
+        // Duplicate enqueue while in-flight is suppressed.
+        assert!(!app.enqueue_image_load(&img, 0, 0));
+        assert!(rx.try_recv().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn unreadable_file_retries_automatically_in_view_and_flatten_modes()
+    -> Result<(), Box<dyn std::error::Error>> {
+        for view_flatten in [false, true] {
+            let dir = tempfile::tempdir()?;
+            let img = dir.path().join("locked.jpg");
+            let (mut app, rx) = make_test_app(dir.path(), view_flatten, vec![img.clone()])?;
+            let t0 = Instant::now();
+
+            app.failed_images.insert(
+                img.clone(),
+                LoadFailureState::Unreadable {
+                    message: "Failed to read file: Permission denied".to_string(),
+                    next_probe: t0 + UNREADABLE_PROBE_INTERVAL,
+                    g_idx: 0,
+                    f_idx: 0,
+                },
+            );
+            app.histogram_pending.insert(img.clone());
+            app.cached_exif = Some((img.clone(), Vec::new()));
+
+            // Before deadline: does not probe and schedules wakeup.
+            let mut probe_calls = 0usize;
+            let (triggered, wakeup) =
+                app.poll_pending_retries_at(t0 + Duration::from_millis(200), |_| {
+                    probe_calls += 1;
+                    Ok(())
+                });
+            assert!(!triggered);
+            assert_eq!(probe_calls, 0);
+            assert!(wakeup.is_some_and(|d| d <= UNREADABLE_PROBE_INTERVAL));
+            assert!(rx.try_recv().is_err());
+
+            // At deadline, still unreadable: stays Unreadable, advances next_probe, does not enqueue.
+            let t1 = t0 + UNREADABLE_PROBE_INTERVAL;
+            let (triggered, wakeup) = app.poll_pending_retries_at(t1, |_| {
+                probe_calls += 1;
+                Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "denied"))
+            });
+            assert!(!triggered);
+            assert_eq!(probe_calls, 1);
+            assert_eq!(wakeup, Some(UNREADABLE_PROBE_INTERVAL));
+            assert!(matches!(
+                app.failed_images.get(&img),
+                Some(LoadFailureState::Unreadable { .. })
+            ));
+            assert!(rx.try_recv().is_err());
+
+            // Next deadline, now readable: clears failure/stale caches and enqueues image load.
+            let t2 = t1 + UNREADABLE_PROBE_INTERVAL;
+            let (triggered, wakeup) = app.poll_pending_retries_at(t2, |_| {
+                probe_calls += 1;
+                Ok(())
+            });
+            assert!(triggered);
+            assert_eq!(probe_calls, 2);
+            assert!(wakeup.is_none());
+            assert!(!app.failed_images.contains_key(&img));
+            assert!(!app.histogram_pending.contains(&img));
+            assert!(app.cached_exif.is_none());
+            assert!(app.raw_loading.contains(&img));
+            let (queued_path, g_idx, f_idx) = rx.try_recv()?;
+            assert_eq!(queued_path, img);
+            assert_eq!((g_idx, f_idx), (0, 0));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn unreadable_file_off_active_window_is_not_probed_until_active()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let current_img = dir.path().join("a.jpg");
+        let far_img = dir.path().join("z.jpg");
+        let (mut app, rx) =
+            make_test_app(dir.path(), true, vec![current_img.clone(), far_img.clone()])?;
+        let t0 = Instant::now();
+
+        if let Ok(mut w) = app.active_window.write() {
+            w.insert(current_img);
+        }
+        app.failed_images.insert(
+            far_img.clone(),
+            LoadFailureState::Unreadable {
+                message: "Permission denied".to_string(),
+                next_probe: t0,
+                g_idx: 0,
+                f_idx: 1,
+            },
+        );
+
+        let mut probed = Vec::new();
+        let (triggered, wakeup) = app.poll_pending_retries_at(t0 + Duration::from_secs(5), |p| {
+            probed.push(p.to_path_buf());
+            Ok(())
+        });
+        assert!(!triggered);
+        assert!(wakeup.is_none());
+        assert!(probed.is_empty());
+
+        // Once far_img becomes active, it is probed and enqueued immediately.
+        if let Ok(mut w) = app.active_window.write() {
+            w.insert(far_img.clone());
+        }
+        let (triggered, _) = app.poll_pending_retries_at(t0 + Duration::from_secs(5), |p| {
+            probed.push(p.to_path_buf());
+            Ok(())
+        });
+        assert!(triggered);
+        assert_eq!(probed, vec![far_img.clone()]);
+        assert_eq!(rx.try_recv()?.0, far_img);
+        Ok(())
+    }
+
+    #[test]
+    fn unreadable_file_promotes_to_permanent_if_missing() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let dir = tempfile::tempdir()?;
+        let img = dir.path().join("vanished.jpg");
+        let (mut app, rx) = make_test_app(dir.path(), true, vec![img.clone()])?;
+        let t0 = Instant::now();
+
+        app.failed_images.insert(
+            img.clone(),
+            LoadFailureState::Unreadable {
+                message: "Permission denied".to_string(),
+                next_probe: t0,
+                g_idx: 0,
+                f_idx: 0,
+            },
+        );
+
+        let (triggered, wakeup) = app.poll_pending_retries_at(t0, |_| {
+            Err(std::io::Error::new(std::io::ErrorKind::NotFound, "not found"))
+        });
+        assert!(!triggered);
+        assert!(wakeup.is_none());
+        assert!(matches!(app.failed_images.get(&img), Some(LoadFailureState::Permanent { .. })));
+        assert!(rx.try_recv().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn transient_failure_retries_until_cap_then_becomes_permanent()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let img = dir.path().join("truncated.jpg");
+        let (mut app, _preload_rx) = make_test_app(dir.path(), false, vec![img.clone()])?;
+        let (res_tx, res_rx) = unbounded();
+        app.image_preload_rx = res_rx;
+        let egui_ctx = egui::Context::default();
+
+        for attempt in 1..=MAX_TRANSIENT_RETRIES {
+            res_tx.send((
+                (img.clone(), 0, 0),
+                ImageLoadResult::Failed(ImageLoadFailure {
+                    kind: ImageLoadFailureKind::Transient,
+                    message: "Premature EOF".to_string(),
+                }),
+            ))?;
+            app.poll_image_preload_results(&egui_ctx);
+            assert!(
+                matches!(app.failed_images.get(&img), Some(LoadFailureState::Transient { .. })),
+                "attempt {attempt} should schedule transient retry"
+            );
+        }
+
+        // One more failure exceeds MAX_TRANSIENT_RETRIES and promotes to Permanent.
+        res_tx.send((
+            (img.clone(), 0, 0),
+            ImageLoadResult::Failed(ImageLoadFailure {
+                kind: ImageLoadFailureKind::Transient,
+                message: "Premature EOF".to_string(),
+            }),
+        ))?;
+        app.poll_image_preload_results(&egui_ctx);
+        assert!(matches!(app.failed_images.get(&img), Some(LoadFailureState::Permanent { .. })));
+        Ok(())
+    }
+
+    #[test]
+    fn fs_metadata_event_clears_unreadable_and_resets_preload()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let locked = dir.path().join("locked.jpg");
+        let (mut app, _rx) = make_test_app(dir.path(), false, vec![locked.clone()])?;
+        let (fs_tx, fs_rx) = channel();
+        app.fs_event_rx = Some(fs_rx);
+        app.last_preload_pos = Some((0, 0));
+        app.failed_images.insert(
+            locked.clone(),
+            LoadFailureState::Unreadable {
+                message: "Permission denied".to_string(),
+                next_probe: Instant::now() + UNREADABLE_PROBE_INTERVAL,
+                g_idx: 0,
+                f_idx: 0,
+            },
+        );
+
+        let mut event = notify::Event::new(notify::EventKind::Modify(
+            notify::event::ModifyKind::Metadata(notify::event::MetadataKind::Permissions),
+        ));
+        event.paths.push(locked.clone());
+        fs_tx.send(Ok(event))?;
+
+        let egui_ctx = egui::Context::default();
+        app.check_fs_events(&egui_ctx);
+
+        assert!(!app.failed_images.contains_key(&locked));
+        assert!(app.last_preload_pos.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn should_wake_for_fs_event_filters_access_time_and_wakes_on_metadata_permissions() {
+        let perms = notify::Event::new(notify::EventKind::Modify(
+            notify::event::ModifyKind::Metadata(notify::event::MetadataKind::Permissions),
+        ));
+        assert!(should_wake_for_fs_event(&Ok(perms)));
+
+        let atime = notify::Event::new(notify::EventKind::Modify(
+            notify::event::ModifyKind::Metadata(notify::event::MetadataKind::AccessTime),
+        ));
+        assert!(!should_wake_for_fs_event(&Ok(atime)));
+
+        let close_write = notify::Event::new(notify::EventKind::Access(
+            notify::event::AccessKind::Close(notify::event::AccessMode::Write),
+        ));
+        assert!(should_wake_for_fs_event(&Ok(close_write)));
+
+        let open = notify::Event::new(notify::EventKind::Access(notify::event::AccessKind::Open(
+            notify::event::AccessMode::Read,
+        )));
+        assert!(!should_wake_for_fs_event(&Ok(open)));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn view_and_flatten_scans_include_unreadable_file_and_retry_loads_after_chmod()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::fs::PermissionsExt;
+
+        struct RestoreModeGuard {
+            path: PathBuf,
+        }
+        impl Drop for RestoreModeGuard {
+            fn drop(&mut self) {
+                let _ =
+                    std::fs::set_permissions(&self.path, std::fs::Permissions::from_mode(0o644));
+            }
+        }
+
+        let dir = tempfile::tempdir()?;
+        let sub = dir.path().join("sub");
+        std::fs::create_dir(&sub)?;
+        let img_path = sub.join("secret.png");
+        let img = image::RgbImage::from_pixel(2, 2, image::Rgb([100, 150, 200]));
+        img.save(&img_path)?;
+        let canonical_img = img_path.canonicalize()?;
+
+        let _guard = RestoreModeGuard { path: canonical_img.clone() };
+        std::fs::set_permissions(&canonical_img, std::fs::Permissions::from_mode(0o000))?;
+
+        // Root ignores mode 000 on Unix; skip when running as root.
+        if std::fs::File::open(&canonical_img).is_ok() {
+            return Ok(());
+        }
+
+        let ctx = AppContext::open_for_test(&dir.path().join("scan.redb"), [9u8; 32])?;
+
+        // 1. --view scan (spawn_background_dir_scan) includes unreadable file
+        let (view_tx, view_rx) = unbounded();
+        let (_subdirs, view_count) =
+            scanner::spawn_background_dir_scan(sub.clone(), "name".to_string(), &ctx, view_tx);
+        assert_eq!(view_count, 1);
+        let view_files: Vec<FileMetadata> = view_rx.into_iter().flatten().collect();
+        assert_eq!(view_files.len(), 1);
+        assert_eq!(view_files.first().map(|f| f.path.as_path()), Some(canonical_img.as_path()));
+
+        // 2. --view-flatten scan (spawn_background_flatten_scan) includes unreadable file
+        let (flat_tx, flat_rx) = unbounded();
+        let flat_count = scanner::spawn_background_flatten_scan(
+            &[dir.path().to_string_lossy().to_string()],
+            "name".to_string(),
+            &ctx,
+            flat_tx,
+            None,
+        );
+        assert_eq!(flat_count, 1);
+        let flat_files: Vec<FileMetadata> = flat_rx.into_iter().flatten().collect();
+        assert_eq!(flat_files.len(), 1);
+        assert_eq!(flat_files.first().map(|f| f.path.as_path()), Some(canonical_img.as_path()));
+
+        // 3. End-to-end retry with real File::open probe + real image loader pool
+        let (mut app, _dummy_rx) = make_test_app(dir.path(), true, vec![canonical_img.clone()])?;
+        let gui_cfg = crate::configs::GuiConfig::default();
+        let (loader_tx, loader_rx) = super::super::image::spawn_image_loader_pool(
+            false,
+            [0u8; 32],
+            crate::db::PaletteConfig::from_gui_config(&gui_cfg),
+            crate::db::HdrConfig::from_gui_config(&gui_cfg),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(super::super::image::DeepColorCaps::default()),
+        );
+        app.image_preload_tx = loader_tx;
+        app.image_preload_rx = loader_rx;
+        let egui_ctx = egui::Context::default();
+
+        // Initial load fails with PermissionDenied -> Unreadable state
+        assert!(app.enqueue_image_load(&canonical_img, 0, 0));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while app.failed_images.is_empty() && Instant::now() < deadline {
+            app.poll_image_preload_results(&egui_ctx);
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(matches!(
+            app.failed_images.get(&canonical_img),
+            Some(LoadFailureState::Unreadable { .. })
+        ));
+
+        // Probe while still 000 keeps it Unreadable
+        let probe_time = Instant::now() + UNREADABLE_PROBE_INTERVAL + Duration::from_millis(10);
+        let (triggered, wakeup) =
+            app.poll_pending_retries_at(probe_time, |p| std::fs::File::open(p).map(|_| ()));
+        assert!(!triggered);
+        assert_eq!(wakeup, Some(UNREADABLE_PROBE_INTERVAL));
+
+        // Make readable -> probe detects it, enqueues load, worker returns Loaded
+        std::fs::set_permissions(&canonical_img, std::fs::Permissions::from_mode(0o644))?;
+        let next_probe_time = probe_time + UNREADABLE_PROBE_INTERVAL + Duration::from_millis(10);
+        let (triggered, _) =
+            app.poll_pending_retries_at(next_probe_time, |p| std::fs::File::open(p).map(|_| ()));
+        assert!(triggered);
+        assert!(!app.failed_images.contains_key(&canonical_img));
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !app.is_cached(&canonical_img) && Instant::now() < deadline {
+            app.poll_image_preload_results(&egui_ctx);
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(app.is_cached(&canonical_img), "image should load automatically once readable");
+        Ok(())
     }
 }
