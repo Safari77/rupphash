@@ -274,6 +274,7 @@ fn filter_and_register_groups(
 #[derive(Parser, Debug)]
 #[command(author, version, about = "Finds visually similar images.", long_about = None)]
 struct Cli {
+    /// Image file or directory path(s) to scan or browse
     #[arg(required_unless_present = "show_build_info")]
     #[arg(required_unless_present = "show_exif_tags")]
     #[arg(required_unless_present = "prune")]
@@ -282,45 +283,55 @@ struct Cli {
     #[arg(required_unless_present = "unignore")]
     paths: Vec<String>,
 
+    /// Force recalculation of hashes and metadata, ignoring cached database entries
     #[arg(long)]
     rehash: bool,
+
+    /// Scan and update the hash cache, then exit without listing duplicates or launching a UI
     #[arg(long)]
     rehash_only: bool,
-    /// Similarity threshold (default: 40 for PDQ hash)
+
+    /// Maximum PDQ Hamming distance for similarity matching (0-256, default: 40)
     #[arg(long)]
     similarity: Option<u32>,
-    /// Calculate hash of raw pixel data to find content-identical files (e.g. PNG vs JPG)
+
+    /// Hash 16-bit normalized raw pixel data to find pixel-identical files across formats (e.g. PNG vs JPG)
     #[arg(long)]
     pixel_hash: bool,
 
-    /// Sort order with --view: name, name-desc, name-natural, name-natural-desc, date, date-desc, size, size-desc, random, exif-date, exif-date-desc, location
+    /// Sort order for view mode and duplicate groups: name, name-desc, name-natural, name-natural-desc, date, date-desc, size, size-desc, random, exif-date, exif-date-desc, location
     #[arg(long, default_value = "name")]
     sort: String,
 
+    /// Launch the terminal UI (ratatui) instead of CLI output (or GUI in view mode)
     #[arg(long)]
     use_tui: bool,
 
+    /// Launch the desktop GUI (egui/wgpu) for duplicate review or image viewing
     #[arg(long)]
     use_gui: bool,
 
+    /// Interactively prompt to delete duplicate files in the CLI
     #[arg(long)]
     delete: bool,
 
+    /// Display file timestamps as relative durations (e.g. "2h ago") instead of absolute dates
     #[arg(long)]
     relative_times: bool,
 
+    /// Move deleted files to the OS trash/recycle bin instead of permanently deleting them
     #[arg(long)]
     use_trash: bool,
 
-    /// View mode: browse images without similarity checking
+    /// View mode: browse images without similarity checking (uses GUI unless --use-tui is set)
     #[arg(long)]
     view: bool,
 
-    /// View mode with recursive directory scanning (flatten all subdirectories)
+    /// View mode with recursive directory scanning (flatten all subdirectories into one list)
     #[arg(long)]
     view_flatten: bool,
 
-    /// Shuffle images randomly (implies --view)
+    /// Shuffle images randomly (implies --view and --sort random)
     #[arg(long)]
     shuffle: bool,
 
@@ -328,43 +339,43 @@ struct Cli {
     #[arg(long, value_name = "SECONDS")]
     slideshow: Option<f32>,
 
-    /// Slideshow transition effect(s) (can specify multiple separated by comma)
+    /// Slideshow transition effect(s), comma-separated (implies --view --use-gui)
     #[arg(long, value_name = "EFFECT", value_delimiter = ',')]
     slideshow_effect: Vec<gui::slideshow::SlideshowEffectChoice>,
 
-    /// Path to 3D LUT file(s) (.cube format)
+    /// Path to 3D LUT file(s) (.cube format) for GPU color grading in GUI mode
     #[arg(long = "3dlut", value_name = "FILE", num_args(1..))]
     luts3d: Vec<PathBuf>,
 
-    /// Directory to move marked files to
+    /// Target directory to move marked files into (GUI/TUI)
     #[arg(long, value_name = "DIR")]
     move_marked: Option<PathBuf>,
 
-    /// Use embedded thumbnails from RAW files instead of processing
+    /// Display embedded thumbnails from camera RAW files instead of full RAW processing (GUI)
     #[arg(long)]
     raw_thumbnails: bool,
 
-    /// Show all supported EXIF tag names for use in exif_tags configuration
+    /// Show all supported EXIF tag names for use in [gui] exif_tags configuration and exit
     #[arg(long)]
     show_exif_tags: bool,
 
-    /// Prune database entries older than SECONDS (removes stale cache)
+    /// Prune cached database entries older than SECONDS and orphaned hashes, then exit
     #[arg(long, value_name = "SECONDS")]
     prune: Option<u64>,
 
-    /// Show build info from Cargo.lock at time of building
+    /// Show Git commit, loaded native libraries, and dependency info from Cargo.lock, then exit
     #[arg(long)]
     show_build_info: bool,
 
-    /// Show all ignored files (blake3 hash, group UUID, timestamp)
+    /// Show all ignored files (keyed BLAKE3 hash, group UUID, PDQ hash, timestamp) and exit
     #[arg(long)]
     show_ignored: bool,
 
-    /// Import ignored files from --show-ignored output file (use "-" for stdin)
+    /// Import ignored files from --show-ignored output file (use "-" for stdin) and exit
     #[arg(long, value_name = "FILE")]
     import_ignored: Option<PathBuf>,
 
-    /// Remove file(s) from ignore list by filename(s), group UUID, or PDQ hash
+    /// Remove file(s) from ignore list by filename(s), group UUID, or 64-char hex PDQ hash and exit
     #[arg(long, value_name = "VALUE", num_args(1..))]
     unignore: Vec<String>,
 }

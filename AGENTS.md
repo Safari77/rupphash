@@ -13,6 +13,42 @@ Key capabilities:
 
 ---
 
+## CLI Modes & Key Options (`src/phdupes.rs`)
+
+### Duplicate Detection & Hashing
+- **Default CLI mode**: Recursively scans input paths, groups visually similar/duplicate images using PDQ (`--similarity <0..256>`, default `40`) and whole-file BLAKE3, filters ignored entries, and prints groups to stdout.
+- `--use-gui`: Launches the `egui`/`wgpu` desktop GUI for interactive duplicate review (runs scanning with progress display).
+- `--use-tui`: Launches the `ratatui` terminal UI instead of CLI output (or instead of GUI in view mode). Mutually exclusive with `--use-gui`, `--slideshow`, `--slideshow-effect`, and `--3dlut`.
+- `--delete`: Interactive CLI prompt to delete duplicate files group-by-group.
+- `--pixel-hash`: Also computes 16-bit normalized raw pixel hashes to detect pixel-identical images across different formats (e.g., PNG vs. JPEG).
+- `--rehash`: Bypasses cached `redb` entries and forces recalculation of hashes and metadata for all scanned files.
+- `--rehash-only`: Scans and populates/updates the hash cache, then exits without listing duplicates or launching a UI (combine with `--rehash` to force recomputation of already-cached files).
+
+### Image Viewer Modes
+View modes skip similarity checking and launch the GUI by default unless `--use-tui` is specified:
+- `--view`: Browse images in the target path(s) without similarity checking, with folder navigation and live filesystem watching (`notify`).
+- `--view-flatten`: Recursively scan subdirectories and flatten all discovered images into a single list.
+- `--shuffle`: Randomize image order (implies `--view` and `--sort random`).
+- `--slideshow <SECONDS>` / `--slideshow-effect <EFFECT,...>`: Automatic GUI slideshow with optional comma-separated `wgpu` transition effects (implies `--view --use-gui`).
+- `--sort <ORDER>`: Ordering for view mode and duplicate groups (`name`, `name-desc`, `name-natural`, `name-natural-desc`, `date`, `date-desc`, `size`, `size-desc`, `random`, `exif-date`, `exif-date-desc`, `location`).
+
+### File Operations & Viewer Options
+- `--use-trash`: Move deleted files to the OS trash/recycle bin (`trash`) instead of permanently deleting them (GUI, TUI, and `--delete`).
+- `--move-marked <DIR>`: Set the destination directory for moving marked files in GUI/TUI (validated to exist as a directory).
+- `--raw-thumbnails`: Use embedded preview thumbnails from camera RAW files in GUI mode instead of full RAW demosaicing.
+- `--3dlut <FILE...>`: Load one or more `.cube` 3D LUT files for GPU color grading in GUI mode.
+- `--relative-times`: Show file modification times as relative durations (e.g., `2h ago`) instead of absolute timestamps.
+
+### Ignore List & Maintenance (Standalone Modes)
+These flags do not require input paths and exit immediately after completing:
+- `--show-ignored`: Print all ignored entries (keyed BLAKE3 hash, group UUID, PDQ hash, quality, timestamp).
+- `--import-ignored <FILE>`: Import ignored entries from `--show-ignored` output (pass `-` to read from stdin).
+- `--unignore <VALUE...>`: Remove entries from the ignore list by existing filename (matched via keyed BLAKE3), group UUID, or 64-char hex PDQ hash.
+- `--prune <SECONDS>`: Remove stale file cache entries older than `SECONDS` and orphaned hash entries from the database.
+- `--show-exif-tags` / `--show-build-info`: Print supported EXIF tag names for `phdupes.conf` or embedded Git/dependency/native-library version metadata.
+
+---
+
 ## Build & Verification
 
 - **NEVER pass `--release` to `cargo` commands** (including `cargo check`, `cargo clippy`, `cargo test`, and `cargo build`) unless explicitly instructed by the user.
@@ -96,5 +132,5 @@ cargo +nightly udeps --all-targets
 
 - Keep `rustfmt.toml` formatting clean (`cargo fmt`).
 - `src/phdupes.rs` uses `jemallocator::Jemalloc` as the global allocator on non-Windows targets.
-- Note that `[profile.dev]` in `Cargo.toml` sets `opt-level = 3` and `debug = true` for usable image/hashing performance during development.
+- Note that `[profile.dev]` in `Cargo.toml` sets `opt-level = 1` and `debug = true` for usable image/hashing performance during development.
 - Long-running benchmark-style unit tests (such as `test_1_million_images_performance` in `src/hamminghash.rs`) are marked `#[ignore]`.
