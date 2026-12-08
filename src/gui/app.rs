@@ -25,6 +25,7 @@ use super::{
 };
 use crate::{
     FileMetadata, GroupInfo, GroupStatus,
+    configs::GroupSortOrder,
     db::{AppContext, EnrichmentResult},
     gui::{
         APP_TITLE,
@@ -608,7 +609,8 @@ impl GuiApp {
             use_trash,
             scan_config.group_by.clone(),
             ext_priorities,
-        );
+        )
+        .with_group_sort(scan_config.group_sort, scan_config.identical_first);
         state.is_loading = true;
 
         eprintln!(
@@ -664,6 +666,8 @@ impl GuiApp {
             rehash: false,
             similarity: 0,
             group_by: sort_order.clone(),
+            group_sort: GroupSortOrder::default(),
+            identical_first: true,
             extensions: Vec::new(),
             ignore_same_stem: false,
             calc_pixel_hash: false,
@@ -952,7 +956,11 @@ impl GuiApp {
         }
 
         let mut total_removed = 0usize;
-        for group in groups.iter_mut() {
+        let mut kept_groups = Vec::with_capacity(groups.len());
+        let mut kept_infos = Vec::with_capacity(infos.len());
+        let mut info_iter = infos.drain(..);
+        for mut group in groups.drain(..) {
+            let info = info_iter.next();
             let before = group.len();
             group.retain(|f| {
                 if f.content_hash != [0u8; 32] && self.ctx.is_ignored(&f.content_hash) {
@@ -965,17 +973,35 @@ impl GuiApp {
                     true
                 }
             });
-            total_removed = total_removed.saturating_add(before.saturating_sub(group.len()));
+            let removed = before.saturating_sub(group.len());
+            total_removed = total_removed.saturating_add(removed);
+            if group.len() >= 2 {
+                if let Some(existing_info) = info {
+                    let updated = if removed > 0 {
+                        scanner::analyze_group(
+                            &mut group,
+                            &self.state.group_by,
+                            &self.state.ext_priorities,
+                        )
+                    } else {
+                        existing_info
+                    };
+                    kept_infos.push(updated);
+                }
+                kept_groups.push(group);
+            }
         }
+        drop(info_iter);
+        *groups = kept_groups;
+        *infos = kept_infos;
 
         if total_removed > 0 {
-            let mut idx = 0usize;
-            infos.retain(|_| {
-                let keep = groups.get(idx).is_none_or(|g| g.len() >= 2);
-                idx = idx.saturating_add(1);
-                keep
-            });
-            groups.retain(|g| g.len() >= 2);
+            scanner::sort_duplicate_groups(
+                groups,
+                infos,
+                self.state.group_sort,
+                self.state.identical_first,
+            );
             eprintln!(
                 "[DEBUG-IGNORE] Filtered {} ignored files, {} groups remain",
                 total_removed,
@@ -1732,50 +1758,6 @@ impl GuiApp {
                 new_groups.len()
             );
 
-            // SORTING LOGIC: Ensure content subgroups are contiguous.
-            // We sort primarily by pixel_hash, secondarily by path.
-            // This keeps "C1" files together, "C2" together, etc.
-            // Only apply hardcoded pixel-hash sort in Duplicate Finder mode
-            if !self.state.view_mode {
-                for group in &mut new_groups {
-                    group.sort_by(|a, b| {
-                        match (a.pixel_hash, b.pixel_hash) {
-                            (Some(ha), Some(hb)) => {
-                                if ha == hb {
-                                    a.path.cmp(&b.path)
-                                } else {
-                                    ha.cmp(&hb)
-                                }
-                            },
-                            // Put files WITH pixel hash (potential content matches) before those without?
-                            // Or standard Option ordering: None < Some.
-                            // Let's use standard Ord which puts None first.
-                            // This means "Unmatched" files might appear at top/bottom,
-                            // but all "Some(hash)" will be grouped.
-                            (h1, h2) => {
-                                let ord = h1.cmp(&h2);
-                                if ord == std::cmp::Ordering::Equal {
-                                    a.path.cmp(&b.path)
-                                } else {
-                                    ord
-                                }
-                            },
-                        }
-                    });
-                }
-            }
-
-            if let Some(first_group) = new_groups.first() {
-                for (i, file) in first_group.iter().enumerate().take(5) {
-                    eprintln!(
-                        "[DEBUG-RELOAD]   new_groups[0][{}]: {:?}, orientation={}",
-                        i,
-                        file.path.file_name().unwrap_or_default(),
-                        file.orientation
-                    );
-                }
-            }
-
             // Filter out files on the ignored list (duplicate finder mode)
             self.filter_ignored_groups(&mut new_groups, &mut new_infos);
 
@@ -1811,8 +1793,8 @@ impl GuiApp {
                     group.iter().enumerate().map(|(idx, f)| (f.unique_file_id, idx)).collect();
             }
 
-            if let Some(ref sort) = self.view_mode_sort
-                && sort == "location"
+            if self.view_mode_sort.as_deref() == Some("location")
+                || (!self.state.view_mode && self.state.group_by == "location")
             {
                 // We must ingest markers first (already done by self.ingest_gps_markers)
                 self.apply_location_sort();
@@ -4575,6 +4557,8 @@ mod tests {
             rehash: false,
             similarity: 0,
             group_by: "name".to_string(),
+            group_sort: GroupSortOrder::default(),
+            identical_first: true,
             extensions: Vec::new(),
             ignore_same_stem: false,
             calc_pixel_hash: false,

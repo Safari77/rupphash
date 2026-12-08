@@ -357,6 +357,26 @@ impl TuiApp {
                 KeyCode::Char('9') => {
                     self.state.handle_input(InputIntent::ChangeSortOrder("random".to_string()));
                 },
+                KeyCode::Char('0') => {
+                    self.state.handle_input(InputIntent::ChangeSortOrder("resolution".to_string()));
+                },
+                KeyCode::Char('-') => {
+                    self.state
+                        .handle_input(InputIntent::ChangeSortOrder("resolution-desc".to_string()));
+                },
+                KeyCode::Char('g' | 'G') if !self.state.view_mode => {
+                    let next_order = self.state.group_sort.next();
+                    self.state.handle_input(InputIntent::ChangeGroupSort {
+                        order: next_order,
+                        identical_first: self.state.identical_first,
+                    });
+                },
+                KeyCode::Char('i' | 'I') if !self.state.view_mode => {
+                    self.state.handle_input(InputIntent::ChangeGroupSort {
+                        order: self.state.group_sort,
+                        identical_first: !self.state.identical_first,
+                    });
+                },
                 KeyCode::Esc | KeyCode::Char('n' | 'N') => {
                     self.state.handle_input(InputIntent::Cancel);
                 },
@@ -625,8 +645,41 @@ impl TuiApp {
 
         // 2. Sort Menu
         if self.state.show_sort_selection {
-            let text = "Select Sort Order:\n\n1. Name (A-Z)\n2. Name (Z-A)\n3. Name Natural (A-Z)\n4. Name Natural (Z-A)\n5. Date (Oldest)\n6. Date (Newest)\n7. Size (Smallest)\n8. Size (Largest)\n9. Random\n\n(Esc) Cancel";
-            render_popup(frame, "Sort Order", text, 40, 40, Color::Yellow);
+            let text = if self.state.view_mode {
+                format!(
+                    "Select Sort Order (active: {}):\n\n\
+                     1. Name (A-Z)\n\
+                     2. Name (Z-A)\n\
+                     3. Name Natural (A-Z)\n\
+                     4. Name Natural (Z-A)\n\
+                     5. Date (Oldest)\n\
+                     6. Date (Newest)\n\
+                     7. Size (Smallest)\n\
+                     8. Size (Largest)\n\
+                     9. Random\n\
+                     0. Resolution (Lowest)\n\
+                     -. Resolution (Highest)\n\n\
+                     (Esc) Cancel",
+                    self.state.group_by
+                )
+            } else {
+                let ident_label = if self.state.identical_first { "ON" } else { "OFF" };
+                format!(
+                    "Within-Group File Sort (active: {}):\n\
+                     1. Name (A-Z)           2. Name (Z-A)\n\
+                     3. Name Natural (A-Z)   4. Name Natural (Z-A)\n\
+                     5. Date (Oldest)        6. Date (Newest)\n\
+                     7. Size (Smallest)      8. Size (Largest)\n\
+                     9. Random               0. Resolution (Lowest)\n\
+                     -. Resolution (Highest)\n\n\
+                     Group Sort: {}\n\
+                     (g) Cycle group sort   (i) Identical first: {ident_label}\n\n\
+                     (Esc) Close",
+                    self.state.group_by,
+                    self.state.group_sort.label(),
+                )
+            };
+            render_popup(frame, "Sort Order", &text, 56, 52, Color::Yellow);
         }
 
         // 3. Rename Input

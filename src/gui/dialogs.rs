@@ -5,6 +5,7 @@ use regex::RegexBuilder;
 
 use super::{app::GuiApp, image::ViewMode};
 use crate::{
+    configs::GroupSortOrder,
     format_relative_time, format_timestamp,
     position::GeoDistanceFilter,
     scanner,
@@ -564,8 +565,8 @@ pub(super) fn handle_input(
             }
         }
 
-        // Sort selection is available in all view modes
-        if plain && app.state.view_mode && ctx.input(|i| i.key_pressed(egui::Key::T)) {
+        // Sort selection is available in both view mode and duplicate finder mode
+        if plain && ctx.input(|i| i.key_pressed(egui::Key::T)) {
             *intent.borrow_mut() = Some(InputIntent::ShowSortSelection);
         }
 
@@ -638,6 +639,7 @@ pub(super) fn handle_dialogs(
                 | InputIntent::ConfirmDeleteImmediate
                 | InputIntent::ConfirmMoveMarked
                 | InputIntent::ChangeSortOrder(_)
+                | InputIntent::ChangeGroupSort { .. }
                 | InputIntent::SubmitRename(_)
                 | InputIntent::RefreshDirCache
         );
@@ -817,6 +819,13 @@ pub(super) fn handle_dialogs(
             | InputIntent::DeleteImmediate
             | InputIntent::ChangeSortOrder(_) => {
                 app.state.handle_input(i);
+                rebuild_view_index(app);
+            },
+            InputIntent::ChangeGroupSort { order, identical_first } => {
+                app.scan_config.group_sort = order;
+                app.scan_config.identical_first = identical_first;
+                app.state.handle_input(InputIntent::ChangeGroupSort { order, identical_first });
+                app.group_views.clear();
                 rebuild_view_index(app);
             },
             InputIntent::NextSearchResult | InputIntent::PrevSearchResult => {
@@ -1435,67 +1444,227 @@ pub(super) fn handle_dialogs(
 
     // Sort Selection Dialog
     if app.state.show_sort_selection {
-        let mut selected_sort = None;
+        if app.state.view_mode {
+            let mut selected_sort = None;
+            let active_sort = app.state.group_by.clone();
 
-        egui::Window::new("Sort Order").collapsible(false).show(ctx, |ui| {
-            ui.label("Select sort order (or press 1-9, 0, -, L):");
-            ui.separator();
+            egui::Window::new("Sort Order").collapsible(false).show(ctx, |ui| {
+                ui.label("Select sort order (or press 1-9, 0, -, =, R, L):");
+                ui.separator();
 
-            let options = [
+                let options = [
+                    ("1. Name (A-Z)", "name", egui::Key::Num1),
+                    ("2. Name (Z-A)", "name-desc", egui::Key::Num2),
+                    ("3. Name Natural (A-Z)", "name-natural", egui::Key::Num3),
+                    ("4. Name Natural (Z-A)", "name-natural-desc", egui::Key::Num4),
+                    ("5. Date (Oldest First)", "date", egui::Key::Num5),
+                    ("6. Date (Newest First)", "date-desc", egui::Key::Num6),
+                    ("7. Size (Smallest First)", "size", egui::Key::Num7),
+                    ("8. Size (Largest First)", "size-desc", egui::Key::Num8),
+                    ("9. Random", "random", egui::Key::Num9),
+                    ("0. EXIF Date (Oldest First)", "exif-date", egui::Key::Num0),
+                    ("-. EXIF Date (Newest First)", "exif-date-desc", egui::Key::Minus),
+                    ("=. Resolution (Lowest First)", "resolution", egui::Key::Equals),
+                    ("R. Resolution (Highest First)", "resolution-desc", egui::Key::R),
+                    ("L. Location (Spatial)", "location", egui::Key::L),
+                ];
+
+                // Read all candidate keys with a single input lock (ignoring modified chords)
+                let pressed_key: Option<egui::Key> = ctx.input(|i| {
+                    if i.modifiers.ctrl || i.modifiers.alt || i.modifiers.command {
+                        return None;
+                    }
+                    options.iter().map(|(_, _, k)| *k).find(|k| i.key_pressed(*k))
+                });
+
+                for (label, value, key) in options {
+                    let is_active = active_sort == value;
+                    if ui.selectable_label(is_active, label).clicked() || pressed_key == Some(key) {
+                        selected_sort = Some(value.to_string());
+                    }
+                }
+
+                ui.separator();
+                if ui.button("Cancel (Esc)").clicked() {
+                    selected_sort = Some("CANCEL".to_string());
+                }
+            });
+
+            // Handle the selection after the UI closure to avoid borrow conflicts
+            if let Some(sort) = selected_sort {
+                if sort == "CANCEL" {
+                    app.state.handle_input(InputIntent::Cancel);
+                } else {
+                    // Update stored preference for future scans
+                    app.view_mode_sort = Some(sort.clone());
+
+                    if sort == "location" {
+                        app.state.group_by = sort;
+                        app.state.show_sort_selection = false;
+                        app.apply_location_sort();
+                    } else {
+                        // Explicitly sort subdirectories (AppState only handles files)
+                        scanner::sort_directories(&mut app.subdirs, &sort);
+                        app.refresh_dir_cache(false);
+                        // Update GPS map sort mode based on sort order
+                        app.gps_map.sort_by_exif_timestamp =
+                            sort == "exif-date" || sort == "exif-date-desc";
+                        app.gps_map.markers_needs_sort = true; // Force re-sort with new mode
+                        app.state.handle_input(InputIntent::ChangeSortOrder(sort));
+                        rebuild_view_index(app);
+                    }
+                    app.cache_dirty = true;
+                }
+            }
+        } else {
+            // Duplicate Finder Mode: separate controls for Group Order and Within-Group File Order
+            let mut selected_group_sort: Option<(GroupSortOrder, bool)> = None;
+            let mut selected_file_sort: Option<String> = None;
+            let mut save_defaults = false;
+            let mut close_dialog = false;
+
+            let active_group_sort = app.state.group_sort;
+            let mut identical_first = app.state.identical_first;
+            let active_file_sort = app.state.group_by.clone();
+
+            let group_options: [(&str, GroupSortOrder, egui::Key); 11] = [
+                ("D. Hamming Distance (Default)", GroupSortOrder::Distance, egui::Key::D),
+                ("R. Resolution (Highest First)", GroupSortOrder::ResolutionDesc, egui::Key::R),
+                ("E. Resolution (Lowest First)", GroupSortOrder::Resolution, egui::Key::E),
+                ("M. Mod Date (Newest First)", GroupSortOrder::DateDesc, egui::Key::M),
+                ("O. Mod Date (Oldest First)", GroupSortOrder::Date, egui::Key::O),
+                ("S. Size (Largest First)", GroupSortOrder::SizeDesc, egui::Key::S),
+                ("A. Size (Smallest First)", GroupSortOrder::Size, egui::Key::A),
+                ("C. Group Size (Most Files)", GroupSortOrder::CountDesc, egui::Key::C),
+                ("F. Group Size (Fewest Files)", GroupSortOrder::Count, egui::Key::F),
+                ("N. Name Natural (A-Z)", GroupSortOrder::NameNatural, egui::Key::N),
+                ("Z. Name Natural (Z-A)", GroupSortOrder::NameNaturalDesc, egui::Key::Z),
+            ];
+
+            let file_options: [(&str, &str, egui::Key); 13] = [
                 ("1. Name (A-Z)", "name", egui::Key::Num1),
                 ("2. Name (Z-A)", "name-desc", egui::Key::Num2),
                 ("3. Name Natural (A-Z)", "name-natural", egui::Key::Num3),
                 ("4. Name Natural (Z-A)", "name-natural-desc", egui::Key::Num4),
-                ("5. Date (Oldest First)", "date", egui::Key::Num5),
-                ("6. Date (Newest First)", "date-desc", egui::Key::Num6),
+                ("5. Mod Date (Oldest First)", "date", egui::Key::Num5),
+                ("6. Mod Date (Newest First)", "date-desc", egui::Key::Num6),
                 ("7. Size (Smallest First)", "size", egui::Key::Num7),
                 ("8. Size (Largest First)", "size-desc", egui::Key::Num8),
-                ("9. Random", "random", egui::Key::Num9),
-                ("0. EXIF Date (Oldest First)", "exif-date", egui::Key::Num0),
-                ("-. EXIF Date (Newest First)", "exif-date-desc", egui::Key::Minus),
+                ("9. Resolution (Lowest First)", "resolution", egui::Key::Num9),
+                ("0. Resolution (Highest First)", "resolution-desc", egui::Key::Num0),
+                ("-. EXIF Date (Oldest First)", "exif-date", egui::Key::Minus),
+                ("=. EXIF Date (Newest First)", "exif-date-desc", egui::Key::Equals),
                 ("L. Location (Spatial)", "location", egui::Key::L),
             ];
 
-            // Read all candidate keys with a single input lock
-            let pressed_key: Option<egui::Key> =
-                ctx.input(|i| options.iter().map(|(_, _, k)| *k).find(|k| i.key_pressed(*k)));
-
-            for (label, value, key) in options {
-                // Check if button clicked OR corresponding number key pressed
-                if ui.button(label).clicked() || pressed_key == Some(key) {
-                    selected_sort = Some(value.to_string());
+            // Capture all hotkeys with a single input lock
+            let (toggle_identical_key, pressed_group_key, pressed_file_key) = ctx.input(|i| {
+                let no_mods = !i.modifiers.ctrl && !i.modifiers.alt && !i.modifiers.command;
+                if !no_mods {
+                    return (false, None, None);
                 }
+                let toggle_ident = i.key_pressed(egui::Key::I);
+                let g_key = group_options.iter().map(|(_, _, k)| *k).find(|k| i.key_pressed(*k));
+                let f_key = file_options.iter().map(|(_, _, k)| *k).find(|k| i.key_pressed(*k));
+                (toggle_ident, g_key, f_key)
+            });
+
+            egui::Window::new("Sort Order (Duplicate Mode)").collapsible(false).show(ctx, |ui| {
+                ui.columns(2, |columns| {
+                    if let Some(left) = columns.first_mut() {
+                        left.strong("Duplicate Group Order");
+                        left.separator();
+
+                        let checkbox_resp =
+                            left.checkbox(&mut identical_first, "Identical groups first (I)");
+                        if toggle_identical_key {
+                            identical_first = !identical_first;
+                            selected_group_sort = Some((active_group_sort, identical_first));
+                        } else if checkbox_resp.changed() {
+                            selected_group_sort = Some((active_group_sort, identical_first));
+                        }
+
+                        left.add_space(4.0);
+                        for (label, order, key) in group_options {
+                            let is_active = active_group_sort == order;
+                            if left.selectable_label(is_active, label).clicked()
+                                || pressed_group_key == Some(key)
+                            {
+                                selected_group_sort = Some((order, identical_first));
+                            }
+                        }
+                    }
+
+                    if let Some(right) = columns.get_mut(1) {
+                        right.strong("Files Within Each Group");
+                        right.separator();
+
+                        for (label, value, key) in file_options {
+                            let is_active = active_file_sort == value;
+                            if right.selectable_label(is_active, label).clicked()
+                                || pressed_file_key == Some(key)
+                            {
+                                selected_file_sort = Some(value.to_string());
+                            }
+                        }
+                    }
+                });
+
+                ui.separator();
+                ui.horizontal(|ui| {
+                    if ui.button("Save as Default (phdupes.conf)").clicked() {
+                        save_defaults = true;
+                    }
+                    if ui.button("Close (Esc)").clicked() {
+                        close_dialog = true;
+                    }
+                });
+            });
+
+            if let Some((order, ident_first)) = selected_group_sort {
+                app.scan_config.group_sort = order;
+                app.scan_config.identical_first = ident_first;
+                app.state.perform_group_sort(order, ident_first);
+                app.group_views.clear();
+                rebuild_view_index(app);
             }
 
-            ui.separator();
-            if ui.button("Cancel (Esc)").clicked() {
-                selected_sort = Some("CANCEL".to_string());
-            }
-        });
-
-        // Handle the selection after the UI closure to avoid borrow conflicts
-        if let Some(sort) = selected_sort {
-            if sort == "CANCEL" {
-                app.state.handle_input(InputIntent::Cancel);
-            } else {
-                // Update stored preference for future scans
-                app.view_mode_sort = Some(sort.clone());
-
+            if let Some(sort) = selected_file_sort {
+                app.scan_config.group_by = sort.clone();
                 if sort == "location" {
-                    app.state.show_sort_selection = false;
+                    app.state.group_by = sort;
                     app.apply_location_sort();
+                    app.set_status("Files in groups sorted by: location".to_string(), false);
                 } else {
-                    // Explicitly sort subdirectories (AppState only handles files)
-                    scanner::sort_directories(&mut app.subdirs, &sort);
-                    app.refresh_dir_cache(false);
-                    // Update GPS map sort mode based on sort order
                     app.gps_map.sort_by_exif_timestamp =
                         sort == "exif-date" || sort == "exif-date-desc";
-                    app.gps_map.markers_needs_sort = true; // Force re-sort with new mode
-                    app.state.handle_input(InputIntent::ChangeSortOrder(sort));
+                    app.gps_map.markers_needs_sort = true;
+                    app.state.perform_sort(&sort);
                     rebuild_view_index(app);
                 }
                 app.cache_dirty = true;
+            }
+
+            if save_defaults {
+                let mut updated = app.ctx.grouping_config.clone();
+                updated.group_sort = app.state.group_sort;
+                updated.identical_first = app.state.identical_first;
+                updated.file_sort = Some(app.state.group_by.clone());
+                match app.ctx.save_grouping_config(&updated) {
+                    Ok(()) => {
+                        app.set_status(
+                            "Saved grouping sort defaults to phdupes.conf".to_string(),
+                            false,
+                        );
+                    },
+                    Err(e) => {
+                        app.set_status(format!("Failed to save config: {e}"), true);
+                    },
+                }
+            }
+
+            if close_dialog {
+                app.state.handle_input(InputIntent::Cancel);
             }
         }
     }

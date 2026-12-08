@@ -7,9 +7,11 @@ use std::{
 use regex::RegexBuilder;
 
 use crate::{
-    FileMetadata, GroupInfo, fileops,
+    FileMetadata, GroupInfo,
+    configs::GroupSortOrder,
+    fileops,
     gui::slideshow::SlideshowEffectChoice,
-    scanner::{analyze_group, sort_files},
+    scanner::{analyze_group, sort_duplicate_groups, sort_files},
 };
 
 #[derive(Debug, Clone, PartialEq)]
@@ -47,6 +49,7 @@ pub enum InputIntent {
     ResetTransform, // Reset rotation and flip state (Backspace key)
     ShowSortSelection,
     ChangeSortOrder(String),
+    ChangeGroupSort { order: GroupSortOrder, identical_first: bool },
     NextGroupByDist,
     PreviousGroupByDist,
     StartSearch,
@@ -138,6 +141,8 @@ pub struct AppState {
     pub show_relative_times: bool,
     pub use_trash: bool,
     pub group_by: String,
+    pub group_sort: GroupSortOrder,
+    pub identical_first: bool,
     pub ext_priorities: HashMap<String, usize>,
     pub status_message: Option<(String, bool)>,
     pub status_set_time: Option<std::time::Instant>,
@@ -203,6 +208,8 @@ impl AppState {
             show_relative_times,
             use_trash,
             group_by,
+            group_sort: GroupSortOrder::default(),
+            identical_first: true,
             ext_priorities,
             status_message: None,
             status_set_time: None,
@@ -241,6 +248,17 @@ impl AppState {
         }
     }
 
+    #[must_use]
+    pub const fn with_group_sort(
+        mut self,
+        group_sort: GroupSortOrder,
+        identical_first: bool,
+    ) -> Self {
+        self.group_sort = group_sort;
+        self.identical_first = identical_first;
+        self
+    }
+
     pub fn handle_input(&mut self, intent: InputIntent) {
         self.selection_changed = false;
 
@@ -254,6 +272,9 @@ impl AppState {
                 InputIntent::ChangeSortOrder(sort) => {
                     self.show_sort_selection = false;
                     self.perform_sort(&sort);
+                },
+                InputIntent::ChangeGroupSort { order, identical_first } => {
+                    self.perform_group_sort(order, identical_first);
                 },
                 InputIntent::Cancel | InputIntent::Quit => {
                     self.show_sort_selection = false;
@@ -591,6 +612,9 @@ impl AppState {
             InputIntent::FindInMap => { // handled in handle_dialogs
             },
             InputIntent::ChangeSortOrder(_) => {},
+            InputIntent::ChangeGroupSort { order, identical_first } => {
+                self.perform_group_sort(order, identical_first);
+            },
             InputIntent::IgnoreCurrent => {}, // handled in dialogs.rs
             InputIntent::IgnoreGroup => {
                 // Show confirmation dialog (actual DB work in dialogs.rs)
@@ -666,10 +690,11 @@ impl AppState {
         }
     }
 
-    fn perform_sort(&mut self, sort_order: &str) {
+    pub fn perform_sort(&mut self, sort_order: &str) {
         // Capture current file path to preserve selection
         let current_path = self.get_current_image_path().cloned();
 
+        self.group_by = sort_order.to_string();
         for group in &mut self.groups {
             sort_files(group, sort_order);
         }
@@ -683,7 +708,42 @@ impl AppState {
             self.current_file_idx = 0;
         }
 
-        self.set_status(format!("Sorted by: {sort_order}"), false);
+        self.search_results.clear();
+        self.current_search_match = 0;
+
+        if self.view_mode {
+            self.set_status(format!("Sorted by: {sort_order}"), false);
+        } else {
+            self.set_status(format!("Files in groups sorted by: {sort_order}"), false);
+        }
+        self.selection_changed = true;
+    }
+
+    pub fn perform_group_sort(&mut self, order: GroupSortOrder, identical_first: bool) {
+        let current_path = self.get_current_image_path().cloned();
+
+        self.group_sort = order;
+        self.identical_first = identical_first;
+        sort_duplicate_groups(&mut self.groups, &mut self.group_infos, order, identical_first);
+
+        if let Some(path) = current_path {
+            if let Some((g_idx, f_idx)) = self.groups.iter().enumerate().find_map(|(gi, group)| {
+                group.iter().position(|f| f.path == path).map(|fi| (gi, fi))
+            }) {
+                self.current_group_idx = g_idx;
+                self.current_file_idx = f_idx;
+            } else {
+                self.clamp_selection();
+            }
+        } else {
+            self.clamp_selection();
+        }
+
+        self.search_results.clear();
+        self.current_search_match = 0;
+
+        let suffix = if identical_first { " (identical first)" } else { "" };
+        self.set_status(format!("Groups sorted by: {}{suffix}", order.label()), false);
         self.selection_changed = true;
     }
 
@@ -1148,4 +1208,78 @@ pub fn get_hardlink_groups(group: &[FileMetadata]) -> HashMap<u128, Vec<usize>> 
     groups.retain(|_, v| v.len() > 1);
 
     groups
+}
+
+#[cfg(test)]
+mod tests {
+    use jiff::Timestamp;
+
+    use super::*;
+    use crate::GroupStatus;
+
+    fn make_file(
+        name: &str,
+        size: u64,
+        modified_secs: i64,
+        resolution: Option<(u32, u32)>,
+    ) -> FileMetadata {
+        FileMetadata {
+            path: PathBuf::from(name),
+            size,
+            modified: Timestamp::from_second(modified_secs).unwrap_or(Timestamp::UNIX_EPOCH),
+            pdqhash: None,
+            pdq_quality: None,
+            resolution,
+            content_hash: [0u8; 32],
+            pixel_hash: None,
+            orientation: 1,
+            gps_pos: None,
+            unique_file_id: 0,
+            exif_timestamp: None,
+        }
+    }
+
+    #[test]
+    fn perform_sort_and_group_sort_preserve_selected_file() {
+        let g0 = vec![
+            make_file("small.jpg", 200, 100, Some((800, 600))),
+            make_file("big.jpg", 2_000, 200, Some((4000, 3000))),
+        ];
+        let g1 = vec![
+            make_file("older.jpg", 500, 50, Some((1000, 1000))),
+            make_file("newer.jpg", 500, 500, Some((2000, 2000))),
+        ];
+        let infos = vec![
+            GroupInfo { max_dist: 10, status: GroupStatus::None },
+            GroupInfo { max_dist: 0, status: GroupStatus::AllIdentical },
+        ];
+
+        let mut state =
+            AppState::new(vec![g0, g1], infos, false, false, "name".to_string(), HashMap::new());
+        // Select "big.jpg" in group 0 (index 1)
+        state.current_group_idx = 0;
+        state.current_file_idx = 1;
+        state.search_results.push((0, 1, "Filename".to_string()));
+
+        // Re-sorting files within groups by resolution-desc moves big.jpg to index 0
+        state.perform_sort("resolution-desc");
+        assert_eq!(state.group_by, "resolution-desc");
+        assert_eq!(state.current_group_idx, 0);
+        assert_eq!(state.current_file_idx, 0);
+        assert_eq!(state.get_current_image_path(), Some(&PathBuf::from("big.jpg")));
+        assert!(state.search_results.is_empty());
+
+        // Re-sorting groups by default (identical first) moves g1 ahead of g0,
+        // and selection follows "big.jpg" to group 1, file 0.
+        state.perform_group_sort(GroupSortOrder::Distance, true);
+        assert_eq!(state.current_group_idx, 1);
+        assert_eq!(state.current_file_idx, 0);
+        assert_eq!(state.get_current_image_path(), Some(&PathBuf::from("big.jpg")));
+
+        // Re-sorting groups by size-desc with identical_first=false puts g0 (2000B) first again.
+        state.perform_group_sort(GroupSortOrder::SizeDesc, false);
+        assert_eq!(state.current_group_idx, 0);
+        assert_eq!(state.current_file_idx, 0);
+        assert_eq!(state.get_current_image_path(), Some(&PathBuf::from("big.jpg")));
+    }
 }

@@ -23,6 +23,7 @@ use zune_jpeg::JpegDecoder as ZuneDecoder;
 
 use crate::{
     FileMetadata, GroupInfo, GroupStatus,
+    configs::GroupSortOrder,
     db::{
         AppContext, CachedCoefficients, DbUpdate, EnrichmentResult, HashValue, compute_meta_key,
         create_feature_update,
@@ -1086,6 +1087,8 @@ pub struct ScanConfig {
     pub rehash: bool,
     pub similarity: u32,
     pub group_by: String,
+    pub group_sort: GroupSortOrder,
+    pub identical_first: bool,
     pub extensions: Vec<String>,
     pub ignore_same_stem: bool,
     pub calc_pixel_hash: bool,
@@ -1472,7 +1475,7 @@ pub fn scan_and_group(
     );
 
     let group_start = Instant::now();
-    let (processed_groups, processed_infos, comparison_count) =
+    let (mut processed_groups, mut processed_infos, comparison_count) =
         group_with_pdqhash(&valid_files, config);
     let group_elapsed = group_start.elapsed();
 
@@ -1483,22 +1486,14 @@ pub fn scan_and_group(
         comparison_count
     );
 
-    let mut combined: Vec<_> = processed_groups.into_iter().zip(processed_infos).collect();
-    combined.sort_by(|(g1, info1), (g2, info2)| {
-        let has_ident1 = info1.status != GroupStatus::None;
-        let has_ident2 = info2.status != GroupStatus::None;
-        if has_ident1 != has_ident2 {
-            return has_ident2.cmp(&has_ident1);
-        }
-        if info1.max_dist != info2.max_dist {
-            return info1.max_dist.cmp(&info2.max_dist);
-        }
-        let s1 = g1.first().map(|f| f.size).unwrap_or(0);
-        let s2 = g2.first().map(|f| f.size).unwrap_or(0);
-        s2.cmp(&s1)
-    });
+    sort_duplicate_groups(
+        &mut processed_groups,
+        &mut processed_infos,
+        config.group_sort,
+        config.identical_first,
+    );
 
-    combined.into_iter().unzip()
+    (processed_groups, processed_infos)
 }
 
 /// Hashes at or below this quality are not trusted for fuzzy matching.
@@ -1839,13 +1834,9 @@ fn analyze_group_with_features(
             is_bit_dupe || is_pixel_dupe
         });
 
+    sort_files(&mut duplicates, sort_order);
     duplicates.sort_by_cached_key(|f| {
-        (
-            f.pixel_hash,
-            f.content_hash,
-            get_ext_priority(&f.path, ext_priorities),
-            f.path.file_name().unwrap_or_default().to_string_lossy().to_string(),
-        )
+        (f.pixel_hash, f.content_hash, get_ext_priority(&f.path, ext_priorities))
     });
 
     // 4. Sort Unique: Standard user sort, then stable sort by extension priority if configured
@@ -2047,6 +2038,199 @@ impl Ord for NaturalSortKey {
     }
 }
 
+/// Valid CLI/config file sort order names (shared by view mode and duplicate within-group sorting).
+pub const VALID_FILE_SORTS: &[&str] = &[
+    "name",
+    "name-desc",
+    "name-natural",
+    "name-natural-desc",
+    "date",
+    "date-desc",
+    "size",
+    "size-desc",
+    "resolution",
+    "resolution-desc",
+    "random",
+    "exif-date",
+    "exif-date-desc",
+    "location",
+];
+
+#[inline]
+fn resolution_pixels(res: Option<(u32, u32)>) -> Option<u64> {
+    res.map(|(w, h)| u64::from(w).saturating_mul(u64::from(h)))
+}
+
+#[inline]
+fn cmp_opt_asc<T: Ord>(a: Option<T>, b: Option<T>) -> std::cmp::Ordering {
+    match (a, b) {
+        (Some(va), Some(vb)) => va.cmp(&vb),
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (None, None) => std::cmp::Ordering::Equal,
+    }
+}
+
+#[inline]
+fn cmp_opt_desc<T: Ord>(a: Option<T>, b: Option<T>) -> std::cmp::Ordering {
+    match (a, b) {
+        (Some(va), Some(vb)) => vb.cmp(&va),
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (None, None) => std::cmp::Ordering::Equal,
+    }
+}
+
+struct GroupSortMetrics {
+    has_identical: bool,
+    max_dist: u32,
+    first_size: u64,
+    max_size: u64,
+    min_size: u64,
+    total_size: u64,
+    max_pixels: Option<u64>,
+    min_pixels: Option<u64>,
+    max_modified: Option<Timestamp>,
+    min_modified: Option<Timestamp>,
+    file_count: usize,
+    first_name: String,
+}
+
+impl GroupSortMetrics {
+    fn from_group(group: &[FileMetadata], info: &GroupInfo, need_name: bool) -> Self {
+        let first_size = group.first().map_or(0, |f| f.size);
+        let mut max_size = 0u64;
+        let mut min_size = u64::MAX;
+        let mut total_size = 0u64;
+        let mut max_pixels: Option<u64> = None;
+        let mut min_pixels: Option<u64> = None;
+        let mut max_modified: Option<Timestamp> = None;
+        let mut min_modified: Option<Timestamp> = None;
+
+        for f in group {
+            max_size = max_size.max(f.size);
+            min_size = min_size.min(f.size);
+            total_size = total_size.saturating_add(f.size);
+            if let Some(px) = resolution_pixels(f.resolution) {
+                max_pixels = Some(max_pixels.map_or(px, |cur| cur.max(px)));
+                min_pixels = Some(min_pixels.map_or(px, |cur| cur.min(px)));
+            }
+            max_modified = Some(max_modified.map_or(f.modified, |cur| cur.max(f.modified)));
+            min_modified = Some(min_modified.map_or(f.modified, |cur| cur.min(f.modified)));
+        }
+        if group.is_empty() {
+            min_size = 0;
+        }
+
+        let first_name = if need_name {
+            group
+                .first()
+                .and_then(|f| f.path.file_name())
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
+
+        Self {
+            has_identical: info.status != GroupStatus::None,
+            max_dist: info.max_dist,
+            first_size,
+            max_size,
+            min_size,
+            total_size,
+            max_pixels,
+            min_pixels,
+            max_modified,
+            min_modified,
+            file_count: group.len(),
+            first_name,
+        }
+    }
+}
+
+/// Sort duplicate groups and their corresponding [`GroupInfo`] entries in lockstep.
+///
+/// When `identical_first` is `true`, groups containing bit- or pixel-identical images
+/// are ordered ahead of perceptual-only groups before applying `group_sort`.
+pub fn sort_duplicate_groups(
+    groups: &mut Vec<Vec<FileMetadata>>,
+    group_infos: &mut Vec<GroupInfo>,
+    group_sort: GroupSortOrder,
+    identical_first: bool,
+) {
+    if groups.len() <= 1 || groups.len() != group_infos.len() {
+        return;
+    }
+
+    let need_name =
+        matches!(group_sort, GroupSortOrder::NameNatural | GroupSortOrder::NameNaturalDesc);
+
+    let mut entries: Vec<(Vec<FileMetadata>, GroupInfo, GroupSortMetrics)> = std::mem::take(groups)
+        .into_iter()
+        .zip(std::mem::take(group_infos))
+        .map(|(g, info)| {
+            let metrics = GroupSortMetrics::from_group(&g, &info, need_name);
+            (g, info, metrics)
+        })
+        .collect();
+
+    entries.sort_by(|(_, _, a), (_, _, b)| {
+        if identical_first && a.has_identical != b.has_identical {
+            return b.has_identical.cmp(&a.has_identical);
+        }
+
+        match group_sort {
+            GroupSortOrder::Distance => {
+                a.max_dist.cmp(&b.max_dist).then_with(|| b.first_size.cmp(&a.first_size))
+            },
+            GroupSortOrder::ResolutionDesc => cmp_opt_desc(a.max_pixels, b.max_pixels)
+                .then_with(|| a.max_dist.cmp(&b.max_dist))
+                .then_with(|| b.max_size.cmp(&a.max_size)),
+            GroupSortOrder::Resolution => cmp_opt_asc(a.min_pixels, b.min_pixels)
+                .then_with(|| a.max_dist.cmp(&b.max_dist))
+                .then_with(|| a.min_size.cmp(&b.min_size)),
+            GroupSortOrder::DateDesc => cmp_opt_desc(a.max_modified, b.max_modified)
+                .then_with(|| a.max_dist.cmp(&b.max_dist))
+                .then_with(|| b.max_size.cmp(&a.max_size)),
+            GroupSortOrder::Date => cmp_opt_asc(a.min_modified, b.min_modified)
+                .then_with(|| a.max_dist.cmp(&b.max_dist))
+                .then_with(|| a.min_size.cmp(&b.min_size)),
+            GroupSortOrder::SizeDesc => b
+                .max_size
+                .cmp(&a.max_size)
+                .then_with(|| b.total_size.cmp(&a.total_size))
+                .then_with(|| a.max_dist.cmp(&b.max_dist)),
+            GroupSortOrder::Size => a
+                .min_size
+                .cmp(&b.min_size)
+                .then_with(|| a.total_size.cmp(&b.total_size))
+                .then_with(|| a.max_dist.cmp(&b.max_dist)),
+            GroupSortOrder::CountDesc => b
+                .file_count
+                .cmp(&a.file_count)
+                .then_with(|| a.max_dist.cmp(&b.max_dist))
+                .then_with(|| b.max_size.cmp(&a.max_size)),
+            GroupSortOrder::Count => a
+                .file_count
+                .cmp(&b.file_count)
+                .then_with(|| a.max_dist.cmp(&b.max_dist))
+                .then_with(|| b.max_size.cmp(&a.max_size)),
+            GroupSortOrder::NameNatural => natord::compare(&a.first_name, &b.first_name)
+                .then_with(|| a.max_dist.cmp(&b.max_dist)),
+            GroupSortOrder::NameNaturalDesc => natord::compare(&b.first_name, &a.first_name)
+                .then_with(|| a.max_dist.cmp(&b.max_dist)),
+        }
+    });
+
+    groups.reserve(entries.len());
+    group_infos.reserve(entries.len());
+    for (g, info, _) in entries {
+        groups.push(g);
+        group_infos.push(info);
+    }
+}
+
 pub fn sort_files(files: &mut [FileMetadata], sort_order: &str) {
     use rand::seq::SliceRandom;
     match sort_order {
@@ -2082,6 +2266,22 @@ pub fn sort_files(files: &mut [FileMetadata], sort_order: &str) {
         "date-desc" => files.sort_by_key(|b| std::cmp::Reverse(b.modified)),
         "size" => files.sort_by_key(|a| a.size),
         "size-desc" => files.sort_by_key(|b| std::cmp::Reverse(b.size)),
+        "resolution" => {
+            // Lowest pixel count first; images with known resolution come before unknown.
+            files.sort_by(|a, b| {
+                cmp_opt_asc(resolution_pixels(a.resolution), resolution_pixels(b.resolution))
+                    .then_with(|| cmp_opt_asc(a.resolution, b.resolution))
+                    .then_with(|| a.size.cmp(&b.size))
+            });
+        },
+        "resolution-desc" => {
+            // Highest pixel count first; images with known resolution come before unknown.
+            files.sort_by(|a, b| {
+                cmp_opt_desc(resolution_pixels(a.resolution), resolution_pixels(b.resolution))
+                    .then_with(|| cmp_opt_desc(a.resolution, b.resolution))
+                    .then_with(|| b.size.cmp(&a.size))
+            });
+        },
         "exif-date" => {
             // Sort by EXIF timestamp (oldest first).
             // Files with EXIF timestamps come first, then files without (sorted by mtime).
@@ -2778,6 +2978,8 @@ mod tests {
             rehash: false,
             similarity: 0,
             group_by: "name".to_string(),
+            group_sort: GroupSortOrder::Distance,
+            identical_first: true,
             extensions: vec![],
             ignore_same_stem: true,
             calc_pixel_hash: false,
@@ -2794,5 +2996,142 @@ mod tests {
         assert!(!is_raw_ext(Path::new("photo.JPG")));
         assert!(is_image_ext(Path::new("photo.JXL")));
         assert!(!is_image_ext(Path::new("notes.txt")));
+    }
+
+    fn make_meta(
+        name: &str,
+        size: u64,
+        modified_secs: i64,
+        resolution: Option<(u32, u32)>,
+    ) -> FileMetadata {
+        FileMetadata {
+            path: std::path::PathBuf::from(name),
+            size,
+            modified: Timestamp::from_second(modified_secs).unwrap_or(Timestamp::UNIX_EPOCH),
+            pdqhash: None,
+            pdq_quality: None,
+            resolution,
+            content_hash: [0u8; 32],
+            pixel_hash: None,
+            orientation: 1,
+            gps_pos: None,
+            unique_file_id: 0,
+            exif_timestamp: None,
+        }
+    }
+
+    #[test]
+    fn test_sort_files_by_resolution() {
+        let mut files = vec![
+            make_meta("unknown.jpg", 500, 100, None),
+            make_meta("hd.jpg", 1000, 100, Some((1920, 1080))),
+            make_meta("uhd.jpg", 2000, 100, Some((3840, 2160))),
+            make_meta("gigapixel.jpg", 4000, 100, Some((100_000, 60_000))),
+            make_meta("thumb.jpg", 100, 100, Some((640, 480))),
+        ];
+
+        sort_files(&mut files, "resolution-desc");
+        let desc_names: Vec<&str> = files.iter().filter_map(|f| f.path.to_str()).collect();
+        assert_eq!(
+            desc_names,
+            vec!["gigapixel.jpg", "uhd.jpg", "hd.jpg", "thumb.jpg", "unknown.jpg"]
+        );
+
+        sort_files(&mut files, "resolution");
+        let asc_names: Vec<&str> = files.iter().filter_map(|f| f.path.to_str()).collect();
+        assert_eq!(
+            asc_names,
+            vec!["thumb.jpg", "hd.jpg", "uhd.jpg", "gigapixel.jpg", "unknown.jpg"]
+        );
+    }
+
+    #[test]
+    fn test_sort_duplicate_groups_all_modes() {
+        let g_ident_small = vec![
+            make_meta("img_10.jpg", 100, 1_000, Some((800, 600))),
+            make_meta("img_10_copy.jpg", 100, 1_100, Some((800, 600))),
+        ];
+        let info_ident_small = GroupInfo { max_dist: 0, status: GroupStatus::AllIdentical };
+
+        let g_fuzzy_hi_res = vec![
+            make_meta("img_2.jpg", 5_000, 3_000, Some((4000, 3000))),
+            make_meta("img_2_edit.jpg", 4_000, 2_500, Some((2000, 1500))),
+            make_meta("img_2_crop.jpg", 3_000, 2_000, Some((1600, 1200))),
+        ];
+        let info_fuzzy_hi_res = GroupInfo { max_dist: 12, status: GroupStatus::None };
+
+        let g_fuzzy_old_huge = vec![
+            make_meta("img_1.jpg", 9_000, 500, Some((1920, 1080))),
+            make_meta("img_1_b.jpg", 8_000, 600, Some((1920, 1080))),
+        ];
+        let info_fuzzy_old_huge = GroupInfo { max_dist: 4, status: GroupStatus::None };
+
+        let run_sort = |order: GroupSortOrder, ident_first: bool| -> Vec<String> {
+            let mut groups =
+                vec![g_fuzzy_hi_res.clone(), g_fuzzy_old_huge.clone(), g_ident_small.clone()];
+            let mut infos = vec![info_fuzzy_hi_res, info_fuzzy_old_huge, info_ident_small];
+            sort_duplicate_groups(&mut groups, &mut infos, order, ident_first);
+            groups
+                .iter()
+                .filter_map(|g| g.first().and_then(|f| f.path.to_str()).map(str::to_string))
+                .collect()
+        };
+
+        // Default: identical first, then max_dist asc (4 before 12)
+        assert_eq!(
+            run_sort(GroupSortOrder::Distance, true),
+            vec!["img_10.jpg", "img_1.jpg", "img_2.jpg"]
+        );
+
+        // Resolution desc with identical_first=true keeps identical group first, then highest res
+        assert_eq!(
+            run_sort(GroupSortOrder::ResolutionDesc, true),
+            vec!["img_10.jpg", "img_2.jpg", "img_1.jpg"]
+        );
+        // Resolution desc with identical_first=false sorts purely by max resolution desc
+        assert_eq!(
+            run_sort(GroupSortOrder::ResolutionDesc, false),
+            vec!["img_2.jpg", "img_1.jpg", "img_10.jpg"]
+        );
+        assert_eq!(
+            run_sort(GroupSortOrder::Resolution, false),
+            vec!["img_10.jpg", "img_2.jpg", "img_1.jpg"]
+        );
+
+        // Modification date
+        assert_eq!(
+            run_sort(GroupSortOrder::DateDesc, false),
+            vec!["img_2.jpg", "img_10.jpg", "img_1.jpg"]
+        );
+        assert_eq!(
+            run_sort(GroupSortOrder::Date, false),
+            vec!["img_1.jpg", "img_10.jpg", "img_2.jpg"]
+        );
+
+        // Size
+        assert_eq!(
+            run_sort(GroupSortOrder::SizeDesc, false),
+            vec!["img_1.jpg", "img_2.jpg", "img_10.jpg"]
+        );
+        assert_eq!(
+            run_sort(GroupSortOrder::Size, false),
+            vec!["img_10.jpg", "img_2.jpg", "img_1.jpg"]
+        );
+
+        // File count
+        assert_eq!(
+            run_sort(GroupSortOrder::CountDesc, false),
+            vec!["img_2.jpg", "img_10.jpg", "img_1.jpg"]
+        );
+
+        // Natural name (img_1 < img_2 < img_10)
+        assert_eq!(
+            run_sort(GroupSortOrder::NameNatural, false),
+            vec!["img_1.jpg", "img_2.jpg", "img_10.jpg"]
+        );
+        assert_eq!(
+            run_sort(GroupSortOrder::NameNaturalDesc, false),
+            vec!["img_10.jpg", "img_2.jpg", "img_1.jpg"]
+        );
     }
 }

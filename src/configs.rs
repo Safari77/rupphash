@@ -4,6 +4,7 @@ use std::{
     io::Write,
     mem,
     path::{Path, PathBuf},
+    str::FromStr,
 };
 
 use geo::Point;
@@ -125,11 +126,138 @@ impl HdrConfig {
     }
 }
 
+/// Sort order for duplicate groups in duplicate finder mode.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum GroupSortOrder {
+    /// Hamming distance ascending, then largest file size descending.
+    #[default]
+    #[serde(alias = "default")]
+    Distance,
+    /// Highest image resolution in the group first (pixel count descending).
+    ResolutionDesc,
+    /// Lowest image resolution in the group first (pixel count ascending).
+    Resolution,
+    /// Newest file modification date in the group first.
+    DateDesc,
+    /// Oldest file modification date in the group first.
+    Date,
+    /// Largest file size in the group first.
+    SizeDesc,
+    /// Smallest file size in the group first.
+    Size,
+    /// Most files in the group first.
+    CountDesc,
+    /// Fewest files in the group first.
+    Count,
+    /// Natural filename order of the first file in the group (A-Z).
+    NameNatural,
+    /// Natural filename order of the first file in the group (Z-A).
+    NameNaturalDesc,
+}
+
+impl GroupSortOrder {
+    /// All supported group sort orders in UI display order.
+    pub const ALL: &'static [Self] = &[
+        Self::Distance,
+        Self::ResolutionDesc,
+        Self::Resolution,
+        Self::DateDesc,
+        Self::Date,
+        Self::SizeDesc,
+        Self::Size,
+        Self::CountDesc,
+        Self::Count,
+        Self::NameNatural,
+        Self::NameNaturalDesc,
+    ];
+
+    /// Comma-separated list of valid CLI/TOML names for help and validation errors.
+    pub const VALID_NAMES: &'static str = "distance (default), resolution-desc, resolution, date-desc, date, size-desc, size, count-desc, count, name-natural, name-natural-desc";
+
+    /// Canonical kebab-case identifier used in CLI flags and `phdupes.conf`.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Distance => "distance",
+            Self::ResolutionDesc => "resolution-desc",
+            Self::Resolution => "resolution",
+            Self::DateDesc => "date-desc",
+            Self::Date => "date",
+            Self::SizeDesc => "size-desc",
+            Self::Size => "size",
+            Self::CountDesc => "count-desc",
+            Self::Count => "count",
+            Self::NameNatural => "name-natural",
+            Self::NameNaturalDesc => "name-natural-desc",
+        }
+    }
+
+    /// Human-readable label shown in GUI/TUI menus and status messages.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Distance => "Hamming Distance (Default)",
+            Self::ResolutionDesc => "Resolution (Highest First)",
+            Self::Resolution => "Resolution (Lowest First)",
+            Self::DateDesc => "Mod Date (Newest First)",
+            Self::Date => "Mod Date (Oldest First)",
+            Self::SizeDesc => "Size (Largest First)",
+            Self::Size => "Size (Smallest First)",
+            Self::CountDesc => "Group Size (Most Files)",
+            Self::Count => "Group Size (Fewest Files)",
+            Self::NameNatural => "Name Natural (A-Z)",
+            Self::NameNaturalDesc => "Name Natural (Z-A)",
+        }
+    }
+
+    /// Cycle to the next sort order in [`Self::ALL`].
+    #[must_use]
+    pub fn next(self) -> Self {
+        let idx = Self::ALL.iter().position(|&o| o == self).unwrap_or(0);
+        let next_idx = idx.saturating_add(1).checked_rem(Self::ALL.len()).unwrap_or(0);
+        Self::ALL.get(next_idx).copied().unwrap_or_default()
+    }
+}
+
+impl fmt::Display for GroupSortOrder {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for GroupSortOrder {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "distance" | "default" => Ok(Self::Distance),
+            "resolution-desc" => Ok(Self::ResolutionDesc),
+            "resolution" => Ok(Self::Resolution),
+            "date-desc" => Ok(Self::DateDesc),
+            "date" => Ok(Self::Date),
+            "size-desc" => Ok(Self::SizeDesc),
+            "size" => Ok(Self::Size),
+            "count-desc" => Ok(Self::CountDesc),
+            "count" => Ok(Self::Count),
+            "name-natural" => Ok(Self::NameNatural),
+            "name-natural-desc" => Ok(Self::NameNaturalDesc),
+            _ => Err(format!("invalid group sort '{s}'. Use one of: {}", Self::VALID_NAMES)),
+        }
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize, Clone)]
 #[serde(default)]
 pub struct GroupingConfig {
     pub ignore_same_stem: bool,
     pub extensions: Vec<String>,
+    /// Ordering applied across duplicate groups (default: Hamming distance ascending).
+    pub group_sort: GroupSortOrder,
+    /// When true (default), groups containing bit- or pixel-identical images are listed first.
+    pub identical_first: bool,
+    /// Optional default within-group file sort order (overridden by `--sort`).
+    pub file_sort: Option<String>,
 }
 
 impl Default for GroupingConfig {
@@ -138,7 +266,13 @@ impl Default for GroupingConfig {
         let mut extensions = vec!["jpg".to_string(), "jpeg".to_string()];
         // Dynamically add all raw extensions from the const list
         extensions.extend(RAW_EXTS.iter().map(|s| (*s).to_string()));
-        Self { ignore_same_stem: true, extensions }
+        Self {
+            ignore_same_stem: true,
+            extensions,
+            group_sort: GroupSortOrder::Distance,
+            identical_first: true,
+            file_sort: None,
+        }
     }
 }
 
@@ -462,6 +596,28 @@ pub(crate) fn save_gui_config(gui_config: &GuiConfig) -> Result<(), ConfigError>
     Ok(())
 }
 
+fn save_grouping_config_at(
+    config_path: &Path,
+    grouping_config: &GroupingConfig,
+) -> Result<(), ConfigError> {
+    if config_path.exists() {
+        let content = Zeroizing::new(fs::read_to_string(config_path)?);
+        let mut cfg: Config = toml::from_str(&content)
+            .map_err(|source| ConfigError::TomlParse { path: config_path.to_path_buf(), source })?;
+        cfg.grouping = grouping_config.clone();
+        write_config(config_path, &cfg)?;
+    } else {
+        eprintln!("[DEBUG-DB] Config file does not exist at {:?}", config_path);
+    }
+    Ok(())
+}
+
+pub(crate) fn save_grouping_config(grouping_config: &GroupingConfig) -> Result<(), ConfigError> {
+    let config_dir = dirs::config_dir().ok_or(ConfigError::NoConfigDir)?;
+    let config_path = config_dir.join(CONFIG_FILE_NAME);
+    save_grouping_config_at(&config_path, grouping_config)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -497,5 +653,70 @@ mod tests {
         };
         write_config(&path, &cfg).unwrap();
         assert!(path.exists());
+    }
+
+    #[test]
+    fn group_sort_order_roundtrip_and_aliases() -> Result<(), Box<dyn std::error::Error>> {
+        for &order in GroupSortOrder::ALL {
+            let parsed: GroupSortOrder = order.as_str().parse()?;
+            assert_eq!(parsed, order);
+            assert_eq!(order.to_string(), order.as_str());
+        }
+        assert_eq!("default".parse::<GroupSortOrder>()?, GroupSortOrder::Distance);
+        assert_eq!("RESOLUTION-DESC".parse::<GroupSortOrder>()?, GroupSortOrder::ResolutionDesc);
+        assert!("bogus".parse::<GroupSortOrder>().is_err());
+
+        // Cycling visits every variant and wraps back to Distance.
+        let mut cur = GroupSortOrder::Distance;
+        for _ in 0..GroupSortOrder::ALL.len() {
+            cur = cur.next();
+        }
+        assert_eq!(cur, GroupSortOrder::Distance);
+        Ok(())
+    }
+
+    #[test]
+    fn grouping_config_toml_defaults_and_save_roundtrip() -> Result<(), Box<dyn std::error::Error>>
+    {
+        // Legacy [grouping] section without new sort fields must deserialize with defaults.
+        let legacy = r#"
+ignore_same_stem = false
+extensions = ["png", "jpg"]
+"#;
+        let parsed: GroupingConfig = toml::from_str(legacy)?;
+        assert!(!parsed.ignore_same_stem);
+        assert_eq!(parsed.group_sort, GroupSortOrder::Distance);
+        assert!(parsed.identical_first);
+        assert!(parsed.file_sort.is_none());
+
+        // Saving updated grouping config preserves master_key and persists sort settings.
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("phdupes.conf");
+        let initial = Config {
+            master_key: "ab".repeat(32),
+            db_size_mb: DEFAULT_DB_SIZE_MB,
+            grouping: GroupingConfig::default(),
+            gui: GuiConfig::default(),
+            locations: HashMap::new(),
+            map_providers: default_map_providers(),
+            selected_provider: Some("OpenStreetMap".to_string()),
+        };
+        write_config(&path, &initial)?;
+
+        let updated = GroupingConfig {
+            group_sort: GroupSortOrder::ResolutionDesc,
+            identical_first: false,
+            file_sort: Some("resolution-desc".to_string()),
+            ..GroupingConfig::default()
+        };
+        save_grouping_config_at(&path, &updated)?;
+
+        let reloaded_raw = fs::read_to_string(&path)?;
+        let reloaded: Config = toml::from_str(&reloaded_raw)?;
+        assert_eq!(reloaded.master_key, "ab".repeat(32));
+        assert_eq!(reloaded.grouping.group_sort, GroupSortOrder::ResolutionDesc);
+        assert!(!reloaded.grouping.identical_first);
+        assert_eq!(reloaded.grouping.file_sort.as_deref(), Some("resolution-desc"));
+        Ok(())
     }
 }

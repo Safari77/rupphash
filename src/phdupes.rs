@@ -229,10 +229,13 @@ fn filter_and_register_groups(
     groups: &mut Vec<Vec<FileMetadata>>,
     infos: &mut Vec<GroupInfo>,
     sort_order: &str,
+    group_sort: configs::GroupSortOrder,
+    identical_first: bool,
     ext_priorities: &HashMap<String, usize>,
 ) {
     let mut kept_groups = Vec::with_capacity(groups.len());
     let mut kept_infos = Vec::with_capacity(infos.len());
+    let mut any_reanalyzed = false;
     let mut info_iter = infos.drain(..);
     for mut group in groups.drain(..) {
         let info = info_iter.next();
@@ -241,6 +244,7 @@ fn filter_and_register_groups(
         if group.len() >= 2 {
             if let Some(existing_info) = info {
                 let updated = if group.len() != before {
+                    any_reanalyzed = true;
                     analyze_group(&mut group, sort_order, ext_priorities)
                 } else {
                     existing_info
@@ -253,6 +257,9 @@ fn filter_and_register_groups(
     drop(info_iter);
     *groups = kept_groups;
     *infos = kept_infos;
+    if any_reanalyzed {
+        scanner::sort_duplicate_groups(groups, infos, group_sort, identical_first);
+    }
 
     let group_data: Vec<Vec<_>> = groups
         .iter()
@@ -299,9 +306,17 @@ struct Cli {
     #[arg(long)]
     pixel_hash: bool,
 
-    /// Sort order for view mode and duplicate groups: name, name-desc, name-natural, name-natural-desc, date, date-desc, size, size-desc, random, exif-date, exif-date-desc, location
-    #[arg(long, default_value = "name")]
-    sort: String,
+    /// Sort order for view mode and files within duplicate groups: name, name-desc, name-natural, name-natural-desc, date, date-desc, size, size-desc, resolution, resolution-desc, random, exif-date, exif-date-desc, location
+    #[arg(long)]
+    sort: Option<String>,
+
+    /// Sort order for duplicate groups themselves (overrides [grouping].group_sort in phdupes.conf): distance (default), resolution-desc, resolution, date-desc, date, size-desc, size, count-desc, count, name-natural, name-natural-desc
+    #[arg(long)]
+    group_sort: Option<String>,
+
+    /// Place bit-/pixel-identical duplicate groups ahead of perceptual-only groups (overrides [grouping].identical_first in phdupes.conf)
+    #[arg(long)]
+    identical_first: Option<bool>,
 
     /// Launch the terminal UI (ratatui) instead of CLI output (or GUI in view mode)
     #[arg(long)]
@@ -392,27 +407,18 @@ impl Cli {
             ));
         }
 
-        let valid_sorts = [
-            "name",
-            "name-desc",
-            "name-natural",
-            "name-natural-desc",
-            "date",
-            "date-desc",
-            "size",
-            "size-desc",
-            "random",
-            "exif-date",
-            "exif-date-desc",
-            "location",
-        ];
-        let sort_lower = self.sort.to_lowercase();
-        if !valid_sorts.contains(&sort_lower.as_str()) {
-            return Err(format!(
-                "Invalid sort '{}'. Use one of: {}",
-                self.sort,
-                valid_sorts.join(", ")
-            ));
+        if let Some(ref sort) = self.sort {
+            let sort_lower = sort.to_ascii_lowercase();
+            if !scanner::VALID_FILE_SORTS.contains(&sort_lower.as_str()) {
+                return Err(format!(
+                    "Invalid sort '{sort}'. Use one of: {}",
+                    scanner::VALID_FILE_SORTS.join(", ")
+                ));
+            }
+        }
+
+        if let Some(ref group_sort) = self.group_sort {
+            group_sort.parse::<configs::GroupSortOrder>()?;
         }
 
         if self.use_tui && self.use_gui {
@@ -808,7 +814,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         std::process::exit(1);
     }
 
-    let sort_order = if args.shuffle { "random".to_string() } else { args.sort.to_lowercase() };
+    let sort_order = if args.shuffle {
+        "random".to_string()
+    } else {
+        args.sort.as_deref().unwrap_or("name").to_ascii_lowercase()
+    };
     let is_view_mode = args.is_view_mode();
     let hash_algorithm = args.hash_algorithm();
 
@@ -1145,12 +1155,38 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Duplicate detection modes require AppContext with selected algorithm
     let ctx = AppContext::with_algorithm(hash_algorithm)?;
 
+    let dup_sort_order = if let Some(ref cli_sort) = args.sort {
+        cli_sort.to_ascii_lowercase()
+    } else if let Some(ref cfg_sort) = ctx.grouping_config.file_sort {
+        let lower = cfg_sort.to_ascii_lowercase();
+        if scanner::VALID_FILE_SORTS.contains(&lower.as_str()) {
+            lower
+        } else {
+            eprintln!(
+                "Warning: ignoring invalid [grouping].file_sort '{cfg_sort}' in phdupes.conf; using 'name'."
+            );
+            "name".to_string()
+        }
+    } else {
+        "name".to_string()
+    };
+
+    let group_sort = match args.group_sort.as_deref() {
+        Some(raw) => {
+            raw.parse::<configs::GroupSortOrder>().unwrap_or(ctx.grouping_config.group_sort)
+        },
+        None => ctx.grouping_config.group_sort,
+    };
+    let identical_first = args.identical_first.unwrap_or(ctx.grouping_config.identical_first);
+
     let similarity = args.get_similarity();
     let scan_config = ScanConfig {
         paths: args.paths.clone(),
         rehash: args.rehash,
         similarity,
-        group_by: sort_order.clone(),
+        group_by: dup_sort_order.clone(),
+        group_sort,
+        identical_first,
         extensions: ctx.grouping_config.extensions.clone(),
         ignore_same_stem: ctx.grouping_config.ignore_same_stem,
         calc_pixel_hash: args.pixel_hash,
@@ -1191,7 +1227,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         &ctx,
         &mut final_groups,
         &mut final_infos,
-        &sort_order,
+        &dup_sort_order,
+        group_sort,
+        identical_first,
         &ext_priorities,
     );
     println!("Found {} duplicate groups using PDQ hash.", final_groups.len());
@@ -1202,9 +1240,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             final_infos,
             args.relative_times,
             args.use_trash,
-            sort_order,
+            dup_sort_order,
             ext_priorities,
-        );
+        )
+        .with_group_sort(group_sort, identical_first);
         state.move_target = args.move_marked.clone();
 
         println!("Launching TUI...");
@@ -1345,6 +1384,29 @@ blake3: cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc  pdqhas
         let bad_sort =
             Cli::try_parse_from(["phdupes", "--sort", "invalid", "."]).expect("should parse");
         assert!(bad_sort.validate().is_err());
+
+        let res_sort = Cli::try_parse_from(["phdupes", "--sort", "resolution-desc", "."])
+            .expect("should parse");
+        assert!(res_sort.validate().is_ok());
+
+        let group_sort_ok = Cli::try_parse_from([
+            "phdupes",
+            "--group-sort",
+            "resolution-desc",
+            "--identical-first",
+            "false",
+            ".",
+        ])
+        .expect("should parse");
+        assert!(group_sort_ok.validate().is_ok());
+
+        let group_sort_default =
+            Cli::try_parse_from(["phdupes", "--group-sort", "default", "."]).expect("should parse");
+        assert!(group_sort_default.validate().is_ok());
+
+        let bad_group_sort =
+            Cli::try_parse_from(["phdupes", "--group-sort", "invalid", "."]).expect("should parse");
+        assert!(bad_group_sort.validate().is_err());
 
         let both_ui =
             Cli::try_parse_from(["phdupes", "--use-tui", "--use-gui", "."]).expect("should parse");

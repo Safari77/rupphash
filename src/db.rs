@@ -29,7 +29,8 @@ pub use crate::configs::{
 };
 use crate::{
     configs::{
-        load_or_init_config, save_gui_config as save_gui_cfg, save_map_selection as save_map_sel,
+        load_or_init_config, save_grouping_config as save_grouping_cfg,
+        save_gui_config as save_gui_cfg, save_map_selection as save_map_sel,
     },
     image_features::ImageFeatures,
 };
@@ -2087,6 +2088,14 @@ impl AppContext {
     /// Returns [`DbError`] if the config cannot be read, parsed, or written.
     pub fn save_gui_config(&self, gui_config: &GuiConfig) -> Result<(), DbError> {
         Ok(save_gui_cfg(gui_config)?)
+    }
+
+    /// Persist updated grouping/sorting settings to `phdupes.conf`.
+    ///
+    /// # Errors
+    /// Returns [`DbError`] if the config cannot be read, parsed, or written.
+    pub fn save_grouping_config(&self, grouping_config: &GroupingConfig) -> Result<(), DbError> {
+        Ok(save_grouping_cfg(grouping_config)?)
     }
 }
 

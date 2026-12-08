@@ -60,7 +60,9 @@ N                    : Open GPS Map panel; Press again to connect markers with l
 G                    : Toggle EXIF Local time/GPS (UTC) in Solar Position calcs
 H                    : Toggle Relative Times (e.g., "1h 20s ago" vs absolute date)
 P                    : Toggle Path Visibility depth in the sidebar
-T                    : Open Sort Order menu (Name, Date, Size, Random)
+T                    : Open Sort Order menu (View mode: Name, Date, Size, Resolution,
+                       EXIF Date, Random, Location; Duplicate mode: separate Group
+                       Order & Within-Group File Order + Save as Default to phdupes.conf)
 
 INTERFACE LAYOUT
 ------------------------------------------------------------------------------
