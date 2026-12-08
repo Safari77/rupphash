@@ -24,7 +24,6 @@ file-id = "0.2"
 flate2 = { version = "1.1", features = [
   "rust_backend",
 ], default-features = false }
-geo = { version = "0.33", features = ["serde"] }
 getrandom = "0.4"
 hayro = "0"
 hayro-syntax = "0"
@@ -83,7 +82,7 @@ egui = { version = "0.38", default-features = false, features = [
 egui_extras = { version = "0.38", features = ["all_loaders"] }
 egui-wgpu = "0.38"
 walkers = { version = "0.68", features = ["mvt"] }
-#walkers = { git = "https://github.com/Safari77/walkers", branch = "main" }
+geo = { version = "0.33", features = ["serde"] }
 roaring = { version = "0.12", features = ["serde"] }
 skrifa = "0.50"
 env_logger = "0.11"
