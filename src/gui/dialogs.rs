@@ -49,6 +49,8 @@ pub(super) fn handle_input(
             || app.state.show_sort_selection
         {
             *intent.borrow_mut() = Some(InputIntent::Cancel);
+        } else if app.similar_filter.is_some() {
+            app.exit_similar_filter();
         } else {
             *intent.borrow_mut() = Some(InputIntent::Quit);
         }
@@ -107,15 +109,12 @@ pub(super) fn handle_input(
         && app.state.error_popup.is_none()
     {
         // Calculate total directory count (parent + subdirs) for view mode navigation
-        // In flatten mode, there are no directories to navigate
-        let has_parent = app.state.view_mode
-            && !app.state.view_mode_flatten
-            && app.current_dir.as_ref().and_then(|c| c.parent()).is_some();
-        let total_dirs = if app.state.view_mode && !app.state.view_mode_flatten {
-            usize::from(has_parent).saturating_add(app.subdirs.len())
-        } else {
-            0
-        };
+        // In flatten mode or Find Similar filter mode, directories are hidden
+        let show_dirs =
+            app.state.view_mode && !app.state.view_mode_flatten && app.similar_filter.is_none();
+        let has_parent = show_dirs && app.current_dir.as_ref().and_then(|c| c.parent()).is_some();
+        let total_dirs =
+            if show_dirs { usize::from(has_parent).saturating_add(app.subdirs.len()) } else { 0 };
         let has_files = app.state.groups.first().is_some_and(|g| !g.is_empty());
         let plain = ctx.input(|i| !i.modifiers.ctrl && !i.modifiers.command && !i.modifiers.alt);
 
@@ -217,9 +216,9 @@ pub(super) fn handle_input(
             }
         }
 
-        // PageDown - in view mode, handle directories too (disabled in flatten mode)
+        // PageDown - in view mode, handle directories too (disabled in flatten / Find Similar)
         if ctx.input(|i| !i.modifiers.shift && i.key_pressed(egui::Key::PageDown)) {
-            if app.state.view_mode && !app.state.view_mode_flatten {
+            if show_dirs {
                 let has_parent = app.current_dir.as_ref().and_then(|c| c.parent()).is_some();
                 let total_dirs = usize::from(has_parent).saturating_add(app.subdirs.len());
                 let total_files = app.state.groups.first().map(|g| g.len()).unwrap_or(0);
@@ -254,9 +253,9 @@ pub(super) fn handle_input(
             *intent.borrow_mut() = Some(InputIntent::NextGroupByDist);
         }
 
-        // PageUp - in view mode, handle directories too (disabled in flatten mode)
+        // PageUp - in view mode, handle directories too (disabled in flatten / Find Similar)
         if ctx.input(|i| !i.modifiers.shift && i.key_pressed(egui::Key::PageUp)) {
-            if app.state.view_mode && !app.state.view_mode_flatten {
+            if show_dirs {
                 let has_parent = app.current_dir.as_ref().and_then(|c| c.parent()).is_some();
                 let total_dirs = usize::from(has_parent).saturating_add(app.subdirs.len());
                 let page_size = 15usize;
@@ -287,9 +286,9 @@ pub(super) fn handle_input(
         }
 
         // Home - in view mode, go to first directory (or first file if no dirs)
-        // In flatten mode, just go to first file
+        // In flatten / Find Similar mode, just go to first file
         if ctx.input(|i| i.key_pressed(egui::Key::Home)) {
-            if app.state.view_mode && !app.state.view_mode_flatten {
+            if show_dirs {
                 let has_parent = app.current_dir.as_ref().and_then(|c| c.parent()).is_some();
                 let total_dirs = usize::from(has_parent).saturating_add(app.subdirs.len());
                 if total_dirs > 0 {
@@ -304,9 +303,9 @@ pub(super) fn handle_input(
         }
 
         // End - in view mode, go to last file (or last directory if no files)
-        // In flatten mode, just go to last file
+        // In flatten / Find Similar mode, just go to last file
         if ctx.input(|i| i.key_pressed(egui::Key::End)) {
-            if app.state.view_mode && !app.state.view_mode_flatten {
+            if show_dirs {
                 let total_files = app.state.groups.first().map(|g| g.len()).unwrap_or(0);
                 if total_files > 0 {
                     app.dir_selection_idx = None;
@@ -539,6 +538,15 @@ pub(super) fn handle_input(
             }
         }
 
+        // View Mode Only: Find Similar to current image (J toggles, Shift+J re-pivots)
+        if app.state.view_mode && plain && ctx.input(|i| i.key_pressed(egui::Key::J)) {
+            if ctx.input(|i| i.modifiers.shift) {
+                *intent.borrow_mut() = Some(InputIntent::RepivotFindSimilar);
+            } else {
+                *intent.borrow_mut() = Some(InputIntent::ToggleFindSimilar);
+            }
+        }
+
         // View Mode Only
         // Directory navigation is disabled in flatten mode (--view-flatten)
         if app.state.view_mode && !app.state.view_mode_flatten {
@@ -628,6 +636,32 @@ pub(super) fn handle_dialogs(
         }
         app.last_preload_pos = None;
         app.cache_dirty = true;
+    };
+
+    let handle_removal_intent = |app: &mut GuiApp, removal_intent: InputIntent| {
+        let before: Option<std::collections::HashSet<std::path::PathBuf>> =
+            app.similar_filter.is_some().then(|| {
+                app.state
+                    .groups
+                    .first()
+                    .map(|g| g.iter().map(|f| f.path.clone()).collect())
+                    .unwrap_or_default()
+            });
+        app.state.handle_input(removal_intent);
+        if let Some(prev) = before {
+            let after: std::collections::HashSet<&std::path::Path> = app
+                .state
+                .groups
+                .first()
+                .map(|g| g.iter().map(|f| f.path.as_path()).collect())
+                .unwrap_or_default();
+            let removed: std::collections::HashSet<std::path::PathBuf> =
+                prev.into_iter().filter(|p| !after.contains(p.as_path())).collect();
+            if let Some(ref mut filter) = app.similar_filter {
+                filter.sync_removed_paths(&removed);
+            }
+        }
+        rebuild_view_index(app);
     };
 
     let pending = intent.borrow().clone();
@@ -813,11 +847,22 @@ pub(super) fn handle_dialogs(
                     }
                 }
             },
+            InputIntent::ToggleFindSimilar => {
+                if app.similar_filter.is_some() {
+                    app.exit_similar_filter();
+                } else {
+                    app.enter_similar_filter();
+                }
+            },
+            InputIntent::RepivotFindSimilar => {
+                app.repivot_similar_filter();
+            },
             InputIntent::ConfirmDelete
             | InputIntent::ConfirmDeleteImmediate
-            | InputIntent::ConfirmMoveMarked
-            | InputIntent::DeleteImmediate
-            | InputIntent::ChangeSortOrder(_) => {
+            | InputIntent::ConfirmMoveMarked => {
+                handle_removal_intent(app, i);
+            },
+            InputIntent::DeleteImmediate | InputIntent::ChangeSortOrder(_) => {
                 app.state.handle_input(i);
                 rebuild_view_index(app);
             },
@@ -840,8 +885,7 @@ pub(super) fn handle_dialogs(
     // Handle Y/N keys for confirmation dialogs
     if app.state.show_confirmation {
         if ctx.input(|i| i.key_pressed(egui::Key::Y)) {
-            app.state.handle_input(InputIntent::ConfirmDelete);
-            rebuild_view_index(app);
+            handle_removal_intent(app, InputIntent::ConfirmDelete);
         } else if ctx.input(|i| i.key_pressed(egui::Key::N)) {
             app.state.handle_input(InputIntent::Cancel);
         }
@@ -855,8 +899,7 @@ pub(super) fn handle_dialogs(
             ));
             ui.horizontal(|ui| {
                 if ui.button("Yes (y)").clicked() {
-                    app.state.handle_input(InputIntent::ConfirmDelete);
-                    rebuild_view_index(app);
+                    handle_removal_intent(app, InputIntent::ConfirmDelete);
                 }
                 if ui.button("No (n)").clicked() {
                     app.state.handle_input(InputIntent::Cancel);
@@ -867,8 +910,7 @@ pub(super) fn handle_dialogs(
 
     if app.state.show_delete_immediate_confirmation {
         if ctx.input(|i| i.key_pressed(egui::Key::Y)) {
-            app.state.handle_input(InputIntent::ConfirmDeleteImmediate);
-            rebuild_view_index(app);
+            handle_removal_intent(app, InputIntent::ConfirmDeleteImmediate);
         } else if ctx.input(|i| i.key_pressed(egui::Key::N)) {
             app.state.handle_input(InputIntent::Cancel);
         }
@@ -881,8 +923,7 @@ pub(super) fn handle_dialogs(
             ui.label(format!("Delete current file?\n{}", filename));
             ui.horizontal(|ui| {
                 if ui.button("Yes (y)").clicked() {
-                    app.state.handle_input(InputIntent::ConfirmDeleteImmediate);
-                    rebuild_view_index(app);
+                    handle_removal_intent(app, InputIntent::ConfirmDeleteImmediate);
                 }
                 if ui.button("No (n)").clicked() {
                     app.state.handle_input(InputIntent::Cancel);
@@ -917,8 +958,7 @@ pub(super) fn handle_dialogs(
 
     if app.state.show_move_confirmation {
         if ctx.input(|i| i.key_pressed(egui::Key::Y)) {
-            app.state.handle_input(InputIntent::ConfirmMoveMarked);
-            rebuild_view_index(app);
+            handle_removal_intent(app, InputIntent::ConfirmMoveMarked);
         } else if ctx.input(|i| i.key_pressed(egui::Key::N)) {
             app.state.handle_input(InputIntent::Cancel);
         }
@@ -955,8 +995,7 @@ pub(super) fn handle_dialogs(
             ui.label(format!("{}{}", msg, info));
             ui.horizontal(|ui| {
                 if ui.button("Yes (y)").clicked() {
-                    app.state.handle_input(InputIntent::ConfirmMoveMarked);
-                    rebuild_view_index(app);
+                    handle_removal_intent(app, InputIntent::ConfirmMoveMarked);
                 }
                 if ui.button("No (n)").clicked() {
                     app.state.handle_input(InputIntent::Cancel);
@@ -1407,6 +1446,7 @@ pub(super) fn handle_dialogs(
 
         if submit {
             // Clean up all path-keyed caches for the old path immediately
+            let renamed_old_path = app.state.renaming.as_ref().map(|s| s.original_path.clone());
             if let Some(state) = &app.state.renaming {
                 let old_path = &state.original_path;
                 app.raw_cache.remove(old_path);
@@ -1425,12 +1465,24 @@ pub(super) fn handle_dialogs(
             app.state.handle_input(InputIntent::SubmitRename(app.rename_input.clone()));
             app.completion_candidates.clear();
 
-            // Re-ingest GPS marker at the new path if the renamed file had coordinates
+            // Sync Find Similar backup list and re-ingest GPS marker at the new path
             if let Some(group) = app.state.groups.get(app.state.current_group_idx)
                 && let Some(file) = group.get(app.state.current_file_idx)
-                && let Some(pos) = file.gps_pos
             {
-                app.gps_map.add_marker(file.path.clone(), pos.y(), pos.x(), file.exif_timestamp);
+                if let Some(ref old_path) = renamed_old_path
+                    && old_path != &file.path
+                    && let Some(ref mut filter) = app.similar_filter
+                {
+                    filter.sync_renamed_path(old_path, &file.path);
+                }
+                if let Some(pos) = file.gps_pos {
+                    app.gps_map.add_marker(
+                        file.path.clone(),
+                        pos.y(),
+                        pos.x(),
+                        file.exif_timestamp,
+                    );
+                }
             }
 
             app.last_preload_pos = None;
@@ -1510,8 +1562,16 @@ pub(super) fn handle_dialogs(
                         app.gps_map.sort_by_exif_timestamp =
                             sort == "exif-date" || sort == "exif-date-desc";
                         app.gps_map.markers_needs_sort = true; // Force re-sort with new mode
-                        app.state.handle_input(InputIntent::ChangeSortOrder(sort));
-                        rebuild_view_index(app);
+                        if let Some(ref mut filter) = app.similar_filter {
+                            // Keep backed-up list sorted in the user's chosen order while
+                            // preserving distance order in the active Find Similar view.
+                            scanner::sort_files(&mut filter.backup_files, &sort);
+                            app.state.group_by = sort;
+                            app.state.show_sort_selection = false;
+                        } else {
+                            app.state.handle_input(InputIntent::ChangeSortOrder(sort));
+                            rebuild_view_index(app);
+                        }
                     }
                     app.cache_dirty = true;
                 }

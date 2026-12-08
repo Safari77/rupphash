@@ -58,10 +58,12 @@ pub enum InputIntent {
     PrevSearchResult,
     CancelSearch,
     FindInMap,
-    IgnoreCurrent, // Q key: ignore marked files or current file (duplicate mode)
-    IgnoreGroup,   // Ctrl+Q: ignore all files in current group (duplicate mode)
-    ToggleLut,     // Key '3' logic for 3D LUT
-    CycleLut,      // Key '4' to switch to next LUT
+    IgnoreCurrent,      // Q key: ignore marked files or current file (duplicate mode)
+    IgnoreGroup,        // Ctrl+Q: ignore all files in current group (duplicate mode)
+    ToggleLut,          // Key '3' logic for 3D LUT
+    CycleLut,           // Key '4' to switch to next LUT
+    ToggleFindSimilar,  // Key 'J' in view mode: toggle in-place Find Similar filter
+    RepivotFindSimilar, // Shift+J in view mode: re-pivot Find Similar to current match
 }
 
 #[derive(Debug, Clone)]
@@ -609,7 +611,9 @@ impl AppState {
             InputIntent::PrevSearchResult => {
                 self.jump_search(false);
             },
-            InputIntent::FindInMap => { // handled in handle_dialogs
+            InputIntent::FindInMap
+            | InputIntent::ToggleFindSimilar
+            | InputIntent::RepivotFindSimilar => { // handled in handle_dialogs
             },
             InputIntent::ChangeSortOrder(_) => {},
             InputIntent::ChangeGroupSort { order, identical_first } => {

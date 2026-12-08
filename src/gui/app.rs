@@ -320,6 +320,9 @@ pub struct GuiApp {
     // Selection snapshot preserved across async view-flatten refreshes
     pending_selection_restore: Option<SelectionSnapshot>,
 
+    // In-place Find Similar filter (view / view-flatten mode)
+    pub(super) similar_filter: Option<super::similar::SimilarFilterState>,
+
     // --- Fullscreen ---
     // Last `state.is_fullscreen` value we pushed to the windowing system.
     // None until the first frame, where we adopt whatever the window already is
@@ -589,6 +592,7 @@ impl GuiApp {
             fullscreen_sent_at: None,
             luts3d: Vec::new(),
             lut_gpu_resources: Vec::new(),
+            similar_filter: None,
         }
     }
 
@@ -1181,6 +1185,7 @@ impl GuiApp {
             self.file_index.clear();
             self.enrichment_rx = None;
             self.pending_selection_restore = None;
+            self.cancel_similar_filter();
 
             // Background directory scanning with batch database lookups
             let sort_order = self.view_mode_sort.clone().unwrap_or_else(|| "name".to_string());
@@ -1251,13 +1256,19 @@ impl GuiApp {
                 .map(|g| g.iter().map(|f| f.path.clone()).collect())
                 .unwrap_or_default();
 
-            // Snapshot existing metadata by inode to preserve resolution/hashes across refreshes
-            let existing: HashMap<u128, FileMetadata> = self
-                .state
-                .groups
-                .first()
-                .map(|g| g.iter().map(|f| (f.unique_file_id, f.clone())).collect())
-                .unwrap_or_default();
+            // Snapshot existing metadata by inode to preserve resolution/hashes across refreshes.
+            // When Find Similar is active, snapshot from the full unfiltered backup list so
+            // non-matching files are not lost or re-read from disk.
+            let existing: HashMap<u128, FileMetadata> =
+                if let Some(ref filter) = self.similar_filter {
+                    filter.backup_files.iter().map(|f| (f.unique_file_id, f.clone())).collect()
+                } else {
+                    self.state
+                        .groups
+                        .first()
+                        .map(|g| g.iter().map(|f| (f.unique_file_id, f.clone())).collect())
+                        .unwrap_or_default()
+                };
 
             self.subdirs.clear();
             let mut new_files = Vec::new();
@@ -1288,38 +1299,48 @@ impl GuiApp {
                                     recovered.modified = modified;
                                     new_files.push(recovered);
                                 } else {
-                                    // lookup_cached_features now returns Option<ImageFeatures>
                                     let cached =
-                                        self.ctx.lookup_cached_features(&meta, unique_file_id);
+                                        self.ctx.lookup_cached_view_entry(&meta, unique_file_id);
 
-                                    // Extract fields from ImageFeatures if found.
-                                    // pdq_quality rides along in the same record.
                                     let (
                                         resolution,
                                         orientation,
                                         gps_pos,
                                         exif_timestamp,
                                         pdq_quality,
-                                    ) = if let Some(feats) = cached {
-                                        (
-                                            feats.resolution(),
-                                            feats.orientation(),
-                                            feats.gps_pos(),
-                                            feats.exif_timestamp(),
-                                            feats.pdq_quality(),
-                                        )
+                                        pdqhash,
+                                        content_hash,
+                                    ) = if let Some(entry) = cached {
+                                        let (res, orient, gps, ts, qual) =
+                                            if let Some(ref feats) = entry.features {
+                                                (
+                                                    feats.resolution(),
+                                                    feats.orientation(),
+                                                    feats.gps_pos(),
+                                                    feats.exif_timestamp(),
+                                                    feats.pdq_quality(),
+                                                )
+                                            } else {
+                                                (None, 1, None, None, None)
+                                            };
+                                        let ch = if entry.features.is_some() {
+                                            entry.content_hash
+                                        } else {
+                                            [0u8; 32]
+                                        };
+                                        (res, orient, gps, ts, qual, entry.pdqhash, ch)
                                     } else {
-                                        (None, 1, None, None, None)
+                                        (None, 1, None, None, None, None, [0u8; 32])
                                     };
 
                                     new_files.push(FileMetadata {
                                         path: canonical,
                                         size,
                                         modified,
-                                        pdqhash: None,
+                                        pdqhash,
                                         pdq_quality,
                                         resolution,
-                                        content_hash: [0u8; 32],
+                                        content_hash,
                                         pixel_hash: None,
                                         orientation,
                                         gps_pos,
@@ -1358,14 +1379,33 @@ impl GuiApp {
                     self.migrate_renamed_path(&old_path, &new_path);
                 }
 
-                // Rebuild file_index for O(1) lookup
-                self.file_index =
-                    new_files.iter().enumerate().map(|(idx, f)| (f.unique_file_id, idx)).collect();
-                self.state.groups = vec![new_files];
-                self.state.group_infos = vec![GroupInfo { max_dist: 0, status: GroupStatus::None }];
-                self.state.last_file_count = self.state.groups.first().map_or(0, |g| g.len());
-                // File list changed — force layout cache + scroll area rebuild
-                self.cache_dirty = true;
+                if let Some(ref mut filter) = self.similar_filter {
+                    filter.backup_files = new_files;
+                    let filtered = filter.rebuild_filtered();
+                    self.file_index = filtered
+                        .iter()
+                        .enumerate()
+                        .map(|(idx, f)| (f.unique_file_id, idx))
+                        .collect();
+                    self.state.groups = vec![filtered];
+                    self.state.group_infos =
+                        vec![GroupInfo { max_dist: 0, status: GroupStatus::None }];
+                    self.state.last_file_count = self.state.groups.first().map_or(0, |g| g.len());
+                    self.cache_dirty = true;
+                } else {
+                    // Rebuild file_index for O(1) lookup
+                    self.file_index = new_files
+                        .iter()
+                        .enumerate()
+                        .map(|(idx, f)| (f.unique_file_id, idx))
+                        .collect();
+                    self.state.groups = vec![new_files];
+                    self.state.group_infos =
+                        vec![GroupInfo { max_dist: 0, status: GroupStatus::None }];
+                    self.state.last_file_count = self.state.groups.first().map_or(0, |g| g.len());
+                    // File list changed — force layout cache + scroll area rebuild
+                    self.cache_dirty = true;
+                }
 
                 // Restore selection: follow the previously-viewed file by path or FileId
                 let group_len = self.state.groups.first().map_or(0, |g| g.len());
@@ -1430,6 +1470,9 @@ impl GuiApp {
         }
         if self.state.marked_for_deletion.remove(old_path) {
             self.state.marked_for_deletion.insert(new_buf.clone());
+        }
+        if let Some(ref mut filter) = self.similar_filter {
+            filter.sync_renamed_path(old_path, new_path);
         }
         self.gps_map.rename_marker(old_path, new_buf);
         self.clear_retry_state_for_path(old_path);
@@ -2724,6 +2767,22 @@ impl GuiApp {
                                 );
                             }
                         }
+
+                        // Keep backed-up full list synced while Find Similar filter is active
+                        if let Some(ref mut filter) = self.similar_filter
+                            && let Some(backup) = filter
+                                .backup_files
+                                .iter_mut()
+                                .find(|f| f.unique_file_id == result.unique_file_id)
+                        {
+                            backup.content_hash = result.content_hash;
+                            if result.gps_pos.is_some() {
+                                backup.gps_pos = result.gps_pos;
+                            }
+                            if result.exif_timestamp.is_some() {
+                                backup.exif_timestamp = result.exif_timestamp;
+                            }
+                        }
                     },
                     Err(crossbeam_channel::TryRecvError::Empty) => break,
                     Err(crossbeam_channel::TryRecvError::Disconnected) => {
@@ -2787,6 +2846,7 @@ impl GuiApp {
             self.state.group_infos = vec![GroupInfo { max_dist: 0, status: GroupStatus::None }];
             self.file_index.clear();
             self.enrichment_rx = None;
+            self.cancel_similar_filter();
             self.state.is_loading = count > 0;
             self.cache_dirty = true;
             self.last_preload_pos = None;
@@ -2794,6 +2854,303 @@ impl GuiApp {
             // Duplicate mode: trigger full rescan
             self.state.marked_for_deletion.clear();
             self.state.is_loading = true;
+        }
+    }
+
+    fn try_load_cached_dihedral_hashes(
+        &self,
+        file: &FileMetadata,
+    ) -> Option<([[u8; 32]; 8], Option<u16>)> {
+        let mut session = self.ctx.read_session().ok()?;
+        let ch = if file.content_hash != [0u8; 32] {
+            file.content_hash
+        } else {
+            let meta = fs::metadata(&file.path).ok()?;
+            let meta_key = crate::db::compute_meta_key_from_metadata(
+                &self.ctx.meta_key,
+                &meta,
+                file.unique_file_id,
+            );
+            let ch = session.get_content_hash(&meta_key).ok()??;
+            if ch == [0u8; 32] {
+                return None;
+            }
+            ch
+        };
+        let coeffs = session.get_coefficients(&ch).ok()??;
+        let arr = <[f32; 256]>::try_from(coeffs.as_slice()).ok()?;
+        let dihedral = crate::pdqhash::PdqFeatures { coefficients: arr }.generate_dihedral_hashes();
+        let quality = file
+            .pdq_quality
+            .or_else(|| session.get_features(&ch).ok().flatten().and_then(|f| f.pdq_quality()));
+        Some((dihedral, quality))
+    }
+
+    /// Start in-place Find Similar filtering anchored on the currently selected image.
+    pub(super) fn enter_similar_filter(&mut self) {
+        if !self.state.view_mode || self.state.is_loading {
+            return;
+        }
+        let Some(anchor) =
+            self.state.groups.first().and_then(|g| g.get(self.state.current_file_idx)).cloned()
+        else {
+            self.set_status("No image selected for Find Similar.".to_string(), true);
+            return;
+        };
+
+        let backup_files = if let Some(existing) = self.similar_filter.take() {
+            existing.into_backup_files()
+        } else {
+            self.state.groups.first().cloned().unwrap_or_default()
+        };
+
+        let threshold = self.scan_config.similarity.min(super::similar::SIMILAR_THRESHOLD_MAX);
+        self.start_similar_filter_with_backup(anchor, backup_files, threshold);
+    }
+
+    /// Re-pivot an active Find Similar filter onto the currently selected match.
+    pub(super) fn repivot_similar_filter(&mut self) {
+        if !self.state.view_mode || self.state.is_loading {
+            return;
+        }
+        let Some(anchor) =
+            self.state.groups.first().and_then(|g| g.get(self.state.current_file_idx)).cloned()
+        else {
+            return;
+        };
+
+        let (backup_files, threshold) = if let Some(existing) = self.similar_filter.take() {
+            let t = existing.threshold;
+            (existing.into_backup_files(), t)
+        } else {
+            let files = self.state.groups.first().cloned().unwrap_or_default();
+            let t = self.scan_config.similarity.min(super::similar::SIMILAR_THRESHOLD_MAX);
+            (files, t)
+        };
+
+        self.start_similar_filter_with_backup(anchor, backup_files, threshold);
+    }
+
+    fn start_similar_filter_with_backup(
+        &mut self,
+        anchor: FileMetadata,
+        backup_files: Vec<FileMetadata>,
+        threshold: u32,
+    ) {
+        let cached_dihedral = self.try_load_cached_dihedral_hashes(&anchor);
+        let (anchor_dihedral_hashes, anchor_quality) = match cached_dihedral {
+            Some((hashes, quality)) => (Some(hashes), quality.or(anchor.pdq_quality)),
+            None => (None, anchor.pdq_quality),
+        };
+
+        let uncached_candidates: Vec<(PathBuf, u128)> = backup_files
+            .iter()
+            .filter(|f| f.path != anchor.path && f.pdqhash.is_none())
+            .map(|f| (f.path.clone(), f.unique_file_id))
+            .collect();
+
+        let anchor_to_hash = if anchor_dihedral_hashes.is_none() {
+            Some((anchor.path.clone(), anchor.unique_file_id))
+        } else {
+            None
+        };
+
+        let hashing_total = uncached_candidates.len();
+        let hashing_cancel = Arc::new(AtomicBool::new(false));
+        let hashing_rx = if anchor_to_hash.is_some() || !uncached_candidates.is_empty() {
+            let (tx, rx) = unbounded();
+            scanner::spawn_background_pdq_hashing(
+                anchor_to_hash,
+                uncached_candidates,
+                Arc::clone(&self.ctx),
+                self.db_tx.clone(),
+                Arc::clone(&hashing_cancel),
+                tx,
+                self.egui_ctx.clone(),
+            );
+            Some(rx)
+        } else {
+            None
+        };
+
+        let mut filter = super::similar::SimilarFilterState {
+            anchor_path: anchor.path.clone(),
+            anchor_dihedral_hashes,
+            anchor_quality,
+            anchor_hash_failed: false,
+            threshold,
+            backup_files,
+            distances: HashMap::new(),
+            hashing_total,
+            hashing_done: 0,
+            hashing_rx,
+            hashing_cancel,
+        };
+
+        let filtered = filter.rebuild_filtered();
+        let match_count = filter.match_count(filtered.len());
+        self.file_index =
+            filtered.iter().enumerate().map(|(idx, f)| (f.unique_file_id, idx)).collect();
+        self.state.groups = vec![filtered];
+        self.state.group_infos = vec![GroupInfo { max_dist: 0, status: GroupStatus::None }];
+        self.state.current_group_idx = 0;
+        self.state.current_file_idx = 0;
+        self.dir_selection_idx = None;
+        self.state.last_file_count = self.state.groups.first().map_or(0, Vec::len);
+        self.state.selection_changed = true;
+        self.last_preload_pos = None;
+        self.cache_dirty = true;
+
+        let hashing_note = if filter.hashing_rx.is_some() {
+            format!(" (hashing {hashing_total} uncached...)")
+        } else {
+            String::new()
+        };
+        self.similar_filter = Some(filter);
+        self.set_status(
+            format!("Find Similar: {match_count} matches (max dist {threshold}){hashing_note}"),
+            false,
+        );
+    }
+
+    /// Exit Find Similar mode, restoring the full file list and keeping selection on the
+    /// currently viewed image.
+    pub(super) fn exit_similar_filter(&mut self) {
+        let Some(filter) = self.similar_filter.take() else {
+            return;
+        };
+
+        let selected_path = self.state.get_current_image_path().cloned();
+        let restored = filter.into_backup_files();
+        let target_idx = selected_path
+            .as_deref()
+            .and_then(|p| restored.iter().position(|f| f.path == p))
+            .unwrap_or(0)
+            .min(restored.len().saturating_sub(1));
+
+        self.file_index =
+            restored.iter().enumerate().map(|(idx, f)| (f.unique_file_id, idx)).collect();
+        self.state.groups = vec![restored];
+        self.state.group_infos = vec![GroupInfo { max_dist: 0, status: GroupStatus::None }];
+        self.state.current_group_idx = 0;
+        self.state.current_file_idx = target_idx;
+        self.dir_selection_idx = None;
+        self.state.last_file_count = self.state.groups.first().map_or(0, Vec::len);
+        self.state.selection_changed = true;
+        self.last_preload_pos = None;
+        self.cache_dirty = true;
+        self.set_status("Returned to all files.".to_string(), false);
+    }
+
+    /// Cancel Find Similar mode without restoring `backup_files` (used on folder switch / full rescan).
+    pub(super) fn cancel_similar_filter(&mut self) {
+        if let Some(mut filter) = self.similar_filter.take() {
+            filter.cancel_hashing();
+        }
+    }
+
+    /// Rebuild the active filtered list from `similar_filter.backup_files`, preserving the
+    /// currently selected image if it still matches.
+    pub(super) fn apply_similar_filter_rebuild(&mut self) {
+        let selected_path = self.state.get_current_image_path().cloned();
+        let Some(ref mut filter) = self.similar_filter else {
+            return;
+        };
+        let filtered = filter.rebuild_filtered();
+        let target_idx = selected_path
+            .as_deref()
+            .and_then(|p| filtered.iter().position(|f| f.path == p))
+            .unwrap_or(0)
+            .min(filtered.len().saturating_sub(1));
+
+        self.file_index =
+            filtered.iter().enumerate().map(|(idx, f)| (f.unique_file_id, idx)).collect();
+        self.state.groups = vec![filtered];
+        self.state.group_infos = vec![GroupInfo { max_dist: 0, status: GroupStatus::None }];
+        self.state.current_group_idx = 0;
+        self.state.current_file_idx = target_idx;
+        self.state.last_file_count = self.state.groups.first().map_or(0, Vec::len);
+        self.state.selection_changed = true;
+        self.last_preload_pos = None;
+        self.cache_dirty = true;
+    }
+
+    fn poll_similar_hashing_results(&mut self, ctx: &egui::Context) {
+        let mut needs_rebuild = false;
+        let mut received_any = false;
+        let mut hashing_finished = false;
+
+        if let Some(ref mut filter) = self.similar_filter
+            && let Some(ref rx) = filter.hashing_rx
+        {
+            loop {
+                match rx.try_recv() {
+                    Ok(res) => {
+                        received_any = true;
+                        if res.is_anchor {
+                            if let Some(dihedral) = res.dihedral_hashes {
+                                filter.anchor_dihedral_hashes = Some(dihedral);
+                                filter.anchor_quality = res.pdq_quality.or(filter.anchor_quality);
+                                filter.anchor_hash_failed = false;
+                            } else {
+                                filter.anchor_hash_failed = true;
+                            }
+                            for backup in &mut filter.backup_files {
+                                if backup.unique_file_id == res.unique_file_id {
+                                    if res.pdqhash.is_some() {
+                                        backup.pdqhash = res.pdqhash;
+                                    }
+                                    if res.pdq_quality.is_some() {
+                                        backup.pdq_quality = res.pdq_quality;
+                                    }
+                                }
+                            }
+                            needs_rebuild = true;
+                        } else {
+                            filter.hashing_done = filter.hashing_done.saturating_add(1);
+                            let mut matched_new = false;
+                            for backup in &mut filter.backup_files {
+                                if backup.unique_file_id == res.unique_file_id {
+                                    if let Some(h) = res.pdqhash {
+                                        backup.pdqhash = Some(h);
+                                        if let Some(ref anchor_hashes) =
+                                            filter.anchor_dihedral_hashes
+                                            && super::similar::min_dihedral_distance(
+                                                anchor_hashes,
+                                                &h,
+                                            ) <= filter.threshold
+                                        {
+                                            matched_new = true;
+                                        }
+                                    }
+                                    if res.pdq_quality.is_some() {
+                                        backup.pdq_quality = res.pdq_quality;
+                                    }
+                                }
+                            }
+                            if matched_new {
+                                needs_rebuild = true;
+                            }
+                        }
+                    },
+                    Err(crossbeam_channel::TryRecvError::Empty) => break,
+                    Err(crossbeam_channel::TryRecvError::Disconnected) => {
+                        hashing_finished = true;
+                        break;
+                    },
+                }
+            }
+            if hashing_finished {
+                filter.hashing_rx = None;
+                needs_rebuild = true;
+            }
+        }
+
+        if needs_rebuild {
+            self.apply_similar_filter_rebuild();
+        }
+        if received_any || hashing_finished {
+            ctx.request_repaint();
         }
     }
 
@@ -3616,14 +3973,20 @@ impl GuiApp {
                         egui::vec2(file_rect.width(), row_meta_h),
                     );
 
-                    // In view mode, we don't show content subgroup labels.
-                    let c_label = if self.state.view_mode {
-                        String::new()
-                    } else if let Some(id) = content_id {
-                        format!("C{:<2} ", id) // e.g., "C4  "
-                    } else {
-                        "    ".to_string()
-                    };
+                    // In view mode, show Find Similar distance badge when filtered; otherwise empty.
+                    let (c_label, similar_badge_color) =
+                        if let Some(ref filter) = self.similar_filter {
+                            let is_anchor = file.path == filter.anchor_path;
+                            let dist = filter.distances.get(&file.path).copied();
+                            let (label, col) = super::similar::distance_badge(is_anchor, dist);
+                            (label, Some(col))
+                        } else if self.state.view_mode {
+                            (String::new(), None)
+                        } else if let Some(id) = content_id {
+                            (format!("C{:<2} ", id), None) // e.g., "C4  "
+                        } else {
+                            ("    ".to_string(), None)
+                        };
 
                     let marker_text = format!(
                         "{} {} {} ",
@@ -3660,7 +4023,7 @@ impl GuiApp {
                     let quality_rich = egui::RichText::new(quality_flag)
                         .family(egui::FontFamily::Monospace)
                         .color(egui::Color32::from_rgb(255, 150, 0));
-                    if let Some(col) = marker_color {
+                    if let Some(col) = marker_color.or(similar_badge_color) {
                         marker_rich = marker_rich.color(col);
                     }
 
@@ -4341,6 +4704,7 @@ impl eframe::App for GuiApp {
         self.poll_image_preload_results(ctx);
         self.poll_dir_scan_results(ctx);
         self.poll_enrichment_results();
+        self.poll_similar_hashing_results(ctx);
 
         self.check_reload(ctx);
         self.perform_preload(ctx);
@@ -4420,6 +4784,33 @@ impl eframe::App for GuiApp {
                     ui.separator();
                 }
 
+                // Pinned Find Similar banner (stays above the ScrollArea while scrolling)
+                if self.similar_filter.is_some() {
+                    let active_count = self.state.groups.first().map_or(0, Vec::len);
+                    let selected_path = self.state.get_current_image_path().cloned();
+                    let (exit_req, repivot_req, thresh_changed) =
+                        if let Some(ref mut filter) = self.similar_filter {
+                            let selected_is_anchor = selected_path
+                                .as_deref()
+                                .is_some_and(|p| p == filter.anchor_path.as_path());
+                            super::similar::render_similar_banner(
+                                ui,
+                                filter,
+                                active_count,
+                                selected_is_anchor,
+                            )
+                        } else {
+                            (false, false, false)
+                        };
+                    if exit_req {
+                        self.exit_similar_filter();
+                    } else if repivot_req {
+                        self.repivot_similar_filter();
+                    } else if thresh_changed {
+                        self.apply_similar_filter_rebuild();
+                    }
+                }
+
                 // Calculate target scroll offset if we need to scroll to selected item
                 let scroll_to_file =
                     self.state.selection_changed && self.dir_selection_idx.is_none();
@@ -4450,10 +4841,11 @@ impl eframe::App for GuiApp {
                         let mut dir_to_open: Option<std::path::PathBuf> = None;
 
                         // Calculate offset caused by directories
-                        // In flatten mode, skip directory rendering entirely
+                        // In flatten mode or Find Similar mode, skip directory rendering
                         let files_start_offset = if self.state.view_mode
                             && !self.state.is_loading
                             && !self.state.view_mode_flatten
+                            && self.similar_filter.is_none()
                         {
                             self.render_sidebar_directories(ui, scroll_to_dir, &mut dir_to_open)
                         } else {

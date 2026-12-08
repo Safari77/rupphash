@@ -69,10 +69,13 @@ INTERFACE LAYOUT
 V                    : Shrink the sidebar panel width
 B                    : Expand the sidebar panel width
 
-VIEW MODE SPECIFIC (View Mode, --view)
+VIEW MODE SPECIFIC (View Mode, --view / --view-flatten)
 ------------------------------------------------------------------------------
 C                    : Open Directory Picker to change folders
 . (Period)           : Go up one directory level
+J                    : Toggle Find Similar to current image (filters file list
+                       in-place by dihedral PDQ Hamming distance; Esc also exits)
+Shift + J            : Re-pivot Find Similar onto the currently selected match
 
 DUPLICATE MODE SPECIFIC (--use-gui)
 ------------------------------------------------------------------------------

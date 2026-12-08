@@ -26,7 +26,7 @@ use crate::{
     configs::GroupSortOrder,
     db::{
         AppContext, CachedCoefficients, DbUpdate, EnrichmentResult, HashValue, compute_meta_key,
-        create_feature_update,
+        create_feature_update, create_pdq_hash_update,
     },
     exif_extract::{
         derive_location, extract_gps_lat_lon, format_dms_from_decimal, format_exif_value,
@@ -2786,7 +2786,8 @@ fn try_make_dir_entry(canonical: std::path::PathBuf, meta: fs::Metadata) -> Opti
     })
 }
 
-/// Shared helper to batch-lookup cached features and stream `DirEntry` batches to the GUI.
+/// Shared helper to batch-lookup cached features and PDQ hashes, then stream
+/// `DirEntry` batches to the GUI.
 fn process_and_stream_dir_entries(
     entries: Vec<DirEntry>,
     sort_order: String,
@@ -2798,7 +2799,7 @@ fn process_and_stream_dir_entries(
     let lookup_data: Vec<(u128, u64, u64)> =
         entries.iter().map(|e| (e.unique_file_id, e.size, e.mtime_ns)).collect();
 
-    let cached: HashMap<u128, ImageFeatures> = ctx.lookup_cached_features_batch(&lookup_data);
+    let cached = ctx.lookup_cached_view_data_batch(&lookup_data);
 
     std::thread::spawn(move || {
         const BATCH_SIZE: usize = 500;
@@ -2807,8 +2808,16 @@ fn process_and_stream_dir_entries(
         let mut files: Vec<FileMetadata> = entries
             .into_iter()
             .map(|e| {
-                let (resolution, orientation, gps_pos, exif_timestamp, pdq_quality) =
-                    if let Some(feats) = cached.get(&e.unique_file_id) {
+                let (
+                    resolution,
+                    orientation,
+                    gps_pos,
+                    exif_timestamp,
+                    pdq_quality,
+                    pdqhash,
+                    content_hash,
+                ) = if let Some(entry) = cached.get(&e.unique_file_id) {
+                    let (res, orient, gps, ts, qual) = if let Some(ref feats) = entry.features {
                         (
                             feats.resolution(),
                             feats.orientation(),
@@ -2819,15 +2828,22 @@ fn process_and_stream_dir_entries(
                     } else {
                         (None, 1, None, None, None)
                     };
+                    // Only mark content_hash as populated when ImageFeatures are also cached,
+                    // so files missing features still run background EXIF enrichment.
+                    let ch = if entry.features.is_some() { entry.content_hash } else { [0u8; 32] };
+                    (res, orient, gps, ts, qual, entry.pdqhash, ch)
+                } else {
+                    (None, 1, None, None, None, None, [0u8; 32])
+                };
 
                 FileMetadata {
                     path: e.path,
                     size: e.size,
                     modified: e.modified,
-                    pdqhash: None,
+                    pdqhash,
                     pdq_quality,
                     resolution,
-                    content_hash: [0u8; 32],
+                    content_hash,
                     pixel_hash: None,
                     orientation,
                     gps_pos,
@@ -2852,6 +2868,195 @@ fn process_and_stream_dir_entries(
             if batch_tx.send(batch).is_err() {
                 break;
             }
+        }
+    });
+}
+
+/// Computed PDQ hash result streamed back to the GUI during on-demand Find Similar.
+pub struct PdqHashResult {
+    pub unique_file_id: u128,
+    pub pdqhash: Option<[u8; 32]>,
+    pub pdq_quality: Option<u16>,
+    pub dihedral_hashes: Option<[[u8; 32]; 8]>,
+    pub is_anchor: bool,
+}
+
+/// Decode an image for PDQ hashing, matching `scan_and_group`'s RAW thumbnail strategy.
+fn decode_image_for_pdq(path: &Path, bytes: &[u8]) -> Option<DynamicImage> {
+    if is_raw_ext(path) {
+        if let Ok(mut raw) = rsraw::RawImage::open(bytes)
+            && let Ok(thumbs) = raw.extract_thumbs()
+            && let Some(thumb) = thumbs
+                .into_iter()
+                .filter(|t| matches!(t.format, rsraw::ThumbFormat::Jpeg))
+                .max_by_key(|t| (t.width as u64).saturating_mul(t.height as u64))
+        {
+            return load_image_fast(Path::new("raw_thumb.jpg"), &thumb.data).ok();
+        }
+        None
+    } else {
+        load_image_fast(path, bytes).ok()
+    }
+}
+
+/// Compute (or fetch from `redb`) the PDQ hash and optionally 8 dihedral variants for a file.
+pub fn compute_pdq_for_file(
+    path: &Path,
+    unique_file_id: u128,
+    ctx: &AppContext,
+    db_tx: Option<&Sender<DbUpdate>>,
+    need_dihedral: bool,
+    is_anchor: bool,
+) -> PdqHashResult {
+    // 1. Fast path: check encrypted redb cache first.
+    if let Ok(meta) = fs::metadata(path)
+        && let Ok(mut session) = ctx.read_session()
+    {
+        let meta_key =
+            crate::db::compute_meta_key_from_metadata(&ctx.meta_key, &meta, unique_file_id);
+        if let Ok(Some(ch)) = session.get_content_hash(&meta_key)
+            && ch != [0u8; 32]
+            && let Ok(Some(cached_hash)) = session.get_pdqhash(&ch)
+        {
+            let cached_quality =
+                session.get_features(&ch).ok().flatten().and_then(|f| f.pdq_quality());
+            if !need_dihedral {
+                return PdqHashResult {
+                    unique_file_id,
+                    pdqhash: Some(cached_hash),
+                    pdq_quality: cached_quality,
+                    dihedral_hashes: None,
+                    is_anchor,
+                };
+            }
+            if let Ok(Some(coeffs)) = session.get_coefficients(&ch)
+                && let Ok(arr) = <[f32; 256]>::try_from(coeffs.as_slice())
+            {
+                let features = crate::pdqhash::PdqFeatures { coefficients: arr };
+                let dihedral = features.generate_dihedral_hashes();
+                return PdqHashResult {
+                    unique_file_id,
+                    pdqhash: Some(cached_hash),
+                    pdq_quality: cached_quality,
+                    dihedral_hashes: Some(dihedral),
+                    is_anchor,
+                };
+            }
+        }
+    }
+
+    // 2. Cache miss (or anchor lacked cached coefficients): read, decode, and hash.
+    let Ok(bytes) = fs::read(path) else {
+        return PdqHashResult {
+            unique_file_id,
+            pdqhash: None,
+            pdq_quality: None,
+            dihedral_hashes: None,
+            is_anchor,
+        };
+    };
+
+    let content_hash = *blake3::keyed_hash(&ctx.content_key, &bytes).as_bytes();
+    let Some(img) = decode_image_for_pdq(path, &bytes) else {
+        return PdqHashResult {
+            unique_file_id,
+            pdqhash: None,
+            pdq_quality: None,
+            dihedral_hashes: None,
+            is_anchor,
+        };
+    };
+
+    let Some((features, quality)) = crate::pdqhash::generate_pdq_features(&img) else {
+        return PdqHashResult {
+            unique_file_id,
+            pdqhash: None,
+            pdq_quality: None,
+            dihedral_hashes: None,
+            is_anchor,
+        };
+    };
+
+    let pdqhash = features.to_hash();
+    let quality_100 = (quality * 100.0).round().clamp(0.0, 100.0) as u16;
+    let dihedral_hashes =
+        if need_dihedral { Some(features.generate_dihedral_hashes()) } else { None };
+
+    if let Some(tx) = db_tx
+        && let Some(update) = create_pdq_hash_update(
+            &ctx.meta_key,
+            path,
+            unique_file_id,
+            content_hash,
+            pdqhash,
+            features.coefficients.to_vec(),
+        )
+    {
+        let _ = tx.send(update);
+    }
+
+    PdqHashResult {
+        unique_file_id,
+        pdqhash: Some(pdqhash),
+        pdq_quality: Some(quality_100),
+        dihedral_hashes,
+        is_anchor,
+    }
+}
+
+/// Spawn a background worker that resolves the anchor image's 8 dihedral PDQ hashes first,
+/// then computes missing PDQ hashes for uncached candidate images in parallel, persisting
+/// newly computed hashes and DCT coefficients to `redb`.
+pub fn spawn_background_pdq_hashing(
+    anchor: Option<(std::path::PathBuf, u128)>,
+    candidates: Vec<(std::path::PathBuf, u128)>,
+    ctx: Arc<AppContext>,
+    db_tx: Option<Sender<DbUpdate>>,
+    cancel: Arc<AtomicBool>,
+    result_tx: Sender<PdqHashResult>,
+    egui_ctx: Option<eframe::egui::Context>,
+) {
+    std::thread::spawn(move || {
+        if let Some((anchor_path, anchor_uid)) = anchor {
+            if cancel.load(Ordering::Relaxed) {
+                return;
+            }
+            let res =
+                compute_pdq_for_file(&anchor_path, anchor_uid, &ctx, db_tx.as_ref(), true, true);
+            if result_tx.send(res).is_err() {
+                return;
+            }
+            if let Some(ref egui_ctx) = egui_ctx {
+                egui_ctx.request_repaint();
+            }
+        }
+
+        if candidates.is_empty() || cancel.load(Ordering::Relaxed) {
+            return;
+        }
+
+        let completed = AtomicUsize::new(0);
+        run_in_smart_pool(|| {
+            candidates.par_iter().for_each(|(path, uid)| {
+                if cancel.load(Ordering::Relaxed) {
+                    return;
+                }
+                let res = compute_pdq_for_file(path, *uid, &ctx, db_tx.as_ref(), false, false);
+                if result_tx.send(res).is_err() {
+                    cancel.store(true, Ordering::Relaxed);
+                    return;
+                }
+                let done = completed.fetch_add(1, Ordering::Relaxed).saturating_add(1);
+                if (done.is_multiple_of(8) || done == candidates.len())
+                    && let Some(ref egui_ctx) = egui_ctx
+                {
+                    egui_ctx.request_repaint();
+                }
+            });
+        });
+
+        if let Some(ref egui_ctx) = egui_ctx {
+            egui_ctx.request_repaint();
         }
     });
 }

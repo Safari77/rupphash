@@ -562,6 +562,14 @@ pub fn compute_meta_key_from_metadata(
     compute_meta_key(meta_key_secret, mtime_ns, size, unique_file_id)
 }
 
+/// Cached view-mode data fetched in a single read transaction.
+#[derive(Debug, Clone)]
+pub struct CachedViewEntry {
+    pub content_hash: [u8; 32],
+    pub features: Option<ImageFeatures>,
+    pub pdqhash: Option<[u8; 32]>,
+}
+
 /// Create a `DbUpdate` for caching enrichment results (view mode).
 /// This is the canonical way to create database updates.
 #[must_use]
@@ -576,6 +584,29 @@ pub fn create_feature_update(
     let meta_key = compute_meta_key_from_metadata(meta_key_secret, &metadata, unique_file_id);
 
     Some((Some((meta_key, content_hash)), None, Some((content_hash, features)), None, None))
+}
+
+/// Create a `DbUpdate` for caching on-demand PDQ hash and DCT coefficients without
+/// overwriting existing `ImageFeatures` metadata.
+#[must_use]
+pub fn create_pdq_hash_update(
+    meta_key_secret: &[u8; 32],
+    path: &Path,
+    unique_file_id: u128,
+    content_hash: [u8; 32],
+    pdqhash: [u8; 32],
+    coefficients: Vec<f32>,
+) -> Option<DbUpdate> {
+    let metadata = fs::metadata(path).ok()?;
+    let meta_key = compute_meta_key_from_metadata(meta_key_secret, &metadata, unique_file_id);
+
+    Some((
+        Some((meta_key, content_hash)),
+        Some((content_hash, HashValue::PdqHash(pdqhash))),
+        None,
+        Some((content_hash, CachedCoefficients { coefficients })),
+        None,
+    ))
 }
 
 struct PendingBatch {
@@ -1014,66 +1045,60 @@ impl AppContext {
         Ok(Some(arr))
     }
 
-    /// Look up cached features from the database in a single read transaction.
+    /// Look up cached features and PDQ hash for a single file in one read transaction.
     #[must_use]
-    pub fn lookup_cached_features(
+    pub fn lookup_cached_view_entry(
         &self,
         metadata: &fs::Metadata,
         unique_file_id: u128,
-    ) -> Option<ImageFeatures> {
+    ) -> Option<CachedViewEntry> {
         let meta_key = compute_meta_key_from_metadata(&self.meta_key, metadata, unique_file_id);
-
-        eprintln!(
-            "[DEBUG-CACHE] lookup_cached_features: size={}, unique_file_id={}, meta_key={:?}",
-            metadata.len(),
-            unique_file_id,
-            hex::encode(&meta_key[..8])
-        );
-
         let txn = self.env.begin_read().ok()?;
         let meta_table = txn.open_table(self.meta_db).ok()?;
-        let feature_table = txn.open_table(self.feature_db).ok()?;
+        let feature_table = txn.open_table(self.feature_db).ok();
+        let hash_table = txn.open_table(self.hash_db).ok();
 
-        if let Ok(Some(encrypted_guard)) = meta_table.get(&meta_key)
-            && let Some(decrypted) = self.decrypt_value(&meta_key, encrypted_guard.value())
-            && decrypted.len() == 40
-            && let Some(&content_hash) = decrypted.first_chunk::<32>()
-        {
-            if content_hash == [0u8; 32] {
-                return None;
-            }
-
-            eprintln!("[DEBUG-CACHE]   Found content_hash: {:?}", hex::encode(&content_hash[..8]));
-
-            if let Ok(Some(features_guard)) = feature_table.get(&content_hash)
-                && let Some(dec_features) =
-                    self.decrypt_value(&content_hash, features_guard.value())
-                && let Ok(features) = ImageFeatures::from_bytes(&dec_features)
-            {
-                eprintln!(
-                    "[DEBUG-CACHE]   Found features: resolution={:?}, orientation={}, gps_pos={:#?}, exif_timestamp={:?}",
-                    features.resolution(),
-                    features.orientation(),
-                    features.gps_pos(),
-                    features.exif_timestamp()
-                );
-                return Some(features);
-            } else {
-                eprintln!("[DEBUG-CACHE]   No features found for content_hash");
-            }
+        let encrypted_guard = meta_table.get(&meta_key).ok()??;
+        let decrypted = self.decrypt_value(&meta_key, encrypted_guard.value())?;
+        if decrypted.len() != 40 {
+            return None;
+        }
+        let &content_hash = decrypted.first_chunk::<32>()?;
+        if content_hash == [0u8; 32] {
+            return None;
         }
 
-        eprintln!("[DEBUG-CACHE]   Not found in database");
-        None
+        let features = feature_table
+            .as_ref()
+            .and_then(|t| t.get(&content_hash).ok().flatten())
+            .and_then(|g| self.decrypt_value(&content_hash, g.value()))
+            .and_then(|dec| ImageFeatures::from_bytes(&dec).ok());
+
+        let pdqhash = hash_table
+            .as_ref()
+            .and_then(|t| t.get(&content_hash).ok().flatten())
+            .and_then(|g| self.decrypt_value(&content_hash, g.value()))
+            .and_then(|dec| match dec.split_first() {
+                Some((&PDQ_ALGO_VERSION, rest)) => {
+                    rest.first_chunk::<32>().copied().filter(|_| rest.len() == 32)
+                },
+                _ => None,
+            });
+
+        if features.is_none() && pdqhash.is_none() {
+            return None;
+        }
+
+        Some(CachedViewEntry { content_hash, features, pdqhash })
     }
 
-    /// Batch lookup of cached features for multiple files.
-    /// Returns `HashMap` mapping `unique_file_id` to `ImageFeatures`.
+    /// Batch lookup of cached view-mode data (features and PDQ hashes) in a single
+    /// read transaction.
     #[must_use]
-    pub fn lookup_cached_features_batch(
+    pub fn lookup_cached_view_data_batch(
         &self,
         files: &[(u128, u64, u64)], // (unique_file_id, size, mtime_ns)
-    ) -> HashMap<u128, ImageFeatures> {
+    ) -> HashMap<u128, CachedViewEntry> {
         let mut results = HashMap::with_capacity(files.len());
 
         let Ok(txn) = self.env.begin_read() else {
@@ -1082,29 +1107,47 @@ impl AppContext {
         let Ok(meta_table) = txn.open_table(self.meta_db) else {
             return results;
         };
-        let Ok(feature_table) = txn.open_table(self.feature_db) else {
-            return results;
-        };
+        let feature_table = txn.open_table(self.feature_db).ok();
+        let hash_table = txn.open_table(self.hash_db).ok();
 
         for &(unique_file_id, size, mtime_ns) in files {
             let meta_key = compute_meta_key(&self.meta_key, mtime_ns, size, unique_file_id);
 
-            if let Ok(Some(encrypted_guard)) = meta_table.get(&meta_key)
-                && let Some(decrypted) = self.decrypt_value(&meta_key, encrypted_guard.value())
-                && decrypted.len() == 40
-                && let Some(&content_hash) = decrypted.first_chunk::<32>()
-            {
-                if content_hash == [0u8; 32] {
-                    continue;
-                }
+            let Ok(Some(encrypted_guard)) = meta_table.get(&meta_key) else {
+                continue;
+            };
+            let Some(decrypted) = self.decrypt_value(&meta_key, encrypted_guard.value()) else {
+                continue;
+            };
+            if decrypted.len() != 40 {
+                continue;
+            }
+            let Some(&content_hash) = decrypted.first_chunk::<32>() else {
+                continue;
+            };
+            if content_hash == [0u8; 32] {
+                continue;
+            }
 
-                if let Ok(Some(encrypted_features_guard)) = feature_table.get(&content_hash)
-                    && let Some(decrypted_features) =
-                        self.decrypt_value(&content_hash, encrypted_features_guard.value())
-                    && let Ok(features) = ImageFeatures::from_bytes(&decrypted_features)
-                {
-                    results.insert(unique_file_id, features);
-                }
+            let features = feature_table
+                .as_ref()
+                .and_then(|t| t.get(&content_hash).ok().flatten())
+                .and_then(|g| self.decrypt_value(&content_hash, g.value()))
+                .and_then(|dec| ImageFeatures::from_bytes(&dec).ok());
+
+            let pdqhash = hash_table
+                .as_ref()
+                .and_then(|t| t.get(&content_hash).ok().flatten())
+                .and_then(|g| self.decrypt_value(&content_hash, g.value()))
+                .and_then(|dec| match dec.split_first() {
+                    Some((&PDQ_ALGO_VERSION, rest)) if rest.len() == 32 => {
+                        rest.first_chunk::<32>().copied()
+                    },
+                    _ => None,
+                });
+
+            if features.is_some() || pdqhash.is_some() {
+                results.insert(unique_file_id, CachedViewEntry { content_hash, features, pdqhash });
             }
         }
 
@@ -2318,5 +2361,62 @@ mod tests {
         assert_eq!(ctx.get_features(&ch).unwrap().unwrap().resolution(), Some((800, 600)));
         assert_eq!(ctx.get_coefficients(&ch).unwrap(), Some(vec![1.0, 2.5, -3.0]));
         assert_eq!(ctx.get_pixel_hash(&ch).unwrap(), Some(pix));
+    }
+
+    #[test]
+    fn lookup_cached_view_data_batch_returns_features_and_pdqhash() {
+        let (_dir, ctx) = temp_ctx([0x66u8; 32]);
+        let (tx, rx) = unbounded::<DbUpdate>();
+        let handle = ctx.start_db_writer(rx);
+
+        let uid_both = 101u128;
+        let uid_hash_only = 202u128;
+        let size = 4096u64;
+        let mtime_ns = 1_700_000_000_000_000_000u64;
+
+        let mk_both = compute_meta_key(&ctx.meta_key, mtime_ns, size, uid_both);
+        let ch_both = [0x11u8; 32];
+        let pdq_both = [0x22u8; 32];
+        let feats_both = ImageFeatures::new(1920, 1080);
+
+        let mk_hash = compute_meta_key(&ctx.meta_key, mtime_ns, size, uid_hash_only);
+        let ch_hash = [0x33u8; 32];
+        let pdq_hash = [0x44u8; 32];
+
+        tx.send((
+            Some((mk_both, ch_both)),
+            Some((ch_both, HashValue::PdqHash(pdq_both))),
+            Some((ch_both, feats_both)),
+            None,
+            None,
+        ))
+        .unwrap();
+        tx.send((
+            Some((mk_hash, ch_hash)),
+            Some((ch_hash, HashValue::PdqHash(pdq_hash))),
+            None,
+            None,
+            None,
+        ))
+        .unwrap();
+        drop(tx);
+        handle.join().unwrap();
+
+        let batch = ctx.lookup_cached_view_data_batch(&[
+            (uid_both, size, mtime_ns),
+            (uid_hash_only, size, mtime_ns),
+            (999u128, size, mtime_ns),
+        ]);
+
+        assert_eq!(batch.len(), 2);
+        let entry_both = batch.get(&uid_both).unwrap();
+        assert_eq!(entry_both.content_hash, ch_both);
+        assert_eq!(entry_both.pdqhash, Some(pdq_both));
+        assert_eq!(entry_both.features.as_ref().and_then(|f| f.resolution()), Some((1920, 1080)));
+
+        let entry_hash = batch.get(&uid_hash_only).unwrap();
+        assert_eq!(entry_hash.content_hash, ch_hash);
+        assert_eq!(entry_hash.pdqhash, Some(pdq_hash));
+        assert!(entry_hash.features.is_none());
     }
 }
