@@ -58,14 +58,18 @@ pub enum InputIntent {
     PrevSearchResult,
     CancelSearch,
     FindInMap,
-    IgnoreCurrent,      // Q key: ignore marked files or current file (duplicate mode)
-    IgnoreGroup,        // Ctrl+Q: ignore all files in current group (duplicate mode)
-    ToggleLut,          // Key '3' logic for 3D LUT
-    CycleLut,           // Key '4' to switch to next LUT
-    ToggleFindSimilar,  // Key 'J' in view mode: toggle in-place Find Similar filter
-    RepivotFindSimilar, // Shift+J in view mode: re-pivot Find Similar to current match
-    ToggleRawStacking,  // Key 'K' in view mode: toggle RAW + companion stacking
-    CycleStackMember,   // Shift+K in view mode: flip active member (RAW <-> companion)
+    IgnoreCurrent,       // Q key: ignore marked files or current file (duplicate mode)
+    IgnoreGroup,         // Ctrl+Q: ignore all files in current group (duplicate mode)
+    ToggleLut,           // Key '3' logic for 3D LUT
+    CycleLut,            // Key '4' to switch to next LUT
+    ToggleFindSimilar,   // Key 'J' in view mode: toggle in-place Find Similar filter
+    RepivotFindSimilar,  // Shift+J in view mode: re-pivot Find Similar to current match
+    ToggleRawStacking,   // Key 'K' in view mode: toggle RAW + companion stacking
+    CycleStackMember,    // Shift+K in view mode: flip active member (RAW <-> companion)
+    CycleGpuInspection,  // Key 'L': Focus Peaking -> Zebras + Exposure -> Off
+    AdjustExposure(f32), // Keys '[' / ']': adjust live exposure EV
+    ResetExposure,       // Key '0': reset live exposure to 0.0 EV
+    CycleEyedropper,     // Key '5': 1px -> 5px circle -> Off
 }
 
 #[derive(Debug, Clone)]
@@ -617,7 +621,11 @@ impl AppState {
             | InputIntent::ToggleFindSimilar
             | InputIntent::RepivotFindSimilar
             | InputIntent::ToggleRawStacking
-            | InputIntent::CycleStackMember => { // handled in handle_dialogs
+            | InputIntent::CycleStackMember
+            | InputIntent::CycleGpuInspection
+            | InputIntent::AdjustExposure(_)
+            | InputIntent::ResetExposure
+            | InputIntent::CycleEyedropper => { // handled in handle_dialogs
             },
             InputIntent::ChangeSortOrder(_) => {},
             InputIntent::ChangeGroupSort { order, identical_first } => {

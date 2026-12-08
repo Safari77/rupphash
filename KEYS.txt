@@ -47,8 +47,14 @@ Backspace            : Reset manual state of rotations and flips
                      : States are remembered for each file individually
 F                    : Toggle Fullscreen mode
 S                    : Toggle Slideshow (Pause/Resume)
-3                    : Toggled 3D LUT on/off (--3dlut)
+3                    : Toggle 3D LUT on/off (--3dlut; intensity slider in top-right HUD)
 4                    : Load next 3D LUT
+5                    : Cycle Pixel Inspector / Eyedropper (1px -> 5px circle avg -> Off;
+                       click image to copy hex color)
+L                    : Cycle GPU Inspection overlay (Focus Peaking Sobel ->
+                       Highlight/Shadow Clipping Zebras + Live Exposure -> Off)
+[ / ]                : Adjust Live Exposure by -0.25 / +0.25 EV (in Zebras+Exposure mode)
+0                    : Reset Live Exposure to 0.00 EV (in Zebras+Exposure mode)
 Mouse Drag           : Pan image (when zoomed in)
 
 INFO OVERLAYS & DISPLAY

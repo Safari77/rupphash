@@ -208,6 +208,10 @@ pub struct GuiApp {
     pub(super) render_state: Option<egui_wgpu::RenderState>,
     // Textures for images decoded at 10 bits. Same lifecycle as raw_cache.
     pub(super) gpu_cache: HashMap<std::path::PathBuf, super::image::GpuImage>,
+    // CPU-resident decoded pixels for Pixel Inspector and lazy 8-bit GPU upload.
+    pub(super) pixel_cache: HashMap<std::path::PathBuf, super::gpu_tools::DecodedPixelBuffer>,
+    // GPU inspection overlays, LUT intensity, and Pixel Inspector state.
+    pub(super) gpu_tools: super::gpu_tools::GpuToolsState,
     // What the GPU can display, shared with the worker pool so it only packs
     // formats that can actually be shown.
     pub(super) deep_caps: Arc<super::image::DeepColorCaps>,
@@ -542,6 +546,8 @@ impl GuiApp {
             image_preload_rx: rx,
             render_state: None,
             gpu_cache: HashMap::new(),
+            pixel_cache: HashMap::new(),
+            gpu_tools: super::gpu_tools::GpuToolsState::default(),
             deep_caps,
             active_window,
             last_window_size: initial_window_size,
@@ -1189,6 +1195,7 @@ impl GuiApp {
             // Clear caches first
             self.raw_cache.clear();
             self.gpu_cache.clear();
+            self.pixel_cache.clear();
             self.animation_cache.clear();
             self.cached_histogram.clear();
             self.blur_textures.clear();
@@ -1489,6 +1496,9 @@ impl GuiApp {
         if let Some(gpu) = self.gpu_cache.remove(old_path) {
             self.gpu_cache.entry(new_buf.clone()).or_insert(gpu);
         }
+        if let Some(px) = self.pixel_cache.remove(old_path) {
+            self.pixel_cache.entry(new_buf.clone()).or_insert(px);
+        }
         if let Some(anim) = self.animation_cache.remove(old_path) {
             self.animation_cache.entry(new_buf.clone()).or_insert(anim);
         }
@@ -1523,6 +1533,7 @@ impl GuiApp {
     fn invalidate_image_cache(&mut self, path: &std::path::Path) {
         self.raw_cache.remove(path);
         self.gpu_cache.remove(path);
+        self.pixel_cache.remove(path);
         self.animation_cache.remove(path);
         self.cached_histogram.remove(path);
         self.blur_textures.clear();
@@ -2103,6 +2114,7 @@ impl GuiApp {
         // Dropping a GpuImage releases its wgpu::Texture, and with it the VRAM.
         self.raw_cache.retain(|k, _| retention_paths.contains(k));
         self.gpu_cache.retain(|k, _| retention_paths.contains(k));
+        self.pixel_cache.retain(|k, _| retention_paths.contains(k));
         self.animation_cache.retain(|k, _| retention_paths.contains(k));
         self.cached_histogram.retain(|k, _| retention_paths.contains(k));
         self.blur_textures.retain(|k, _| retention_paths.contains(k));
@@ -2445,8 +2457,8 @@ impl GuiApp {
                                 self.cached_histogram.insert(path.clone(), hp);
                             }
 
-                            // Gate 8-bit GPU uploads strictly on self.state.has_lut
-                            if self.state.has_lut
+                            // Upload 8-bit image to VRAM when LUTs or GPU inspection overlays need it
+                            if self.gpu_tools.needs_gpu_shader(self.state.has_lut)
                                 && let Some(rs) = self.render_state.as_ref()
                                 && let Some(gpu) =
                                     super::image::upload_gpu_image_8bit(rs, &color_image)
@@ -2460,6 +2472,11 @@ impl GuiApp {
                             {
                                 sm.register_color_image(&rs.device, &rs.queue, &path, &color_image);
                             }
+
+                            self.pixel_cache.insert(
+                                path.clone(),
+                                super::gpu_tools::DecodedPixelBuffer::Srgb8(color_image.clone()),
+                            );
 
                             let name = format!("img_{}", path.display());
                             let texture = ctx.load_texture(name, color_image, Default::default());
@@ -2513,6 +2530,14 @@ impl GuiApp {
                             match uploaded {
                                 Some(gpu) => {
                                     self.gpu_cache.insert(path.clone(), gpu);
+                                    self.pixel_cache.insert(
+                                        path.clone(),
+                                        super::gpu_tools::DecodedPixelBuffer::Deep {
+                                            width,
+                                            height,
+                                            pixels,
+                                        },
+                                    );
                                     self.failed_images.remove(&path);
                                     self.transient_retry_counts.remove(&path);
                                     self.histogram_pending.remove(&path);
@@ -3753,12 +3778,29 @@ impl GuiApp {
 
                 let lut_status = if self.state.has_lut {
                     if self.state.lut_enabled {
-                        " | [3] LUT: ON  [4] Next"
+                        let pct = (self.gpu_tools.lut_intensity * 100.0).round() as u32;
+                        format!(" | [3] LUT: {pct}%  [4] Next")
                     } else {
-                        " | [3] LUT: OFF"
+                        " | [3] LUT: OFF".to_string()
                     }
                 } else {
-                    ""
+                    String::new()
+                };
+
+                let inspect_status = match self.gpu_tools.inspection {
+                    super::gpu_tools::GpuInspectionMode::Off => String::new(),
+                    super::gpu_tools::GpuInspectionMode::FocusPeaking => {
+                        " | [L] Peaking".to_string()
+                    },
+                    super::gpu_tools::GpuInspectionMode::ZebrasExposure => {
+                        format!(" | [L] Zebras ({:+.2} EV)", self.gpu_tools.exposure_ev)
+                    },
+                };
+
+                let eye_status = match self.gpu_tools.eyedropper {
+                    super::gpu_tools::EyedropperMode::Off => "",
+                    super::gpu_tools::EyedropperMode::SinglePixel => " | [5] Pick: 1px",
+                    super::gpu_tools::EyedropperMode::Circle5Px => " | [5] Pick: 5px",
                 };
 
                 let stack_status = if self.state.view_mode && self.stack_state.enabled {
@@ -3781,7 +3823,7 @@ impl GuiApp {
 
                 ui.horizontal(|ui| {
                     ui.label(format!(
-                        "W: {}{} | Z: Zoom{}{}{}{}{}{}{}{}{}{}{}",
+                        "W: {}{} | Z: Zoom{}{}{}{}{}{}{}{}{}{}{}{}{}",
                         mode_str,
                         extra,
                         rel_tag,
@@ -3794,6 +3836,8 @@ impl GuiApp {
                         exif_str,
                         gps_map_str,
                         lut_status,
+                        inspect_status,
+                        eye_status,
                         stack_status
                     ));
                     ui.separator();
@@ -5034,79 +5078,92 @@ impl GuiApp {
                         let since_last = Instant::now().duration_since(last_frame_time);
                         let remaining = next_duration.saturating_sub(since_last);
                         ctx.request_repaint_after(remaining);
-                    } else if let Some(src) = self.gpu_cache.get(&path).map(|gpu| {
-                        // Cloned out of the map so the borrow of self ends here and
-                        // render_image_texture can take &mut self.
-                        super::image::ImageSource::Gpu {
-                            bind_group: gpu.bind_group.clone(),
-                            size: gpu.size,
-                        }
-                    }) {
-                        // 1a. 10-bit texture, drawn via a wgpu paint callback
-                        super::image::render_image_texture(
-                            self,
-                            ui,
-                            src,
-                            available_rect,
-                            current_group_idx,
-                        );
-                    } else if let Some(src) =
-                        self.raw_cache.get(&path).map(|texture| super::image::ImageSource::Egui {
-                            id: texture.id(),
-                            size: texture.resolution_vec2(),
-                        })
-                    {
-                        // 1b. 8-bit egui texture
-                        super::image::render_image_texture(
-                            self,
-                            ui,
-                            src,
-                            available_rect,
-                            current_group_idx,
-                        );
-                    } else if let Some(
-                        LoadFailureState::Unreadable { message: err_msg, .. }
-                        | LoadFailureState::Permanent { message: err_msg },
-                    ) = self.failed_images.get(&path)
-                    {
-                        // 2. Failed to load - display error message
-                        ui.centered_and_justified(|ui| {
-                            ui.vertical_centered(|ui| {
-                                ui.add_space(20.0);
-                                ui.label(
-                                    egui::RichText::new("⚠ Failed to load image")
-                                        .size(18.0)
-                                        .color(egui::Color32::from_rgb(255, 160, 0)),
-                                );
-                                ui.add_space(10.0);
-                                ui.label(
-                                    egui::RichText::new(err_msg)
-                                        .size(14.0)
-                                        .color(egui::Color32::LIGHT_GRAY),
-                                );
-                                ui.add_space(10.0);
-                                ui.label(
-                                    egui::RichText::new(
-                                        path.file_name().unwrap_or_default().to_string_lossy(),
-                                    )
-                                    .size(12.0)
-                                    .color(egui::Color32::DARK_GRAY),
-                                );
-                            });
-                        });
                     } else {
-                        // 3. Not in cache and not failed? It's loading (or waiting on transient retry).
-                        ui.centered_and_justified(|ui| {
-                            ui.spinner();
-                            ui.label("Loading...");
-                        });
+                        // Lazily upload 8-bit image to VRAM if GPU inspection or LUTs were toggled on
+                        if self.gpu_tools.needs_gpu_shader(self.state.lut_enabled)
+                            && !self.gpu_cache.contains_key(&path)
+                            && let Some(rs) = self.render_state.as_ref()
+                            && let Some(super::gpu_tools::DecodedPixelBuffer::Srgb8(color_img)) =
+                                self.pixel_cache.get(&path)
+                            && let Some(gpu) = super::image::upload_gpu_image_8bit(rs, color_img)
+                        {
+                            self.gpu_cache.insert(path.clone(), gpu);
+                        }
 
-                        // Trigger load if missed (failsafe)
-                        self.enqueue_image_load(
-                            &path,
-                            current_group_idx,
-                            self.state.current_file_idx,
-                        );
+                        if let Some(src) = self.gpu_cache.get(&path).map(|gpu| {
+                            // Cloned out of the map so the borrow of self ends here and
+                            // render_image_texture can take &mut self.
+                            super::image::ImageSource::Gpu {
+                                bind_group: gpu.bind_group.clone(),
+                                size: gpu.size,
+                            }
+                        }) {
+                            // 1a. GPU shader texture (10/16-bit deep or 8-bit with LUT/inspection)
+                            super::image::render_image_texture(
+                                self,
+                                ui,
+                                src,
+                                available_rect,
+                                current_group_idx,
+                            );
+                        } else if let Some(src) = self.raw_cache.get(&path).map(|texture| {
+                            super::image::ImageSource::Egui {
+                                id: texture.id(),
+                                size: texture.resolution_vec2(),
+                            }
+                        }) {
+                            // 1b. 8-bit egui texture
+                            super::image::render_image_texture(
+                                self,
+                                ui,
+                                src,
+                                available_rect,
+                                current_group_idx,
+                            );
+                        } else if let Some(
+                            LoadFailureState::Unreadable { message: err_msg, .. }
+                            | LoadFailureState::Permanent { message: err_msg },
+                        ) = self.failed_images.get(&path)
+                        {
+                            // 2. Failed to load - display error message
+                            ui.centered_and_justified(|ui| {
+                                ui.vertical_centered(|ui| {
+                                    ui.add_space(20.0);
+                                    ui.label(
+                                        egui::RichText::new("⚠ Failed to load image")
+                                            .size(18.0)
+                                            .color(egui::Color32::from_rgb(255, 160, 0)),
+                                    );
+                                    ui.add_space(10.0);
+                                    ui.label(
+                                        egui::RichText::new(err_msg)
+                                            .size(14.0)
+                                            .color(egui::Color32::LIGHT_GRAY),
+                                    );
+                                    ui.add_space(10.0);
+                                    ui.label(
+                                        egui::RichText::new(
+                                            path.file_name().unwrap_or_default().to_string_lossy(),
+                                        )
+                                        .size(12.0)
+                                        .color(egui::Color32::DARK_GRAY),
+                                    );
+                                });
+                            });
+                        } else {
+                            // 3. Not in cache and not failed? It's loading (or waiting on transient retry).
+                            ui.centered_and_justified(|ui| {
+                                ui.spinner();
+                                ui.label("Loading...");
+                            });
+
+                            // Trigger load if missed (failsafe)
+                            self.enqueue_image_load(
+                                &path,
+                                current_group_idx,
+                                self.state.current_file_idx,
+                            );
+                        }
                     }
                 }
 
@@ -5136,6 +5193,46 @@ impl GuiApp {
                 // EXIF Info Overlay (toggle with 'E' key)
                 if self.show_exif {
                     super::image::render_exif(self, ui, available_rect, &path);
+                }
+
+                // Translucent top-right GPU Tools HUD (LUT intensity, Peaking, Zebras+EV, Eyedropper)
+                let lut_active = self.state.has_lut && self.state.lut_enabled;
+                let lut_name = self.state.lut_names.get(self.state.lut_index).map(String::as_str);
+                let lut_count = self.lut_gpu_resources.len();
+                let hud_actions = super::gpu_tools::render_gpu_tools_hud(
+                    ui,
+                    available_rect,
+                    &mut self.gpu_tools,
+                    lut_active,
+                    lut_name,
+                    lut_count,
+                );
+                if hud_actions.cycle_lut && !self.state.lut_names.is_empty() {
+                    self.state.handle_input(InputIntent::CycleLut);
+                } else if hud_actions.prev_lut && !self.state.lut_names.is_empty() {
+                    let n = self.state.lut_names.len();
+                    self.state.lut_index =
+                        self.state.lut_index.checked_sub(1).unwrap_or(n.saturating_sub(1));
+                    if let Some(name) = self.state.lut_names.get(self.state.lut_index) {
+                        self.set_status(format!("3D LUT: {name}"), false);
+                    }
+                }
+
+                // Pixel Inspector / Eyedropper reticle & readout card
+                if self.gpu_tools.eyedropper != super::gpu_tools::EyedropperMode::Off
+                    && let Some(placement) = self.last_image_placement
+                    && let Some(buf) = self.pixel_cache.get(&path)
+                    && let Some((hex, status)) = super::gpu_tools::render_eyedropper_overlay(
+                        ui,
+                        available_rect,
+                        placement,
+                        buf,
+                        self.gpu_tools.eyedropper,
+                        hud_actions.hud_rect,
+                    )
+                {
+                    ctx.copy_text(hex);
+                    self.set_status(status, false);
                 }
             } else {
                 ui.centered_and_justified(|ui| ui.label("No image selected"));

@@ -373,6 +373,38 @@ pub(super) fn handle_input(
         {
             *intent.borrow_mut() = Some(InputIntent::CycleLut);
         }
+        if plain
+            && ctx.input(|i| i.key_pressed(egui::Key::L))
+            && !app.state.is_any_dialog_open()
+            && !app.show_move_input
+            && !app.show_dir_picker
+        {
+            *intent.borrow_mut() = Some(InputIntent::CycleGpuInspection);
+        }
+        if plain
+            && ctx.input(|i| i.key_pressed(egui::Key::Num5))
+            && !app.state.is_any_dialog_open()
+            && !app.show_move_input
+            && !app.show_dir_picker
+        {
+            *intent.borrow_mut() = Some(InputIntent::CycleEyedropper);
+        }
+        if plain
+            && app.gpu_tools.inspection == super::gpu_tools::GpuInspectionMode::ZebrasExposure
+            && !app.state.is_any_dialog_open()
+            && !app.show_move_input
+            && !app.show_dir_picker
+        {
+            if ctx.input(|i| i.key_pressed(egui::Key::OpenBracket)) {
+                *intent.borrow_mut() =
+                    Some(InputIntent::AdjustExposure(-super::gpu_tools::EXPOSURE_EV_STEP));
+            } else if ctx.input(|i| i.key_pressed(egui::Key::CloseBracket)) {
+                *intent.borrow_mut() =
+                    Some(InputIntent::AdjustExposure(super::gpu_tools::EXPOSURE_EV_STEP));
+            } else if ctx.input(|i| i.key_pressed(egui::Key::Num0)) {
+                *intent.borrow_mut() = Some(InputIntent::ResetExposure);
+            }
+        }
         // Q key: Ignore files (duplicate mode only)
         // Plain Q: ignore marked files (or current file if none marked)
         // Shift+Q: ignore all files in current group (with confirmation)
@@ -912,6 +944,35 @@ pub(super) fn handle_dialogs(
             },
             InputIntent::CycleStackMember => {
                 app.cycle_current_stack_member();
+            },
+            InputIntent::CycleGpuInspection => {
+                app.gpu_tools.inspection = app.gpu_tools.inspection.next();
+                let msg = match app.gpu_tools.inspection {
+                    super::gpu_tools::GpuInspectionMode::Off => "GPU Inspection: Off".to_string(),
+                    super::gpu_tools::GpuInspectionMode::FocusPeaking => {
+                        "GPU Inspection: Focus Peaking (Sobel)".to_string()
+                    },
+                    super::gpu_tools::GpuInspectionMode::ZebrasExposure => format!(
+                        "GPU Inspection: Clipping Zebras + Exposure ({:+.2} EV)",
+                        app.gpu_tools.exposure_ev
+                    ),
+                };
+                app.set_status(msg, false);
+            },
+            InputIntent::AdjustExposure(delta) => {
+                app.gpu_tools.adjust_exposure(delta);
+                app.set_status(format!("Exposure: {:+.2} EV", app.gpu_tools.exposure_ev), false);
+            },
+            InputIntent::ResetExposure => {
+                app.gpu_tools.reset_exposure();
+                app.set_status("Exposure: 0.00 EV".to_string(), false);
+            },
+            InputIntent::CycleEyedropper => {
+                app.gpu_tools.eyedropper = app.gpu_tools.eyedropper.next();
+                app.set_status(
+                    format!("Pixel Inspector: {}", app.gpu_tools.eyedropper.label()),
+                    false,
+                );
             },
             InputIntent::ConfirmDelete
             | InputIntent::ConfirmDeleteImmediate
@@ -1565,6 +1626,7 @@ pub(super) fn handle_dialogs(
                     let old_path = &state.original_path;
                     app.raw_cache.remove(old_path);
                     app.gpu_cache.remove(old_path);
+                    app.pixel_cache.remove(old_path);
                     app.animation_cache.remove(old_path);
                     app.cached_histogram.remove(old_path);
                     app.blur_textures.remove(old_path);

@@ -345,13 +345,15 @@ struct Uniforms {
     debug_mode: f32,
     lut_enabled: f32,
     lut_size: f32,
-    _pad1: f32,
-    _pad2: f32,
-    _pad3: f32,
+    lut_intensity: f32,
+    inspect_mode: f32,
+    exposure_ev: f32,
     domain_min: vec3<f32>,
-    _pad_dm: f32,
+    peaking_threshold: f32,
     domain_scale: vec3<f32>,
     _pad_ds: f32,
+    peaking_color: vec3<f32>,
+    _pad_pc: f32,
 };
 
 @group(0) @binding(0) var<uniform> u: Uniforms;
@@ -430,6 +432,43 @@ fn sample_lut_tetrahedral(color: vec3<f32>, lut_size: u32) -> vec3<f32> {
     }
 }
 
+fn srgb_to_linear_ch(c: f32) -> f32 {
+    let x = max(c, 0.0);
+    if (x <= 0.04045) {
+        return x / 12.92;
+    }
+    return pow((x + 0.055) / 1.055, 2.4);
+}
+
+fn linear_to_srgb_ch(c: f32) -> f32 {
+    let x = clamp(c, 0.0, 1.0);
+    if (x <= 0.0031308) {
+        return x * 12.92;
+    }
+    return 1.055 * pow(x, 1.0 / 2.4) - 0.055;
+}
+
+fn srgb_to_linear_v3(c: vec3<f32>) -> vec3<f32> {
+    return vec3<f32>(
+        srgb_to_linear_ch(c.r),
+        srgb_to_linear_ch(c.g),
+        srgb_to_linear_ch(c.b),
+    );
+}
+
+fn linear_to_srgb_v3(c: vec3<f32>) -> vec3<f32> {
+    return vec3<f32>(
+        linear_to_srgb_ch(c.r),
+        linear_to_srgb_ch(c.g),
+        linear_to_srgb_ch(c.b),
+    );
+}
+
+fn luma_at(uv: vec2<f32>) -> f32 {
+    let rgb = textureSampleLevel(tex, samp, uv, 0.0).rgb;
+    return dot(rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
+}
+
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     if (u.debug_mode > 1.5) {
@@ -439,10 +478,62 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         return vec4<f32>(1.0, 0.0, 1.0, 1.0);
     }
     var col = textureSample(tex, samp, in.uv);
-    if (u.lut_enabled > 0.5 && u.lut_size >= 2.0) {
+    if (u.lut_enabled > 0.5 && u.lut_size >= 2.0 && u.lut_intensity > 0.0) {
         let c = clamp((col.rgb - u.domain_min) * u.domain_scale, vec3<f32>(0.0), vec3<f32>(1.0));
-        col = vec4<f32>(sample_lut_tetrahedral(c, u32(u.lut_size)), col.a);
+        let lut_rgb = sample_lut_tetrahedral(c, u32(u.lut_size));
+        col = vec4<f32>(mix(col.rgb, lut_rgb, clamp(u.lut_intensity, 0.0, 1.0)), col.a);
     }
+
+    // Mode 1: Focus Peaking (3x3 Sobel luma gradient)
+    if (u.inspect_mode > 0.5 && u.inspect_mode < 1.5) {
+        let dims = vec2<f32>(textureDimensions(tex, 0));
+        let texel = 1.0 / max(dims, vec2<f32>(1.0));
+        let tl = luma_at(in.uv + vec2<f32>(-texel.x, -texel.y));
+        let tm = luma_at(in.uv + vec2<f32>(0.0, -texel.y));
+        let tr = luma_at(in.uv + vec2<f32>(texel.x, -texel.y));
+        let ml = luma_at(in.uv + vec2<f32>(-texel.x, 0.0));
+        let mr = luma_at(in.uv + vec2<f32>(texel.x, 0.0));
+        let bl = luma_at(in.uv + vec2<f32>(-texel.x, texel.y));
+        let bm = luma_at(in.uv + vec2<f32>(0.0, texel.y));
+        let br = luma_at(in.uv + vec2<f32>(texel.x, texel.y));
+
+        let gx = -tl - 2.0 * ml - bl + tr + 2.0 * mr + br;
+        let gy = -tl - 2.0 * tm - tr + bl + 2.0 * bm + br;
+        let edge = length(vec2<f32>(gx, gy)) * 0.25;
+
+        let thresh = max(u.peaking_threshold, 0.01);
+        let strength = smoothstep(thresh, thresh * 1.8, edge);
+        let luma = dot(col.rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
+        let bg = mix(col.rgb, vec3<f32>(luma) * 0.72, 0.35);
+        col = vec4<f32>(mix(bg, u.peaking_color, strength * 0.92), col.a);
+    }
+
+    // Mode 2: Highlight / Shadow Clipping Zebras + Live Linear Exposure Preview
+    if (u.inspect_mode > 1.5) {
+        let lin = srgb_to_linear_v3(col.rgb) * exp2(u.exposure_ev);
+        let exposed_srgb = linear_to_srgb_v3(lin);
+        let peak_lin = max(lin.r, max(lin.g, lin.b));
+        let peak_srgb = max(exposed_srgb.r, max(exposed_srgb.g, exposed_srgb.b));
+
+        var out_rgb = exposed_srgb;
+        if (peak_lin >= 0.992) {
+            let stripe = floor((in.pos.x + in.pos.y) / 6.0);
+            if (stripe - 2.0 * floor(stripe * 0.5) < 0.5) {
+                out_rgb = vec3<f32>(1.0, 0.12, 0.12);
+            } else {
+                out_rgb = vec3<f32>(1.0, 0.96, 0.96);
+            }
+        } else if (peak_srgb <= 0.008) {
+            let stripe = floor((in.pos.x - in.pos.y) / 6.0);
+            if (stripe - 2.0 * floor(stripe * 0.5) < 0.5) {
+                out_rgb = vec3<f32>(0.10, 0.45, 1.0);
+            } else {
+                out_rgb = vec3<f32>(0.02, 0.12, 0.35);
+            }
+        }
+        col = vec4<f32>(out_rgb, col.a);
+    }
+
     return col;
 }
 "#;
@@ -562,7 +653,7 @@ pub(super) struct ImagePlacement {
 impl ImagePlacement {
     /// Screen point -> texture UV: the same mapping the blit's vertex shader
     /// applies, evaluated on the CPU for a handful of corners.
-    fn uv_at(&self, p: egui::Pos2) -> egui::Pos2 {
+    pub(super) fn uv_at(&self, p: egui::Pos2) -> egui::Pos2 {
         let qx = (p.x - self.rect.min.x) / self.rect.width().max(f32::EPSILON);
         let qy = (p.y - self.rect.min.y) / self.rect.height().max(f32::EPSILON);
         egui::pos2(
@@ -682,14 +773,18 @@ struct ImageUniform {
     debug_mode: f32,
     lut_enabled: f32,
     lut_size: f32,
-    _pad1: f32,
-    _pad2: f32,
-    _pad3: f32,
+    lut_intensity: f32,
+    inspect_mode: f32,
+    exposure_ev: f32,
     domain_min: [f32; 3],
-    _pad_dm: f32,
+    peaking_threshold: f32,
     domain_scale: [f32; 3],
     _pad_ds: f32,
+    peaking_color: [f32; 3],
+    _pad_pc: f32,
 }
+
+const _: () = assert!(std::mem::size_of::<ImageUniform>() == 112);
 
 /// Diagnostic level for the deep-colour blit, from `PHDUPES_GPU_DEBUG`:
 ///
@@ -1054,6 +1149,11 @@ struct ImageCallback {
     nearest: bool,
     lut_enabled: bool,
     lut_size: u32,
+    lut_intensity: f32,
+    inspect_mode: f32,
+    exposure_ev: f32,
+    peaking_threshold: f32,
+    peaking_color: [f32; 3],
     domain_min: [f32; 3],
     domain_scale: [f32; 3],
 }
@@ -1089,13 +1189,15 @@ impl egui_wgpu::CallbackTrait for ImageCallback {
             debug_mode: gpu_debug_mode() as f32,
             lut_enabled: if self.lut_enabled { 1.0 } else { 0.0 },
             lut_size: self.lut_size as f32,
-            _pad1: 0.0,
-            _pad2: 0.0,
-            _pad3: 0.0,
+            lut_intensity: self.lut_intensity,
+            inspect_mode: self.inspect_mode,
+            exposure_ev: self.exposure_ev,
             domain_min: self.domain_min,
-            _pad_dm: 0.0,
+            peaking_threshold: self.peaking_threshold,
             domain_scale: self.domain_scale,
             _pad_ds: 0.0,
+            peaking_color: self.peaking_color,
+            _pad_pc: 0.0,
         };
 
         queue.write_buffer(&pipe.uniform_buffer, 0, bytemuck::bytes_of(&uniform));
@@ -2500,6 +2602,11 @@ pub(super) fn render_image_texture(
                         nearest: zoom_factor >= NEAREST_ZOOM_THRESHOLD,
                         lut_enabled: app.state.lut_enabled,
                         lut_size,
+                        lut_intensity: app.gpu_tools.effective_lut_intensity(),
+                        inspect_mode: app.gpu_tools.inspection.shader_code(),
+                        exposure_ev: app.gpu_tools.exposure_ev,
+                        peaking_threshold: app.gpu_tools.peaking_threshold,
+                        peaking_color: app.gpu_tools.peaking_color.rgb_f32(),
                         domain_min,
                         domain_scale,
                     },
