@@ -64,6 +64,8 @@ pub enum InputIntent {
     CycleLut,           // Key '4' to switch to next LUT
     ToggleFindSimilar,  // Key 'J' in view mode: toggle in-place Find Similar filter
     RepivotFindSimilar, // Shift+J in view mode: re-pivot Find Similar to current match
+    ToggleRawStacking,  // Key 'K' in view mode: toggle RAW + companion stacking
+    CycleStackMember,   // Shift+K in view mode: flip active member (RAW <-> companion)
 }
 
 #[derive(Debug, Clone)]
@@ -613,7 +615,9 @@ impl AppState {
             },
             InputIntent::FindInMap
             | InputIntent::ToggleFindSimilar
-            | InputIntent::RepivotFindSimilar => { // handled in handle_dialogs
+            | InputIntent::RepivotFindSimilar
+            | InputIntent::ToggleRawStacking
+            | InputIntent::CycleStackMember => { // handled in handle_dialogs
             },
             InputIntent::ChangeSortOrder(_) => {},
             InputIntent::ChangeGroupSort { order, identical_first } => {

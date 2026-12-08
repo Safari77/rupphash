@@ -76,6 +76,10 @@ C                    : Open Directory Picker to change folders
 J                    : Toggle Find Similar to current image (filters file list
                        in-place by dihedral PDQ Hamming distance; Esc also exits)
 Shift + J            : Re-pivot Find Similar onto the currently selected match
+K                    : Toggle RAW + companion (JPEG/HEIC/JXL) stacking on/off
+                       (Mark, Delete, Move, and Rename apply to the whole stack;
+                       also configurable via --stack-raw or [gui] stack_raw)
+Shift + K            : Flip active image within the selected stack (RAW <-> companion)
 
 DUPLICATE MODE SPECIFIC (--use-gui)
 ------------------------------------------------------------------------------

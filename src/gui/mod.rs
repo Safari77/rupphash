@@ -5,6 +5,7 @@ pub mod gps_map;
 pub mod image;
 mod similar;
 pub mod slideshow;
+mod stacking;
 
 pub use app::GuiApp;
 

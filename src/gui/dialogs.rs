@@ -547,6 +547,15 @@ pub(super) fn handle_input(
             }
         }
 
+        // View Mode Only: RAW + companion stacking (K toggles, Shift+K flips active member)
+        if app.state.view_mode && plain && ctx.input(|i| i.key_pressed(egui::Key::K)) {
+            if ctx.input(|i| i.modifiers.shift) {
+                *intent.borrow_mut() = Some(InputIntent::CycleStackMember);
+            } else {
+                *intent.borrow_mut() = Some(InputIntent::ToggleRawStacking);
+            }
+        }
+
         // View Mode Only
         // Directory navigation is disabled in flatten mode (--view-flatten)
         if app.state.view_mode && !app.state.view_mode_flatten {
@@ -639,27 +648,60 @@ pub(super) fn handle_dialogs(
     };
 
     let handle_removal_intent = |app: &mut GuiApp, removal_intent: InputIntent| {
-        let before: Option<std::collections::HashSet<std::path::PathBuf>> =
-            app.similar_filter.is_some().then(|| {
+        if matches!(removal_intent, InputIntent::ConfirmDeleteImmediate)
+            && app
+                .state
+                .get_current_image_path()
+                .is_some_and(|p| app.stack_state.stack_for_path(p).is_some())
+        {
+            app.perform_stack_delete_immediate();
+            rebuild_view_index(app);
+            return;
+        }
+        if matches!(removal_intent, InputIntent::ConfirmMoveMarked)
+            && app.state.marked_for_deletion.is_empty()
+            && app
+                .state
+                .get_current_image_path()
+                .is_some_and(|p| app.stack_state.stack_for_path(p).is_some())
+        {
+            app.perform_stack_move_current();
+            rebuild_view_index(app);
+            return;
+        }
+
+        let track_removals = app.similar_filter.is_some() || app.stack_state.enabled;
+        let before_active: Option<std::collections::HashSet<std::path::PathBuf>> = track_removals
+            .then(|| {
                 app.state
                     .groups
                     .first()
                     .map(|g| g.iter().map(|f| f.path.clone()).collect())
                     .unwrap_or_default()
             });
+        let marked_before: Option<std::collections::HashSet<std::path::PathBuf>> =
+            track_removals.then(|| app.state.marked_for_deletion.clone());
+
         app.state.handle_input(removal_intent);
-        if let Some(prev) = before {
+
+        if let Some(prev) = before_active {
             let after: std::collections::HashSet<&std::path::Path> = app
                 .state
                 .groups
                 .first()
                 .map(|g| g.iter().map(|f| f.path.as_path()).collect())
                 .unwrap_or_default();
-            let removed: std::collections::HashSet<std::path::PathBuf> =
+            let mut removed: std::collections::HashSet<std::path::PathBuf> =
                 prev.into_iter().filter(|p| !after.contains(p.as_path())).collect();
-            if let Some(ref mut filter) = app.similar_filter {
-                filter.sync_removed_paths(&removed);
+            // Also include companion paths that were in marked_for_deletion and successfully removed
+            if let Some(prev_marked) = marked_before {
+                for p in prev_marked {
+                    if !app.state.marked_for_deletion.contains(&p) {
+                        removed.insert(p);
+                    }
+                }
             }
+            app.sync_stack_after_removals(&removed);
         }
         rebuild_view_index(app);
     };
@@ -712,8 +754,13 @@ pub(super) fn handle_dialogs(
             },
             InputIntent::StartRename => {
                 if let Some(path) = app.state.get_current_image_path() {
-                    app.rename_input =
-                        path.file_name().unwrap_or_default().to_string_lossy().to_string();
+                    if app.stack_state.stack_for_path(path).is_some() {
+                        app.rename_input =
+                            path.file_stem().unwrap_or_default().to_string_lossy().to_string();
+                    } else {
+                        app.rename_input =
+                            path.file_name().unwrap_or_default().to_string_lossy().to_string();
+                    }
                     app.completion_candidates.clear();
                     app.completion_index = 0;
                     app.rename_focus_requested = false;
@@ -847,6 +894,9 @@ pub(super) fn handle_dialogs(
                     }
                 }
             },
+            InputIntent::ToggleMark => {
+                app.toggle_mark_current();
+            },
             InputIntent::ToggleFindSimilar => {
                 if app.similar_filter.is_some() {
                     app.exit_similar_filter();
@@ -856,6 +906,12 @@ pub(super) fn handle_dialogs(
             },
             InputIntent::RepivotFindSimilar => {
                 app.repivot_similar_filter();
+            },
+            InputIntent::ToggleRawStacking => {
+                app.toggle_raw_stacking();
+            },
+            InputIntent::CycleStackMember => {
+                app.cycle_current_stack_member();
             },
             InputIntent::ConfirmDelete
             | InputIntent::ConfirmDeleteImmediate
@@ -915,12 +971,30 @@ pub(super) fn handle_dialogs(
             app.state.handle_input(InputIntent::Cancel);
         }
         egui::Window::new("Confirm Delete").collapsible(false).show(ctx, |ui| {
-            let filename = app
-                .state
-                .get_current_image_path()
-                .map(|p| p.file_name().unwrap_or_default().to_string_lossy().to_string())
-                .unwrap_or_default();
-            ui.label(format!("Delete current file?\n{}", filename));
+            let prompt = if let Some(cur) = app.state.get_current_image_path()
+                && let Some(stack) = app.stack_state.stack_for_path(cur)
+            {
+                let names: Vec<String> = stack
+                    .members
+                    .iter()
+                    .map(|m| {
+                        format!("• {}", m.path.file_name().unwrap_or_default().to_string_lossy())
+                    })
+                    .collect();
+                format!(
+                    "Delete stacked pair ({} files)?\n{}",
+                    stack.members.len(),
+                    names.join("\n")
+                )
+            } else {
+                let filename = app
+                    .state
+                    .get_current_image_path()
+                    .map(|p| p.file_name().unwrap_or_default().to_string_lossy().to_string())
+                    .unwrap_or_default();
+                format!("Delete current file?\n{filename}")
+            };
+            ui.label(prompt);
             ui.horizontal(|ui| {
                 if ui.button("Yes (y)").clicked() {
                     handle_removal_intent(app, InputIntent::ConfirmDeleteImmediate);
@@ -969,8 +1043,27 @@ pub(super) fn handle_dialogs(
 
             let msg = if app.state.marked_for_deletion.is_empty() {
                 if let Some(p) = app.state.get_current_image_path() {
-                    let name = p.file_name().unwrap_or_default().to_string_lossy();
-                    format!("Move current file '{}' to:\n{}", name, target)
+                    if let Some(stack) = app.stack_state.stack_for_path(p) {
+                        let names: Vec<String> = stack
+                            .members
+                            .iter()
+                            .map(|m| {
+                                format!(
+                                    "• {}",
+                                    m.path.file_name().unwrap_or_default().to_string_lossy()
+                                )
+                            })
+                            .collect();
+                        format!(
+                            "Move stacked pair ({} files) to:\n{}\n{}",
+                            stack.members.len(),
+                            target,
+                            names.join("\n")
+                        )
+                    } else {
+                        let name = p.file_name().unwrap_or_default().to_string_lossy();
+                        format!("Move current file '{}' to:\n{}", name, target)
+                    }
                 } else {
                     format!("Move 0 files to:\n{}", target)
                 }
@@ -1368,7 +1461,23 @@ pub(super) fn handle_dialogs(
         let mut cancel = false;
         let mut request_focus_back = false;
 
-        egui::Window::new("Rename").collapsible(false).show(ctx, |ui| {
+        let rename_stack_exts: Option<String> = app
+            .state
+            .renaming
+            .as_ref()
+            .and_then(|s| app.stack_state.stack_for_path(&s.original_path))
+            .map(|stack| stack.extension_summary());
+
+        let window_title =
+            if rename_stack_exts.is_some() { "Rename Stack (Stem)" } else { "Rename" };
+        egui::Window::new(window_title).collapsible(false).show(ctx, |ui| {
+            if let Some(ref exts) = rename_stack_exts {
+                ui.label(
+                    egui::RichText::new(format!("Applies to all companions: {exts}"))
+                        .size(11.0)
+                        .color(egui::Color32::from_rgb(240, 185, 70)),
+                );
+            }
             let res = ui.text_edit_singleline(&mut app.rename_input);
             if !app.rename_focus_requested
                 && !app.state.show_sort_selection
@@ -1445,48 +1554,57 @@ pub(super) fn handle_dialogs(
         });
 
         if submit {
-            // Clean up all path-keyed caches for the old path immediately
-            let renamed_old_path = app.state.renaming.as_ref().map(|s| s.original_path.clone());
-            if let Some(state) = &app.state.renaming {
-                let old_path = &state.original_path;
-                app.raw_cache.remove(old_path);
-                app.gpu_cache.remove(old_path);
-                app.animation_cache.remove(old_path);
-                app.cached_histogram.remove(old_path);
-                app.blur_textures.remove(old_path);
-                app.histogram_pending.remove(old_path);
-                app.exif_search_cache.remove(old_path);
-                if app.cached_exif.as_ref().is_some_and(|(p, _)| p == old_path) {
-                    app.cached_exif = None;
+            if rename_stack_exts.is_some() {
+                let stem = app.rename_input.clone();
+                app.perform_stack_rename(&stem);
+                app.completion_candidates.clear();
+            } else {
+                // Clean up all path-keyed caches for the old path immediately
+                let renamed_old_path = app.state.renaming.as_ref().map(|s| s.original_path.clone());
+                if let Some(state) = &app.state.renaming {
+                    let old_path = &state.original_path;
+                    app.raw_cache.remove(old_path);
+                    app.gpu_cache.remove(old_path);
+                    app.animation_cache.remove(old_path);
+                    app.cached_histogram.remove(old_path);
+                    app.blur_textures.remove(old_path);
+                    app.histogram_pending.remove(old_path);
+                    app.exif_search_cache.remove(old_path);
+                    if app.cached_exif.as_ref().is_some_and(|(p, _)| p == old_path) {
+                        app.cached_exif = None;
+                    }
+                    app.gps_map.remove_marker(old_path);
                 }
-                app.gps_map.remove_marker(old_path);
-            }
 
-            app.state.handle_input(InputIntent::SubmitRename(app.rename_input.clone()));
-            app.completion_candidates.clear();
+                app.state.handle_input(InputIntent::SubmitRename(app.rename_input.clone()));
+                app.completion_candidates.clear();
 
-            // Sync Find Similar backup list and re-ingest GPS marker at the new path
-            if let Some(group) = app.state.groups.get(app.state.current_group_idx)
-                && let Some(file) = group.get(app.state.current_file_idx)
-            {
-                if let Some(ref old_path) = renamed_old_path
-                    && old_path != &file.path
-                    && let Some(ref mut filter) = app.similar_filter
+                // Sync Find Similar / stack backing list and re-ingest GPS marker at the new path
+                if let Some(group) = app.state.groups.get(app.state.current_group_idx)
+                    && let Some(file) = group.get(app.state.current_file_idx)
                 {
-                    filter.sync_renamed_path(old_path, &file.path);
+                    let new_path = file.path.clone();
+                    let gps_pos = file.gps_pos;
+                    let exif_ts = file.exif_timestamp;
+                    if let Some(ref old_path) = renamed_old_path
+                        && old_path != &new_path
+                    {
+                        if let Some(ref mut filter) = app.similar_filter {
+                            filter.sync_renamed_path(old_path, &new_path);
+                        }
+                        if app.stack_state.enabled {
+                            app.stack_state
+                                .sync_renamed_paths(&[(old_path.clone(), new_path.clone())]);
+                        }
+                    }
+                    if let Some(pos) = gps_pos {
+                        app.gps_map.add_marker(new_path, pos.y(), pos.x(), exif_ts);
+                    }
                 }
-                if let Some(pos) = file.gps_pos {
-                    app.gps_map.add_marker(
-                        file.path.clone(),
-                        pos.y(),
-                        pos.x(),
-                        file.exif_timestamp,
-                    );
-                }
-            }
 
-            app.last_preload_pos = None;
-            app.cache_dirty = true; // Rebuild cache after rename
+                app.last_preload_pos = None;
+                app.cache_dirty = true; // Rebuild cache after rename
+            }
         }
         if cancel {
             app.state.handle_input(InputIntent::Cancel);
@@ -1566,8 +1684,27 @@ pub(super) fn handle_dialogs(
                             // Keep backed-up list sorted in the user's chosen order while
                             // preserving distance order in the active Find Similar view.
                             scanner::sort_files(&mut filter.backup_files, &sort);
+                            if app.stack_state.enabled {
+                                scanner::sort_files(&mut app.stack_state.full_files, &sort);
+                            }
                             app.state.group_by = sort;
                             app.state.show_sort_selection = false;
+                        } else if app.stack_state.enabled {
+                            let selected_path = app.state.get_current_image_path().cloned();
+                            scanner::sort_files(&mut app.stack_state.full_files, &sort);
+                            let collapsed = app.stack_state.rebuild_from_full();
+                            let target_idx = selected_path
+                                .as_deref()
+                                .and_then(|p| collapsed.iter().position(|f| f.path == p))
+                                .unwrap_or(0)
+                                .min(collapsed.len().saturating_sub(1));
+                            app.state.groups = vec![collapsed];
+                            app.state.current_file_idx = target_idx;
+                            app.state.group_by = sort.clone();
+                            app.state.show_sort_selection = false;
+                            app.state.selection_changed = true;
+                            app.state.set_status(format!("Sorted by: {sort}"), false);
+                            rebuild_view_index(app);
                         } else {
                             app.state.handle_input(InputIntent::ChangeSortOrder(sort));
                             rebuild_view_index(app);

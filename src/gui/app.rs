@@ -323,6 +323,11 @@ pub struct GuiApp {
     // In-place Find Similar filter (view / view-flatten mode)
     pub(super) similar_filter: Option<super::similar::SimilarFilterState>,
 
+    // RAW + companion (JPEG/HEIC/JXL) stacking (view / view-flatten mode)
+    pub(super) stack_state: super::stacking::StackState,
+    // Persisted preference saved to phdupes.conf on exit (updated only on explicit K toggle)
+    pub(super) stack_raw_persisted: bool,
+
     // --- Fullscreen ---
     // Last `state.is_fullscreen` value we pushed to the windowing system.
     // None until the first frame, where we adopt whatever the window already is
@@ -399,6 +404,15 @@ impl GuiApp {
         self.state.lut_names = luts3d.iter().map(|l| l.name.clone()).collect();
         self.state.lut_index = 0;
         self.luts3d = luts3d;
+        self
+    }
+
+    /// Enable RAW + companion stacking for this session when `--stack-raw` is passed.
+    #[must_use]
+    pub fn with_stack_raw(mut self, force_enable: bool) -> Self {
+        if force_enable && self.state.view_mode {
+            self.stack_state.enabled = true;
+        }
         self
     }
 
@@ -500,6 +514,8 @@ impl GuiApp {
         let selected_provider = ctx.selected_provider.clone();
         let provider_url = ctx.map_providers.get(&selected_provider).cloned().unwrap_or_default();
 
+        let persisted_stack_raw = ctx.gui_config.stack_raw.unwrap_or(false);
+        let initial_stack_enabled = state.view_mode && persisted_stack_raw;
         Self {
             state,
             group_views: HashMap::new(),
@@ -593,6 +609,11 @@ impl GuiApp {
             luts3d: Vec::new(),
             lut_gpu_resources: Vec::new(),
             similar_filter: None,
+            stack_state: super::stacking::StackState {
+                enabled: initial_stack_enabled,
+                ..super::stacking::StackState::default()
+            },
+            stack_raw_persisted: persisted_stack_raw,
         }
     }
 
@@ -1186,6 +1207,7 @@ impl GuiApp {
             self.enrichment_rx = None;
             self.pending_selection_restore = None;
             self.cancel_similar_filter();
+            self.stack_state.clear_files();
 
             // Background directory scanning with batch database lookups
             let sort_order = self.view_mode_sort.clone().unwrap_or_else(|| "name".to_string());
@@ -1257,18 +1279,21 @@ impl GuiApp {
                 .unwrap_or_default();
 
             // Snapshot existing metadata by inode to preserve resolution/hashes across refreshes.
-            // When Find Similar is active, snapshot from the full unfiltered backup list so
-            // non-matching files are not lost or re-read from disk.
-            let existing: HashMap<u128, FileMetadata> =
-                if let Some(ref filter) = self.similar_filter {
-                    filter.backup_files.iter().map(|f| (f.unique_file_id, f.clone())).collect()
-                } else {
-                    self.state
-                        .groups
-                        .first()
-                        .map(|g| g.iter().map(|f| (f.unique_file_id, f.clone())).collect())
-                        .unwrap_or_default()
-                };
+            // When Find Similar or RAW stacking is active, snapshot from the full backing list so
+            // hidden files are not lost or re-read from disk.
+            let existing: HashMap<u128, FileMetadata> = if let Some(ref filter) =
+                self.similar_filter
+            {
+                filter.backup_files.iter().map(|f| (f.unique_file_id, f.clone())).collect()
+            } else if self.stack_state.enabled && !self.stack_state.full_files.is_empty() {
+                self.stack_state.full_files.iter().map(|f| (f.unique_file_id, f.clone())).collect()
+            } else {
+                self.state
+                    .groups
+                    .first()
+                    .map(|g| g.iter().map(|f| (f.unique_file_id, f.clone())).collect())
+                    .unwrap_or_default()
+            };
 
             self.subdirs.clear();
             let mut new_files = Vec::new();
@@ -1392,6 +1417,19 @@ impl GuiApp {
                         vec![GroupInfo { max_dist: 0, status: GroupStatus::None }];
                     self.state.last_file_count = self.state.groups.first().map_or(0, |g| g.len());
                     self.cache_dirty = true;
+                } else if self.stack_state.enabled {
+                    self.stack_state.full_files = new_files;
+                    let collapsed = self.stack_state.rebuild_from_full();
+                    self.file_index = collapsed
+                        .iter()
+                        .enumerate()
+                        .map(|(idx, f)| (f.unique_file_id, idx))
+                        .collect();
+                    self.state.groups = vec![collapsed];
+                    self.state.group_infos =
+                        vec![GroupInfo { max_dist: 0, status: GroupStatus::None }];
+                    self.state.last_file_count = self.state.groups.first().map_or(0, |g| g.len());
+                    self.cache_dirty = true;
                 } else {
                     // Rebuild file_index for O(1) lookup
                     self.file_index = new_files
@@ -1473,6 +1511,10 @@ impl GuiApp {
         }
         if let Some(ref mut filter) = self.similar_filter {
             filter.sync_renamed_path(old_path, new_path);
+        }
+        if self.stack_state.enabled {
+            self.stack_state
+                .sync_renamed_paths(&[(old_path.to_path_buf(), new_path.to_path_buf())]);
         }
         self.gps_map.rename_marker(old_path, new_buf);
         self.clear_retry_state_for_path(old_path);
@@ -2298,6 +2340,7 @@ impl Drop for GuiApp {
         // panel_width is in current logical points (after font_scale)
         // Save it directly - we'll scale when loading
         gui_config.panel_width = Some(self.panel_width);
+        gui_config.stack_raw = Some(self.stack_raw_persisted);
 
         eprintln!(
             "[DEBUG-EXIT] Calling save_gui_config with width={:?}, height={:?}, panel_width={:?}",
@@ -2695,6 +2738,10 @@ impl GuiApp {
                         }
                     }
 
+                    // Collapse RAW + companion pairs after enrichment collection so hidden
+                    // companions are still enriched and searchable.
+                    self.apply_stacking_after_scan();
+
                     self.dir_scan_rx = None;
                     break;
                 },
@@ -2783,6 +2830,34 @@ impl GuiApp {
                                 backup.exif_timestamp = result.exif_timestamp;
                             }
                         }
+
+                        // Keep unstacked full_files and stack members synced when RAW stacking is on
+                        if self.stack_state.enabled {
+                            for full in &mut self.stack_state.full_files {
+                                if full.unique_file_id == result.unique_file_id {
+                                    full.content_hash = result.content_hash;
+                                    if result.gps_pos.is_some() {
+                                        full.gps_pos = result.gps_pos;
+                                    }
+                                    if result.exif_timestamp.is_some() {
+                                        full.exif_timestamp = result.exif_timestamp;
+                                    }
+                                }
+                            }
+                            for stack in self.stack_state.stacks.values_mut() {
+                                for member in &mut stack.members {
+                                    if member.unique_file_id == result.unique_file_id {
+                                        member.content_hash = result.content_hash;
+                                        if result.gps_pos.is_some() {
+                                            member.gps_pos = result.gps_pos;
+                                        }
+                                        if result.exif_timestamp.is_some() {
+                                            member.exif_timestamp = result.exif_timestamp;
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     },
                     Err(crossbeam_channel::TryRecvError::Empty) => break,
                     Err(crossbeam_channel::TryRecvError::Disconnected) => {
@@ -2847,6 +2922,7 @@ impl GuiApp {
             self.file_index.clear();
             self.enrichment_rx = None;
             self.cancel_similar_filter();
+            self.stack_state.clear_files();
             self.state.is_loading = count > 0;
             self.cache_dirty = true;
             self.last_preload_pos = None;
@@ -3154,6 +3230,420 @@ impl GuiApp {
         }
     }
 
+    /// Collapse RAW + companion pairs after a view-mode scan finishes.
+    fn apply_stacking_after_scan(&mut self) {
+        if !self.state.view_mode || !self.stack_state.enabled {
+            return;
+        }
+        let selected_path = self.state.get_current_image_path().cloned();
+        let all_files = self.state.groups.first().cloned().unwrap_or_default();
+        self.stack_state.full_files = all_files;
+        let collapsed = self.stack_state.rebuild_from_full();
+        let target_idx = self.resolve_stacked_selection_index(&collapsed, selected_path.as_deref());
+
+        self.file_index =
+            collapsed.iter().enumerate().map(|(idx, f)| (f.unique_file_id, idx)).collect();
+        self.state.groups = vec![collapsed];
+        self.state.group_infos = vec![GroupInfo { max_dist: 0, status: GroupStatus::None }];
+        self.state.current_group_idx = 0;
+        self.state.current_file_idx = target_idx;
+        self.state.last_file_count = self.state.groups.first().map_or(0, Vec::len);
+        self.state.selection_changed = true;
+        self.last_preload_pos = None;
+        self.cache_dirty = true;
+    }
+
+    fn resolve_stacked_selection_index(
+        &self,
+        list: &[FileMetadata],
+        selected_path: Option<&std::path::Path>,
+    ) -> usize {
+        let Some(sel) = selected_path else {
+            return 0;
+        };
+        if let Some(idx) = list.iter().position(|f| f.path == sel) {
+            return idx;
+        }
+        if let Some(key) = self.stack_state.path_to_key.get(sel)
+            && let Some(stack) = self.stack_state.stacks.get(key)
+            && let Some(active) = stack.active()
+            && let Some(idx) = list.iter().position(|f| f.path == active.path)
+        {
+            return idx;
+        }
+        self.state.current_file_idx.min(list.len().saturating_sub(1))
+    }
+
+    /// Toggle RAW + companion (JPEG/HEIC/JXL) stacking on or off in view mode (`K`).
+    pub(super) fn toggle_raw_stacking(&mut self) {
+        if !self.state.view_mode || self.state.is_loading {
+            return;
+        }
+        if self.similar_filter.is_some() {
+            self.set_status(
+                "Exit Find Similar (Esc) before toggling RAW stacking.".to_string(),
+                true,
+            );
+            return;
+        }
+
+        let selected_path = self.state.get_current_image_path().cloned();
+        let new_enabled = !self.stack_state.enabled;
+        self.stack_state.enabled = new_enabled;
+        self.stack_raw_persisted = new_enabled;
+
+        if new_enabled {
+            let full = self.state.groups.first().cloned().unwrap_or_default();
+            let orig_count = full.len();
+            self.stack_state.full_files = full;
+            let collapsed = self.stack_state.rebuild_from_full();
+            let stack_count = self.stack_state.stacks.len();
+            let collapsed_count = collapsed.len();
+            let target_idx =
+                self.resolve_stacked_selection_index(&collapsed, selected_path.as_deref());
+
+            self.file_index =
+                collapsed.iter().enumerate().map(|(idx, f)| (f.unique_file_id, idx)).collect();
+            self.state.groups = vec![collapsed];
+            self.state.group_infos = vec![GroupInfo { max_dist: 0, status: GroupStatus::None }];
+            self.state.current_group_idx = 0;
+            self.state.current_file_idx = target_idx;
+            self.state.last_file_count = collapsed_count;
+            self.state.selection_changed = true;
+            self.last_preload_pos = None;
+            self.cache_dirty = true;
+            self.set_status(
+                format!(
+                    "RAW stacking ON ({stack_count} stacks, {orig_count} -> {collapsed_count} items)"
+                ),
+                false,
+            );
+        } else {
+            let restored = std::mem::take(&mut self.stack_state.full_files);
+            self.stack_state.stacks.clear();
+            self.stack_state.path_to_key.clear();
+            let target_idx = selected_path
+                .as_deref()
+                .and_then(|p| restored.iter().position(|f| f.path == p))
+                .unwrap_or(0)
+                .min(restored.len().saturating_sub(1));
+            let count = restored.len();
+
+            self.file_index =
+                restored.iter().enumerate().map(|(idx, f)| (f.unique_file_id, idx)).collect();
+            self.state.groups = vec![restored];
+            self.state.group_infos = vec![GroupInfo { max_dist: 0, status: GroupStatus::None }];
+            self.state.current_group_idx = 0;
+            self.state.current_file_idx = target_idx;
+            self.state.last_file_count = count;
+            self.state.selection_changed = true;
+            self.last_preload_pos = None;
+            self.cache_dirty = true;
+            self.set_status(format!("RAW stacking OFF ({count} files)"), false);
+        }
+    }
+
+    /// Flip/cycle the active member (RAW <-> companion) of the currently selected stack (`Shift+K`).
+    pub(super) fn cycle_current_stack_member(&mut self) {
+        if !self.state.view_mode || !self.stack_state.enabled {
+            return;
+        }
+        let Some(cur_path) = self.state.get_current_image_path().cloned() else {
+            return;
+        };
+
+        let Some((key, new_active, active_pos, total_members)) =
+            self.stack_state.stack_for_path_mut(&cur_path).and_then(|(k, stack)| {
+                let key = k.clone();
+                let total = stack.members.len();
+                let next = stack.cycle_next()?.clone();
+                let pos = stack.active_idx.saturating_add(1);
+                Some((key, next, pos, total))
+            })
+        else {
+            self.set_status(
+                "Current image is not part of a RAW+companion stack.".to_string(),
+                false,
+            );
+            return;
+        };
+
+        self.stack_state.active_overrides.insert(key, new_active.path.clone());
+
+        if let Some(group) = self.state.groups.first_mut()
+            && let Some(slot) = group.get_mut(self.state.current_file_idx)
+        {
+            *slot = new_active.clone();
+            self.file_index =
+                group.iter().enumerate().map(|(idx, f)| (f.unique_file_id, idx)).collect();
+        }
+
+        if let Some(ref mut filter) = self.similar_filter
+            && let Some(dist) = filter.distances.get(&cur_path).copied()
+        {
+            filter.distances.insert(new_active.path.clone(), dist);
+        }
+
+        self.last_preload_pos = None;
+        self.cached_exif = None;
+        let kind = if scanner::is_raw_ext(&new_active.path) { "RAW" } else { "companion" };
+        let fname = new_active.path.file_name().unwrap_or_default().to_string_lossy();
+        self.set_status(format!("Stack [{active_pos}/{total_members}]: {fname} ({kind})"), false);
+    }
+
+    /// Toggle marking on the currently selected entry; if stacked, marks/unmarks all members
+    /// of the stack atomically.
+    pub(super) fn toggle_mark_current(&mut self) {
+        let Some(cur_path) = self.state.get_current_image_path().cloned() else {
+            return;
+        };
+        if let Some(stack) = self.stack_state.stack_for_path(&cur_path) {
+            let paths = stack.all_paths();
+            let any_marked = paths.iter().any(|p| self.state.marked_for_deletion.contains(p));
+            if any_marked {
+                for p in &paths {
+                    self.state.marked_for_deletion.remove(p);
+                }
+            } else {
+                for p in paths {
+                    self.state.marked_for_deletion.insert(p);
+                }
+            }
+        } else {
+            self.state.handle_input(InputIntent::ToggleMark);
+        }
+    }
+
+    /// Delete all files belonging to the currently selected RAW+companion stack.
+    pub(super) fn perform_stack_delete_immediate(&mut self) {
+        let Some(cur_path) = self.state.get_current_image_path().cloned() else {
+            return;
+        };
+        let Some(paths) = self.stack_state.stack_for_path(&cur_path).map(|s| s.all_paths()) else {
+            self.state.handle_input(InputIntent::ConfirmDeleteImmediate);
+            return;
+        };
+
+        let mut deleted = HashSet::new();
+        let mut errors = Vec::new();
+        for path in &paths {
+            let res = if self.state.use_trash {
+                trash::delete(path).map_err(|e| e.to_string())
+            } else {
+                fs::remove_file(path).map_err(|e| e.to_string())
+            };
+            match res {
+                Ok(()) => {
+                    let action = if self.state.use_trash { "TRASHED " } else { "DELETED " };
+                    eprintln!("[DELETE] {action}{}", path.display());
+                    deleted.insert(path.clone());
+                    self.state.marked_for_deletion.remove(path);
+                    self.gps_map.remove_marker(path);
+                    self.invalidate_image_cache(path);
+                },
+                Err(e) => {
+                    errors.push(format!("• {:?}: {e}", path.file_name().unwrap_or_default()));
+                },
+            }
+        }
+
+        self.state.show_delete_immediate_confirmation = false;
+
+        if !deleted.is_empty() {
+            self.sync_stack_after_removals(&deleted);
+        }
+
+        if errors.is_empty() {
+            let action = if self.state.use_trash { "Trashed" } else { "Deleted" };
+            self.set_status(format!("{action} stack ({} files).", deleted.len()), false);
+        } else {
+            self.state.error_popup = Some(format!(
+                "Failed to delete {} file(s) in stack:\n\n{}\n\n(Press any key to dismiss)",
+                errors.len(),
+                errors.join("\n")
+            ));
+        }
+    }
+
+    /// Move all files belonging to the currently selected RAW+companion stack into `move_dest_info`.
+    pub(super) fn perform_stack_move_current(&mut self) {
+        let Some(cur_path) = self.state.get_current_image_path().cloned() else {
+            return;
+        };
+        let Some(paths) = self.stack_state.stack_for_path(&cur_path).map(|s| s.all_paths()) else {
+            self.state.handle_input(InputIntent::ConfirmMoveMarked);
+            return;
+        };
+        let Some(dest) = self.state.move_dest_info.take() else {
+            self.state.show_move_confirmation = false;
+            self.set_status("No move target opened".to_string(), true);
+            return;
+        };
+        let target_dir = dest.path.clone();
+
+        let results = crate::fileops::move_files_into(&dest, &paths);
+        let mut moved = HashSet::new();
+        let mut errors = Vec::new();
+        for res in results {
+            match res.outcome {
+                Ok(()) => {
+                    eprintln!(
+                        "[MOVE]   OK   {}  ->  {}",
+                        res.source.display(),
+                        res.destination.display()
+                    );
+                    self.state.marked_for_deletion.remove(&res.source);
+                    self.gps_map.remove_marker(&res.source);
+                    self.invalidate_image_cache(&res.source);
+                    moved.insert(res.source);
+                },
+                Err(e) => {
+                    errors.push(format!("• {:?}: {e}", res.source.file_name().unwrap_or_default()));
+                },
+            }
+        }
+
+        self.state.show_move_confirmation = false;
+
+        if !moved.is_empty() {
+            self.sync_stack_after_removals(&moved);
+        }
+
+        if errors.is_empty() {
+            self.set_status(
+                format!("Moved stack ({} files) to {target_dir:?}", moved.len()),
+                false,
+            );
+        } else {
+            self.state.error_popup = Some(format!(
+                "Failed to move {} file(s) in stack:\n\n{}\n\n(Press any key to dismiss)",
+                errors.len(),
+                errors.join("\n")
+            ));
+        }
+    }
+
+    /// Synchronize `stack_state`, `similar_filter`, and active `state.groups` after paths are
+    /// deleted or moved.
+    pub(super) fn sync_stack_after_removals(&mut self, removed: &HashSet<PathBuf>) {
+        if removed.is_empty() {
+            return;
+        }
+        if let Some(ref mut filter) = self.similar_filter {
+            filter.sync_removed_paths(removed);
+        }
+        if self.stack_state.enabled {
+            self.stack_state.sync_removed_paths(removed);
+            if let Some(ref mut filter) = self.similar_filter {
+                let filtered = filter.rebuild_filtered();
+                self.file_index =
+                    filtered.iter().enumerate().map(|(idx, f)| (f.unique_file_id, idx)).collect();
+                self.state.groups = vec![filtered];
+            } else {
+                let collapsed = self.stack_state.rebuild_from_full();
+                self.file_index =
+                    collapsed.iter().enumerate().map(|(idx, f)| (f.unique_file_id, idx)).collect();
+                self.state.groups = vec![collapsed];
+            }
+            self.state.group_infos = vec![GroupInfo { max_dist: 0, status: GroupStatus::None }];
+            let len = self.state.groups.first().map_or(0, Vec::len);
+            if self.state.current_file_idx >= len {
+                self.state.current_file_idx = len.saturating_sub(1);
+            }
+            self.state.last_file_count = len;
+            self.state.selection_changed = true;
+            self.last_preload_pos = None;
+            self.cache_dirty = true;
+        }
+    }
+
+    /// Atomically rename all members of the currently selected stack, preserving each file's
+    /// original extension.
+    pub(super) fn perform_stack_rename(&mut self, new_stem: &str) {
+        let Some(rename_state) = self.state.renaming.take() else {
+            return;
+        };
+        let Some(stack) = self.stack_state.stack_for_path(&rename_state.original_path).cloned()
+        else {
+            self.state.renaming = Some(rename_state);
+            self.state.handle_input(InputIntent::SubmitRename(new_stem.to_string()));
+            return;
+        };
+
+        let planned = match super::stacking::plan_stack_rename(&stack, new_stem) {
+            Ok(p) => p,
+            Err(msg) => {
+                self.state.error_popup = Some(format!("Failed to rename stack:\n{msg}"));
+                return;
+            },
+        };
+
+        let mut completed: Vec<(PathBuf, PathBuf)> = Vec::with_capacity(planned.len());
+        for (old_path, new_path) in &planned {
+            if old_path == new_path {
+                completed.push((old_path.clone(), new_path.clone()));
+                continue;
+            }
+            if let Err(e) = fs::rename(old_path, new_path) {
+                // Best-effort rollback of already-renamed members
+                for (prev_old, prev_new) in completed.into_iter().rev() {
+                    if prev_old != prev_new {
+                        let _ = fs::rename(&prev_new, &prev_old);
+                    }
+                }
+                self.state.error_popup = Some(format!(
+                    "Failed to rename {:?}:\n{e}",
+                    old_path.file_name().unwrap_or_default()
+                ));
+                return;
+            }
+            completed.push((old_path.clone(), new_path.clone()));
+        }
+
+        // Migrate caches, marks, GPS markers, and Find Similar references for all renamed members
+        for (old_path, new_path) in &completed {
+            if old_path != new_path {
+                self.migrate_renamed_path(old_path, new_path);
+            }
+        }
+
+        let new_active_path = completed
+            .iter()
+            .find(|(o, _)| o == &rename_state.original_path)
+            .map(|(_, n)| n.clone());
+
+        self.stack_state.sync_renamed_paths(&completed);
+        let collapsed = self.stack_state.rebuild_from_full();
+        if let Some(ref mut filter) = self.similar_filter {
+            let filtered = filter.rebuild_filtered();
+            let target_idx = new_active_path
+                .as_deref()
+                .and_then(|p| filtered.iter().position(|f| f.path == p))
+                .unwrap_or(self.state.current_file_idx)
+                .min(filtered.len().saturating_sub(1));
+            self.file_index =
+                filtered.iter().enumerate().map(|(idx, f)| (f.unique_file_id, idx)).collect();
+            self.state.groups = vec![filtered];
+            self.state.current_file_idx = target_idx;
+        } else {
+            let target_idx = new_active_path
+                .as_deref()
+                .and_then(|p| collapsed.iter().position(|f| f.path == p))
+                .unwrap_or(self.state.current_file_idx)
+                .min(collapsed.len().saturating_sub(1));
+            self.file_index =
+                collapsed.iter().enumerate().map(|(idx, f)| (f.unique_file_id, idx)).collect();
+            self.state.groups = vec![collapsed];
+            self.state.current_file_idx = target_idx;
+        }
+
+        self.state.selection_changed = true;
+        self.last_preload_pos = None;
+        self.cache_dirty = true;
+        let trimmed = new_stem.trim();
+        self.set_status(format!("Renamed stack ({} files) to '{trimmed}'", completed.len()), false);
+    }
+
     fn render_status_bar(
         &mut self,
         ui: &mut egui::Ui,
@@ -3271,9 +3761,27 @@ impl GuiApp {
                     ""
                 };
 
+                let stack_status = if self.state.view_mode && self.stack_state.enabled {
+                    if let Some(cur_path) = current_image_path
+                        && let Some(stack) = self.stack_state.stack_for_path(cur_path)
+                    {
+                        let pos = stack.active_idx.saturating_add(1);
+                        let total = stack.members.len();
+                        let ext = cur_path
+                            .extension()
+                            .map(|e| e.to_string_lossy().to_ascii_uppercase())
+                            .unwrap_or_default();
+                        format!(" | [K] Stack  [Shift+K] Flip ({pos}/{total} {ext})")
+                    } else {
+                        " | [K] Stack: ON".to_string()
+                    }
+                } else {
+                    String::new()
+                };
+
                 ui.horizontal(|ui| {
                     ui.label(format!(
-                        "W: {}{} | Z: Zoom{}{}{}{}{}{}{}{}{}{}",
+                        "W: {}{} | Z: Zoom{}{}{}{}{}{}{}{}{}{}{}",
                         mode_str,
                         extra,
                         rel_tag,
@@ -3285,7 +3793,8 @@ impl GuiApp {
                         hist_str,
                         exif_str,
                         gps_map_str,
-                        lut_status
+                        lut_status,
+                        stack_status
                     ));
                     ui.separator();
                     ui.label(pos_str);
@@ -3624,6 +4133,20 @@ impl GuiApp {
                 None => "n/a".to_string(),
             }
         ));
+
+        // Stack companions info when RAW stacking is active
+        if let Some(stack) = self.stack_state.stack_for_path(&file.path) {
+            let names: Vec<String> = stack
+                .members
+                .iter()
+                .map(|m| m.path.file_name().unwrap_or_default().to_string_lossy().into_owned())
+                .collect();
+            ui.label(format!(
+                "stack ({} files, Shift+K to flip): {}",
+                stack.members.len(),
+                names.join(" + ")
+            ));
+        }
 
         // Calculate and display distance to location selected in GPS map
         if let Some((loc_name, loc_point)) = self.gps_map.selected_location.as_ref()
@@ -3973,12 +4496,18 @@ impl GuiApp {
                         egui::vec2(file_rect.width(), row_meta_h),
                     );
 
-                    // In view mode, show Find Similar distance badge when filtered; otherwise empty.
+                    // In view mode, show Find Similar distance badge and/or RAW stack badge.
                     let (c_label, similar_badge_color) =
                         if let Some(ref filter) = self.similar_filter {
                             let is_anchor = file.path == filter.anchor_path;
                             let dist = filter.distances.get(&file.path).copied();
-                            let (label, col) = super::similar::distance_badge(is_anchor, dist);
+                            let (mut label, col) = super::similar::distance_badge(is_anchor, dist);
+                            if let Some(stack) = self.stack_state.stack_for_path(&file.path) {
+                                label.push_str(&stack.badge().0);
+                            }
+                            (label, Some(col))
+                        } else if let Some(stack) = self.stack_state.stack_for_path(&file.path) {
+                            let (label, col) = stack.badge();
                             (label, Some(col))
                         } else if self.state.view_mode {
                             (String::new(), None)
@@ -4263,8 +4792,13 @@ impl GuiApp {
 
         if action_rename {
             if let Some(path) = self.state.get_current_image_path() {
-                self.rename_input =
-                    path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+                if self.stack_state.stack_for_path(path).is_some() {
+                    self.rename_input =
+                        path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+                } else {
+                    self.rename_input =
+                        path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+                }
             }
             self.completion_candidates.clear();
             self.completion_index = 0;

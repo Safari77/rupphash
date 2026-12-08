@@ -370,6 +370,10 @@ struct Cli {
     #[arg(long)]
     raw_thumbnails: bool,
 
+    /// Stack camera RAW + companion (JPEG/HEIC/JXL) pairs into one entry in view mode (GUI)
+    #[arg(long)]
+    stack_raw: bool,
+
     /// Show all supported EXIF tag names for use in [gui] exif_tags configuration and exit
     #[arg(long)]
     show_exif_tags: bool,
@@ -1101,7 +1105,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .with_move_target(args.move_marked.clone())
         .with_slideshow_interval(args.slideshow)
         .with_slideshow_effect(args.slideshow_effect)
-        .with_luts(parsed_luts);
+        .with_luts(parsed_luts)
+        .with_stack_raw(args.stack_raw);
         if let Err(e) = app.run() {
             eprintln!("GUI Error: {e}");
             std::process::exit(1);
