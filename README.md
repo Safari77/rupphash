@@ -1,48 +1,76 @@
-phdupes
-=======
+# phdupes
 
-`phdupes`: Rust duplicate image detector using standard phash (perceptual image
-hash) and pdqhash implementations, includes phdupes app: rust GUI (egui) and
-TUI (ratatui)  for viewing and interacting with found duplicates, multithreaded
-scanning and (also RAW) image processing, configurable preload of images,
-metadata caching (encrypted with XChaCha20Poly1305, native Rust redb database),
-Search inside Exif tags (also supports derived values like Country (from GPS location),
-and Sun Azimuth, Sun Altitude (from GPS date, location, and the location’s timezone).
+Fast Rust duplicate image detector, EXIF/geospatial metadata indexer, and GPU-accelerated image viewer (`rupphash`).
 
-A million files takes about 2.5 GiB of memory.
-500,000 files takes about 15-20s to Group on a modern CPU (after all the data has been loaded).
-For hard-linked files PDQ features is stored only once (per file data) in memory.
+- Scales to large libraries: ~2.5 GiB RAM for 1,000,000 images; 500,000 images group in ~15–20 s on a modern CPU once cached.
+- Hard-linked files store PDQ features only once in memory.
+- Supports GUI (`egui`/`wgpu`) and TUI (`ratatui`) interfaces. See `KEYS.txt` for GUI shortcuts.
 
-Duplicates can be found by content (perceptual), or idendical pixel data
-(--pixel-hash converts data to 16bit values for comparison),
-or whole file comparison (bit-identical, using blake3).
+## Modes & Usage
+
+- **Duplicate detection** (default, `--use-gui`, `--use-tui`):
+  - Perceptual similarity via PDQ hash (`--similarity <N>`), pixel-identical comparison across formats (`--pixel-hash`, 16-bit normalized pixels, e.g., PNG vs. JPEG), and bit-identical comparison via BLAKE3.
+  - Persistent ignore list (`Q` / `Shift+Q`, `--show-ignored`, `--import-ignored`, `--unignore`).
+- **Image viewer (`--view`, `--view-flatten`)**:
+  - `--view`: browse a directory without similarity checking, with folder navigation (`C`, `.`) and live filesystem watching.
+  - `--view-flatten`: recursively scan subdirectories into a single flat view.
+  - Sorting (`--sort`: `name`, `name-natural`, `date`, `size`, `exif-date`, `location`, `random`), `--shuffle`, `--slideshow <SECONDS>` with GPU transitions (`--slideshow-effect`), `--3dlut <FILE...>` (`.cube`), `--raw-thumbnails`, `--move-marked <DIR>`, and `--use-trash`.
+
+```bash
+# Find visually similar images in the GUI
+phdupes --use-gui /path/to/photos
+
+# Browse a single directory or a whole tree recursively
+phdupes --view /path/to/photos
+phdupes --view-flatten --sort exif-date-desc /path/to/photos
+
+# Slideshow with GPU transitions and 3D LUTs
+phdupes --view-flatten --shuffle --slideshow 5 --3dlut film.cube /path/to/photos
+```
+
+## Technology Highlights
+
+- **Perceptual & exact hashing**: Native Rust PDQ hash with 8-way dihedral symmetry (rotations/flips) and Multi-Index Hashing (`MIHIndex`) for fast Hamming-distance clustering, alongside 16-bit pixel hashing and whole-file BLAKE3.
+- **Broad image, HDR & RAW support**: Standard formats, animated GIF/WebP, HEIC/HEIF/AVIF (`libheif-rs`), JPEG XL (`jxl-oxide`), JPEG 2000 & PDF (`hayro`), OpenEXR/HDR/QOI, and camera RAW (`rsraw`/LibRaw: NEF, DNG, CR2, CR3, ARW, ORF, RW2, RAF, etc.).
+- **Color-managed GPU pipeline (`egui` + `wgpu`)**: 10-bit/16-bit deep-color textures (`Rgb10a2` / `Rgba16`), `cICP`/ICC detection with ITU-R BT.2390 HDR-to-SDR tone mapping (PQ/HLG, BT.2020/Display-P3 to BT.709), GPU-applied 3D `.cube` LUTs, `wgpu` slideshow transitions, Oklab histogram & k-means palette overlay, and configurable background preloading.
+- **Encrypted metadata cache**: Embedded native Rust `redb` database encrypted with XChaCha20Poly1305 (`phdupes.conf`), backed by memory-bounded multithreaded scanning and enrichment.
+- **EXIF & geospatial search**: Indexed full-text, range, and regex queries over EXIF tags and derived fields — country/subdivision (`country-boundaries`), timezone (`tzf-rs`), distance/bearing from saved locations, and solar altitude/azimuth (`solar-positioning`) — paired with an interactive GPS map (`walkers`) and path optimization (Z-order / nearest-neighbor + 2-opt).
+- **Live filesystem integration**: Directory watching (`notify`) in `--view` mode, `FileId`-based selection and cache preservation across external renames, automatic retry when unreadable files become readable, and `dirfd`-based TOCTOU-safe moves.
 
 ## GPS Map
-Examples:
-```
+
+Configure raster tile providers in `phdupes.conf`:
+
+```toml
 [map_providers]
 tileserver = "http://127.0.0.1:17766/styles/basic-preview/{z}/{x}/{y}@2x.png"
 maptiler = "https://api.maptiler.com/maps/topo-v4/{z}/{x}/{y}@2x.png?key=GETYOUROWN"
 ```
 
-If you have `/mydata/tiles/finland.mbtiles` generated with
-`java -Dhttps.proxyHost=127.0.0.1 -Dhttps.proxyPort=3128 -Xmx4g -jar planetiler.jar --download --area=finland --output=finland.mbtiles`:
+### Offline tiles with MBTiles (`tileserver-gl`)
+
+If you have `/mydata/tiles/finland.mbtiles` generated with Planetiler (`java -Dhttps.proxyHost=127.0.0.1 -Dhttps.proxyPort=3128 -Xmx4g -jar planetiler.jar --download --area=finland --output=finland.mbtiles`):
 
 ```bash
-podman run --rm -it --log-driver k8s-file -p 17766:17766 -v "/mydata/tiles:/data:z" maptiler/tileserver-gl -b 0.0.0.0 -p 17766 --file /data/finland.mbtiles
+podman run --rm -it --log-driver k8s-file -p 17766:17766 -v "/mydata/tiles:/data:z" \
+  maptiler/tileserver-gl -b 0.0.0.0 -p 17766 --file /data/finland.mbtiles
 ```
-Open http://127.0.0.1:17766/ to view supported styles.
 
-You can also use pmtiles: install go-pmtiles from `https://github.com/protomaps/go-pmtiles` and then command
+Open `http://127.0.0.1:17766/` to view supported styles.
+
+### Offline tiles with PMTiles
+
+Install `go-pmtiles` (`https://github.com/protomaps/go-pmtiles`) and extract a world overview (~7 GiB at `maxzoom=11`; each extra zoom level roughly doubles size):
+
 ```bash
-go-pmtiles extract https://build.protomaps.com/$(date --utc "+%Y%m%d" -d yesterday).pmtiles world_z11.pmtiles --maxzoom=11
+go-pmtiles extract "https://build.protomaps.com/$(date --utc "+%Y%m%d" -d yesterday).pmtiles" \
+  world_z11.pmtiles --maxzoom=11
 ```
-makes a 7 GiB world "overview" file with maxzoom 11. Every zoom level you add doubles the data.
 
-Another source is `https://data.source.coop/protomaps/openstreetmap/v4.pmtiles` (updated daily).
-These `*.pmtiles` can be downloaded locally and then go-pmtiles can be used to generate smaller pmtiles with a different zoom level.
+Another daily-updated source is `https://data.source.coop/protomaps/openstreetmap/v4.pmtiles`.
 
-tileserver-gl needs configuration to make it serve raster maps.
+Fetch basemap fonts/sprites for `tileserver-gl` raster rendering:
+
 ```bash
 cd /data
 rm -rf fonts sprites tmp && mkdir tmp && cd tmp && \
@@ -51,90 +79,93 @@ rm -rf fonts sprites tmp && mkdir tmp && cd tmp && \
   mv basemaps-assets-main/{fonts,sprites} .. && \
   cd .. && rm -rf tmp
 ```
-Serve the data:
-```podman run --rm -it --log-driver k8s-file -p 17766:17766 -v "/mydata/tiles:/data:z" maptiler/tileserver-gl -b 0.0.0.0 --verbose -p 17766 --config /data/config_z11.json```
-`phdupes.conf`:
+
+Serve with the provided example `style_z11.json` and `config_z11.json`:
+
+```bash
+podman run --rm -it --log-driver k8s-file -p 17766:17766 -v "/mydata/tiles:/data:z" \
+  maptiler/tileserver-gl -b 0.0.0.0 --verbose -p 17766 --config /data/config_z11.json
 ```
+
+```toml
 [map_providers]
 tileserver = "http://127.0.0.1:17766/styles/map/{z}/{x}/{y}@2x.png"
 ```
 
-example style_z11.json and config_z11.json are provided for offline serving.
+## Fonts
 
-## The fonts
-To get the latest
+Download the latest Sarasa Gothic TTC:
+
 ```bash
-curl -s 'https://api.github.com/repos/be5invis/Sarasa-Gothic/releases/latest' | jq -r ".assets[] | .browser_download_url" | pcre2grep "/Sarasa-TTC-Unhinted-.*7z$" | xargs -n 1 curl -L -O --fail --silent --show-error --
+curl -s 'https://api.github.com/repos/be5invis/Sarasa-Gothic/releases/latest' | \
+  jq -r '.assets[] | .browser_download_url' | \
+  pcre2grep '/Sarasa-TTC-Unhinted-.*7z$' | \
+  xargs -n 1 curl -L -O --fail --silent --show-error --
 7z e Sarasa-TTC-Unhinted-*.7z
-fc-query --format='%{index}: %{family} %{style}\n' Sarasa-Regular.ttc | pcre2grep "Sarasa (Term|UI) SC"
-7: Sarasa UI SC,更纱黑体 UI SC Regular
-25: Sarasa Term SC Regular
+fc-query --format='%{index}: %{family} %{style}\n' Sarasa-Regular.ttc | pcre2grep 'Sarasa (Term|UI) SC'
 ```
 
-Configuration:
+Configure in `phdupes.conf`:
+
+```toml
 [gui]
 font_monospace = "/usr/share/fonts/misc/Sarasa/Sarasa-Regular.ttc"
 font_ui = "/usr/share/fonts/misc/Sarasa/Sarasa-Regular.ttc"
+```
 
-You can also embed it into binary so font configuration is not needed:
-`cargo build --release --features embed-fonts`
+Or embed `assets/fonts/Sarasa-Regular.ttc` directly into the binary:
 
-## LFS
-Using git-lfs now.  For a smaller clone without LFS files:
-`GIT_LFS_SKIP_SMUDGE=1 git clone https://github.com/Safari77/rupphash.git`
-Fetch what you need:
-`git lfs pull --include="assets/fonts"`
-(This is a placeholder notice, I am not currently using LFS.)
-
-## Windows
-If you want to use the GNU Toolchain (MinGW):
-
-Install MSYS2: https://www.msys2.org/
-Open "MSYS2 UCRT64" terminal (should be now in Start Menu)
-*Note*: SHIFT-INSERT is paste operation by default
-Run `pacman -S mingw-w64-x86_64-toolchain` (needs about 900 MiB)
-`ls /c/msys64/mingw64/bin/dlltool.exe` show show the execuble.
-Add `C:\msys64\mingw64\bin` into system Path environment.
-
-Then back to rupphash directory!
 ```bash
-rustup target add x86_64-pc-windows-gnu
-cargo build --target x86_64-pc-windows-gnu
+cargo build --release --features embed-fonts
 ```
 
-Note: if you want to *statically* link heif/aom/dav1d, use
-`cargo build ... --features staticbuild`
+## Building
 
-You might need to disable HEIF and/or rsraw manually, or you could use MSVC target.
+### Optimizations
 
-By default a dynamically linked binary is built.
-However, the dll's need to be in the same directory as the executable:
-`Get-ChildItem -Path .\target\release\build -Filter *.dll -Recurse | Copy-Item -Destination .\target\release -Force`
-If you want to build a static binary, check out `.github/workflows/build-windows.yml`.
-
-Microsoft Visual C++ Redistributable latest supported downloads:
-https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist
-https://aka.ms/vc14/vc_redist.x64.exe
-
-*Note*:
-MSVC Target: uses the linker built into Visual Studio (link.exe).
-
-GNU Target: Uses the GNU linker (ld.exe) and tools (dlltool.exe).
-Rust does not bundle these; it expects you to provide them.
-
-## Optimizations
 Add to `.cargo/config.toml`:
-```
+
+```toml
 [build]
 rustflags = ["-C", "target-cpu=native"]
 ```
 
-## Screenshot - View mode
+### Windows
+
+- **GNU toolchain (MinGW)**:
+  1. Install [MSYS2](https://www.msys2.org/) and open the **MSYS2 UCRT64** terminal (`Shift+Insert` pastes).
+  2. Run `pacman -S mingw-w64-x86_64-toolchain` (~900 MiB) and verify `dlltool.exe` exists under `/c/msys64/mingw64/bin/`.
+  3. Add `C:\msys64\mingw64\bin` to `PATH`.
+  4. Build:
+     ```bash
+     rustup target add x86_64-pc-windows-gnu
+     cargo build --target x86_64-pc-windows-gnu
+     ```
+- **MSVC toolchain**: uses Visual Studio's `link.exe` (needs the [Microsoft Visual C++ Redistributable](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist)).
+- **Linking**:
+  - Use `--features staticbuild` to statically link `heif`/`aom`/`dav1d` (see `.github/workflows/build-windows.yml` for a full static build).
+  - For dynamic builds, copy generated DLLs next to the executable:
+    ```powershell
+    Get-ChildItem -Path .\target\release\build -Filter *.dll -Recurse | Copy-Item -Destination .\target\release -Force
+    ```
+
+### Git LFS (placeholder)
+
+Not currently enabled; if LFS assets are added in the future:
+
+```bash
+GIT_LFS_SKIP_SMUDGE=1 git clone https://github.com/Safari77/rupphash.git
+git lfs pull --include="assets/fonts"
+```
+
+## Screenshots
+
+### View mode
 ![Screenshot view](phdupes-view.webp)
 
 *Connect GPS locations*
 ![Screenshot connect the dots](phdupes-connect-lines-1024.webp)
 
-## Screenshot - Duplicate finding mode
+### Duplicate finding mode
 ![Screenshot dupe1](phdupes-dupe1.webp)
 ![Screenshot dupe2](phdupes-dupe2.webp)
