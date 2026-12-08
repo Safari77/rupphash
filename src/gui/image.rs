@@ -458,11 +458,7 @@ const BLUR_SIGMA: f32 = 1.666;
 fn blur_backdrop(px: &[egui::Color32], w: usize, h: usize) -> egui::ColorImage {
     let n = w.saturating_mul(h);
     let Some(px_slice) = px.get(..n).filter(|_| n > 0) else {
-        return egui::ColorImage {
-            size: [1, 1],
-            pixels: vec![egui::Color32::TRANSPARENT],
-            source_size: egui::vec2(1.0, 1.0),
-        };
+        return egui::ColorImage::filled([1, 1], egui::Color32::TRANSPARENT);
     };
 
     let mut buf: Vec<[f32; 4]> = Vec::with_capacity(n);
@@ -547,7 +543,7 @@ fn blur_backdrop(px: &[egui::Color32], w: usize, h: usize) -> egui::ColorImage {
         })
         .collect();
 
-    egui::ColorImage { size: [w, h], pixels, source_size: egui::vec2(w as f32, h as f32) }
+    egui::ColorImage::new([w, h], pixels)
 }
 
 /// Where the current image landed on screen this frame, and how quad space maps
@@ -1120,11 +1116,7 @@ fn deep_to_colorimage(pixels: &DeepPixels, width: u32, height: u32) -> egui::Col
     if px.len() < expected {
         px.resize(expected, egui::Color32::TRANSPARENT);
     }
-    egui::ColorImage {
-        size: [width as usize, height as usize],
-        pixels: px,
-        source_size: egui::vec2(width as f32, height as f32),
-    }
+    egui::ColorImage::new([width as usize, height as usize], px)
 }
 
 pub(super) type ImageLoadRequest = (PathBuf, usize, usize);
@@ -1232,8 +1224,7 @@ pub(super) fn spawn_image_loader_pool(
                             let (analysis_img, pre_resized) = match &decoded {
                                 DecodedImage::Srgb8(img) => (
                                     Cow::Borrowed(img),
-                                    img.size[0] != dims.0 as usize
-                                        || img.size[1] != dims.1 as usize,
+                                    img.resolution() != [dims.0 as usize, dims.1 as usize],
                                 ),
                                 DecodedImage::Deep { width, height, pixels } => (
                                     Cow::Owned(deep_to_colorimage(pixels, *width, *height)),
@@ -1297,22 +1288,10 @@ pub(super) fn spawn_image_loader_pool(
 
 fn dynamic_image_to_egui(img: image::DynamicImage) -> egui::ColorImage {
     let rgba = img.to_rgba8();
-    let width = rgba.width() as usize;
-    let height = rgba.height() as usize;
-
-    let pixels = rgba
-        .into_raw()
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|p| egui::Color32::from_rgba_unmultiplied(p[0], p[1], p[2], p[3]))
-        .collect();
-
-    egui::ColorImage {
-        size: [width, height],
-        pixels,
-        source_size: egui::vec2(width as f32, height as f32),
-    }
+    egui::ColorImage::from_rgba_unmultiplied(
+        [rgba.width() as usize, rgba.height() as usize],
+        rgba.as_raw(),
+    )
 }
 
 type ProcessedImageWithHash = (DecodedImage, (u32, u32), u8, [u8; 32], Option<i64>);
@@ -1524,7 +1503,7 @@ fn maybe_resize_image(
         let pixel_type = PixelType::U8x4;
 
         let resized = {
-            let raw_pixels: &mut [u8] = bytemuck::cast_slice_mut(&mut color_image.pixels);
+            let raw_pixels = color_image.as_raw_mut();
             FastImage::from_slice_u8(w as u32, h as u32, raw_pixels, pixel_type).ok().and_then(
                 |src_image| {
                     let mut dst_image = FastImage::new(new_w as u32, new_h as u32, pixel_type);
@@ -1539,17 +1518,8 @@ fn maybe_resize_image(
 
         if let Some(dst_image) = resized {
             eprintln!("[DEBUG] Fast-Resized {:?} from {}x{} to {}x{}", path, w, h, new_w, new_h);
-            color_image = egui::ColorImage {
-                size: [new_w, new_h],
-                pixels: dst_image
-                    .buffer()
-                    .as_chunks::<4>()
-                    .0
-                    .iter()
-                    .map(|p| egui::Color32::from_rgba_premultiplied(p[0], p[1], p[2], p[3]))
-                    .collect(),
-                source_size: egui::vec2(new_w as f32, new_h as f32),
-            };
+            color_image =
+                egui::ColorImage::from_rgba_premultiplied([new_w, new_h], dst_image.buffer());
         }
     }
     (color_image, real_dims, orientation)
@@ -1700,16 +1670,7 @@ fn convert_animation_frames(raw_frames: &[image::Frame]) -> (Vec<egui::ColorImag
         if w == 0 || h == 0 {
             continue;
         }
-        let pixels: Vec<egui::Color32> = rgba
-            .as_raw()
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|p| egui::Color32::from_rgba_unmultiplied(p[0], p[1], p[2], p[3]))
-            .collect();
-
-        let mut color_image =
-            egui::ColorImage { size: [w, h], pixels, source_size: egui::vec2(w as f32, h as f32) };
+        let mut color_image = egui::ColorImage::from_rgba_unmultiplied([w, h], rgba.as_raw());
 
         // Resize individual frames if they exceed texture limits
         if w > MAX_TEXTURE_SIDE || h > MAX_TEXTURE_SIDE {
@@ -1735,18 +1696,11 @@ fn convert_animation_frames(raw_frames: &[image::Frame]) -> (Vec<egui::ColorImag
                     )
                     .is_ok()
                 {
-                    color_image = egui::ColorImage {
-                        // The resized bytes are already premultiplied Color32
-                        size: [new_w, new_h],
-                        pixels: dst_image
-                            .buffer()
-                            .as_chunks::<4>()
-                            .0
-                            .iter()
-                            .map(|p| egui::Color32::from_rgba_premultiplied(p[0], p[1], p[2], p[3]))
-                            .collect(),
-                        source_size: egui::vec2(new_w as f32, new_h as f32),
-                    };
+                    // The resized bytes are already premultiplied Color32
+                    color_image = egui::ColorImage::from_rgba_premultiplied(
+                        [new_w, new_h],
+                        dst_image.buffer(),
+                    );
                 }
             }
         }
@@ -2608,11 +2562,11 @@ fn compute_histogram_from_colorimage(
         saturation_bias: sat_bias,
         palette_sort: pal_sort,
     } = palette_config;
-    let (src_w, src_h) = (img.size[0] as u32, img.size[1] as u32);
+    let (src_w, src_h) = (img.width() as u32, img.height() as u32);
     let (dst_w, dst_h) = (128u32, 128u32);
     let total_pixels = (src_w as usize).saturating_mul(src_h as usize);
 
-    if src_w == 0 || src_h == 0 || img.pixels.len() < total_pixels {
+    if src_w == 0 || src_h == 0 || img.pixels().len() < total_pixels {
         let k = dominant_colors.clamp(1, 25);
         return HistPalette {
             hist_l: [0; 256],
@@ -2629,7 +2583,7 @@ fn compute_histogram_from_colorimage(
         let step = total_pixels.checked_div(sample_count).unwrap_or(1).max(1);
         let mut counts: std::collections::HashMap<(u8, u8, u8), u32> =
             std::collections::HashMap::new();
-        for &px in img.pixels.iter().take(total_pixels).step_by(step) {
+        for &px in img.pixels().iter().take(total_pixels).step_by(step) {
             if let Some(rgb) = straight_rgb(px) {
                 let entry = counts.entry(rgb).or_insert(0u32);
                 *entry = entry.saturating_add(1);
@@ -2640,7 +2594,7 @@ fn compute_histogram_from_colorimage(
         }
         if counts.len() <= k && !counts.is_empty() {
             counts.clear();
-            for &px in img.pixels.iter().take(total_pixels).step_by(step) {
+            for &px in img.pixels().iter().take(total_pixels).step_by(step) {
                 if let Some(rgb) = straight_rgb(px) {
                     let entry = counts.entry(rgb).or_insert(0u32);
                     *entry = entry.saturating_add(1);
@@ -2704,7 +2658,7 @@ fn compute_histogram_from_colorimage(
             let row_offset = sy.saturating_mul(src_w_usize);
             for dx in 0..dst_w_usize {
                 let sx = dx.saturating_mul(src_w_usize).checked_div(dst_w_usize).unwrap_or(0);
-                if let Some(&px) = img.pixels.get(row_offset.saturating_add(sx)) {
+                if let Some(&px) = img.pixels().get(row_offset.saturating_add(sx)) {
                     thumb.push(px);
                     if let Some(ok) = oklab_from_premultiplied(px.to_array()) {
                         oklab_pixels.push(ok);

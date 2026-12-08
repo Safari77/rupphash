@@ -1185,8 +1185,8 @@ impl SlideshowManager {
         path: &Path,
         image: &egui::ColorImage,
     ) {
-        let width = image.size[0] as u32;
-        let height = image.size[1] as u32;
+        let width = image.width() as u32;
+        let height = image.height() as u32;
 
         let size =
             wgpu::Extent3d { width: width.max(1), height: height.max(1), depth_or_array_layers: 1 };

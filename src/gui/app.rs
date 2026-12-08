@@ -3739,7 +3739,7 @@ impl GuiApp {
 
                         if let Some(frame) = anim.frames.get(anim.current_frame) {
                             let texture_id = frame.id();
-                            let texture_size = frame.size_vec2();
+                            let texture_size = frame.resolution_vec2();
                             let next_duration = anim
                                 .frame_durations
                                 .get(anim.current_frame)
@@ -3789,7 +3789,7 @@ impl GuiApp {
                     } else if let Some(src) =
                         self.raw_cache.get(&path).map(|texture| super::image::ImageSource::Egui {
                             id: texture.id(),
-                            size: texture.size_vec2(),
+                            size: texture.resolution_vec2(),
                         })
                     {
                         // 1b. 8-bit egui texture

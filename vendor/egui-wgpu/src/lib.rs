@@ -15,7 +15,7 @@
 //! ## Feature flags
 #![doc = document_features::document_features!()]
 //!
-#![recursion_limit = "256"]
+
 pub use wgpu;
 
 /// Low-level painting of [`egui`](https://github.com/emilk/egui) on [`wgpu`].
@@ -303,6 +303,7 @@ fn describe_adapters(adapters: &[wgpu::Adapter]) -> String {
 }
 
 /// Specifies which action should be taken as consequence of a surface error.
+#[derive(Clone, Copy)]
 pub enum SurfaceErrorAction {
     /// Do nothing and skip the current frame.
     SkipFrame,
@@ -426,18 +427,12 @@ pub fn preferred_framebuffer_format(
         if formats.contains(&wgpu::TextureFormat::Rgb10a2Unorm) {
             return Ok(wgpu::TextureFormat::Rgb10a2Unorm);
         }
-        if matches!(
-            format,
-            wgpu::TextureFormat::Rgba8Unorm | wgpu::TextureFormat::Bgra8Unorm
-        ) {
+        if matches!(format, wgpu::TextureFormat::Rgba8Unorm | wgpu::TextureFormat::Bgra8Unorm) {
             return Ok(format);
         }
     }
 
-    formats
-        .first()
-        .copied()
-        .ok_or(WgpuError::NoSurfaceFormatsAvailable)
+    formats.first().copied().ok_or(WgpuError::NoSurfaceFormatsAvailable)
 }
 
 /// Take's epi's depth/stencil bits and returns the corresponding wgpu format.

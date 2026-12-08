@@ -72,17 +72,17 @@ num-integer = "0.1"
 tempfile = "3"
 
 # GUI
-eframe = { version = "0.37", default-features = false, features = [
+eframe = { version = "0.38", default-features = false, features = [
   "wgpu",
   "wayland",
   "x11",
 ] }
-egui = { version = "0.37", default-features = false, features = [
+egui = { version = "0.38", default-features = false, features = [
   "monochrome_emoji_fonts",
 ] }
-egui_extras = { version = "0.37", features = ["all_loaders"] }
-egui-wgpu = "0.37"
-walkers = { version = "0.66", features = ["mvt"] }
+egui_extras = { version = "0.38", features = ["all_loaders"] }
+egui-wgpu = "0.38"
+walkers = { version = "0.68", features = ["mvt"] }
 #walkers = { git = "https://github.com/Safari77/walkers", branch = "main" }
 roaring = { version = "0.12", features = ["serde"] }
 skrifa = "0.50"
