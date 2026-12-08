@@ -12,8 +12,9 @@ Shift + Page Down    : Jump to the next duplicate group with a larger
 Shift + Page Up      : Jumpst the the previous duplicate group
 Home                 : Jump to the first file
 End                  : Jump to the last file
-Tab                  : Jump to the next duplicate group
-Shift + Tab          : Jump to the previous duplicate group
+Tab                  : Jump to the next duplicate group (or next smart section
+                       in --view / --view-flatten: day/hour, folder, location, etc.)
+Shift + Tab          : Jump to the previous duplicate group (or previous section)
 
 FILE OPERATIONS
 ------------------------------------------------------------------------------
@@ -86,6 +87,8 @@ K                    : Toggle RAW + companion (JPEG/HEIC/JXL) stacking on/off
                        (Mark, Delete, Move, and Rename apply to the whole stack;
                        also configurable via --stack-raw or [gui] stack_raw)
 Shift + K            : Flip active image within the selected stack (RAW <-> companion)
+6                    : Toggle Timeline / Date Scrubber bar (auto-shown in
+                       --view-flatten when sorted by date/exif-date)
 
 DUPLICATE MODE SPECIFIC (--use-gui)
 ------------------------------------------------------------------------------

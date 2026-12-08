@@ -390,6 +390,15 @@ pub(super) fn handle_input(
             *intent.borrow_mut() = Some(InputIntent::CycleEyedropper);
         }
         if plain
+            && app.state.view_mode
+            && ctx.input(|i| i.key_pressed(egui::Key::Num6))
+            && !app.state.is_any_dialog_open()
+            && !app.show_move_input
+            && !app.show_dir_picker
+        {
+            *intent.borrow_mut() = Some(InputIntent::ToggleTimeline);
+        }
+        if plain
             && app.gpu_tools.inspection == super::gpu_tools::GpuInspectionMode::ZebrasExposure
             && !app.state.is_any_dialog_open()
             && !app.show_move_input
@@ -925,6 +934,23 @@ pub(super) fn handle_dialogs(
                         }
                     }
                 }
+            },
+            InputIntent::NextGroup => {
+                if app.state.view_mode {
+                    app.jump_section(true);
+                } else {
+                    app.state.handle_input(i);
+                }
+            },
+            InputIntent::PrevGroup => {
+                if app.state.view_mode {
+                    app.jump_section(false);
+                } else {
+                    app.state.handle_input(i);
+                }
+            },
+            InputIntent::ToggleTimeline => {
+                app.toggle_timeline();
             },
             InputIntent::ToggleMark => {
                 app.toggle_mark_current();
@@ -1734,6 +1760,7 @@ pub(super) fn handle_dialogs(
                         app.state.group_by = sort;
                         app.state.show_sort_selection = false;
                         app.apply_location_sort();
+                        app.timeline.mark_dirty();
                     } else {
                         // Explicitly sort subdirectories (AppState only handles files)
                         scanner::sort_directories(&mut app.subdirs, &sort);
@@ -1771,6 +1798,7 @@ pub(super) fn handle_dialogs(
                             app.state.handle_input(InputIntent::ChangeSortOrder(sort));
                             rebuild_view_index(app);
                         }
+                        app.timeline.mark_dirty();
                     }
                     app.cache_dirty = true;
                 }

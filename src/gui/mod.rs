@@ -7,6 +7,7 @@ pub mod image;
 mod similar;
 pub mod slideshow;
 mod stacking;
+mod timeline;
 
 pub use app::GuiApp;
 

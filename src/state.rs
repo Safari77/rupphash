@@ -70,6 +70,7 @@ pub enum InputIntent {
     AdjustExposure(f32), // Keys '[' / ']': adjust live exposure EV
     ResetExposure,       // Key '0': reset live exposure to 0.0 EV
     CycleEyedropper,     // Key '5': 1px -> 5px circle -> Off
+    ToggleTimeline,      // Key '6' in view mode: toggle Timeline / Date Scrubber bar
 }
 
 #[derive(Debug, Clone)]
@@ -625,7 +626,8 @@ impl AppState {
             | InputIntent::CycleGpuInspection
             | InputIntent::AdjustExposure(_)
             | InputIntent::ResetExposure
-            | InputIntent::CycleEyedropper => { // handled in handle_dialogs
+            | InputIntent::CycleEyedropper
+            | InputIntent::ToggleTimeline => { // handled in handle_dialogs
             },
             InputIntent::ChangeSortOrder(_) => {},
             InputIntent::ChangeGroupSort { order, identical_first } => {

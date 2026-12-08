@@ -332,6 +332,9 @@ pub struct GuiApp {
     // Persisted preference saved to phdupes.conf on exit (updated only on explicit K toggle)
     pub(super) stack_raw_persisted: bool,
 
+    // Timeline / Date Scrubber state (view / view-flatten mode)
+    pub(super) timeline: super::timeline::TimelineState,
+
     // --- Fullscreen ---
     // Last `state.is_fullscreen` value we pushed to the windowing system.
     // None until the first frame, where we adopt whatever the window already is
@@ -620,6 +623,7 @@ impl GuiApp {
                 ..super::stacking::StackState::default()
             },
             stack_raw_persisted: persisted_stack_raw,
+            timeline: super::timeline::TimelineState::default(),
         }
     }
 
@@ -1215,6 +1219,7 @@ impl GuiApp {
             self.pending_selection_restore = None;
             self.cancel_similar_filter();
             self.stack_state.clear_files();
+            self.timeline.mark_dirty();
 
             // Background directory scanning with batch database lookups
             let sort_order = self.view_mode_sort.clone().unwrap_or_else(|| "name".to_string());
@@ -2766,6 +2771,7 @@ impl GuiApp {
                     // Collapse RAW + companion pairs after enrichment collection so hidden
                     // companions are still enriched and searchable.
                     self.apply_stacking_after_scan();
+                    self.timeline.mark_dirty();
 
                     self.dir_scan_rx = None;
                     break;
@@ -2827,6 +2833,7 @@ impl GuiApp {
                             }
                             if result.exif_timestamp.is_some() {
                                 file.exif_timestamp = result.exif_timestamp;
+                                self.timeline.mark_dirty();
                             }
 
                             // Add GPS marker if we found coordinates
@@ -2948,6 +2955,7 @@ impl GuiApp {
             self.enrichment_rx = None;
             self.cancel_similar_filter();
             self.stack_state.clear_files();
+            self.timeline.mark_dirty();
             self.state.is_loading = count > 0;
             self.cache_dirty = true;
             self.last_preload_pos = None;
@@ -3101,6 +3109,7 @@ impl GuiApp {
         self.state.selection_changed = true;
         self.last_preload_pos = None;
         self.cache_dirty = true;
+        self.timeline.mark_dirty();
 
         let hashing_note = if filter.hashing_rx.is_some() {
             format!(" (hashing {hashing_total} uncached...)")
@@ -3140,6 +3149,7 @@ impl GuiApp {
         self.state.selection_changed = true;
         self.last_preload_pos = None;
         self.cache_dirty = true;
+        self.timeline.mark_dirty();
         self.set_status("Returned to all files.".to_string(), false);
     }
 
@@ -3174,6 +3184,7 @@ impl GuiApp {
         self.state.selection_changed = true;
         self.last_preload_pos = None;
         self.cache_dirty = true;
+        self.timeline.mark_dirty();
     }
 
     fn poll_similar_hashing_results(&mut self, ctx: &egui::Context) {
@@ -3337,6 +3348,7 @@ impl GuiApp {
             self.state.selection_changed = true;
             self.last_preload_pos = None;
             self.cache_dirty = true;
+            self.timeline.mark_dirty();
             self.set_status(
                 format!(
                     "RAW stacking ON ({stack_count} stacks, {orig_count} -> {collapsed_count} items)"
@@ -3364,6 +3376,7 @@ impl GuiApp {
             self.state.selection_changed = true;
             self.last_preload_pos = None;
             self.cache_dirty = true;
+            self.timeline.mark_dirty();
             self.set_status(format!("RAW stacking OFF ({count} files)"), false);
         }
     }
@@ -3667,6 +3680,113 @@ impl GuiApp {
         self.cache_dirty = true;
         let trimmed = new_stem.trim();
         self.set_status(format!("Renamed stack ({} files) to '{trimmed}'", completed.len()), false);
+    }
+
+    /// Jump to the next (`forward = true`) or previous (`forward = false`) sort-aware section
+    /// in view / view-flatten mode (`Tab` / `Shift+Tab`).
+    pub(super) fn jump_section(&mut self, forward: bool) {
+        if !self.state.view_mode || self.state.is_loading {
+            return;
+        }
+        let Some(files) = self.state.groups.first() else {
+            return;
+        };
+        if files.is_empty() {
+            return;
+        }
+
+        let sort_order = self.view_mode_sort.as_deref().unwrap_or(self.state.group_by.as_str());
+        let ctx = super::timeline::SectionJumpContext {
+            sort_order,
+            similar_distances: self.similar_filter.as_ref().map(|f| &f.distances),
+            similar_anchor: self.similar_filter.as_ref().map(|f| f.anchor_path.as_path()),
+        };
+
+        if let Some(target) =
+            super::timeline::find_section_jump(files, self.state.current_file_idx, forward, &ctx)
+        {
+            let total = files.len();
+            self.dir_selection_idx = None;
+            self.state.current_group_idx = 0;
+            self.state.current_file_idx = target.index;
+            self.state.manual_rotation = 0;
+            self.state.selection_changed = true;
+            self.last_preload_pos = None;
+            self.set_status(
+                format!(
+                    "{} [{}/{}] ({}/{total})",
+                    target.label,
+                    target.section_num,
+                    target.total_sections,
+                    target.index.saturating_add(1),
+                ),
+                false,
+            );
+        } else {
+            self.set_status("Single section only.".to_string(), false);
+        }
+    }
+
+    /// Toggle the Timeline / Date Scrubber bar (`6` key in view mode).
+    pub(super) fn toggle_timeline(&mut self) {
+        if !self.state.view_mode {
+            return;
+        }
+        let sort_order = self.view_mode_sort.as_deref().unwrap_or(self.state.group_by.as_str());
+        let file_count = self.state.groups.first().map_or(0, Vec::len);
+        let currently_visible = self.timeline.is_visible(
+            self.state.view_mode,
+            self.state.view_mode_flatten,
+            self.state.is_fullscreen,
+            self.state.is_loading,
+            sort_order,
+            file_count,
+        );
+        let now_on = self.timeline.toggle(currently_visible);
+        self.set_status(
+            if now_on {
+                "Timeline Scrubber: ON".to_string()
+            } else {
+                "Timeline Scrubber: OFF".to_string()
+            },
+            false,
+        );
+    }
+
+    fn render_timeline_panel(&mut self, ui: &mut egui::Ui) {
+        let sort_order =
+            self.view_mode_sort.as_deref().unwrap_or(self.state.group_by.as_str()).to_string();
+        let file_count = self.state.groups.first().map_or(0, Vec::len);
+        if !self.timeline.is_visible(
+            self.state.view_mode,
+            self.state.view_mode_flatten,
+            self.state.is_fullscreen,
+            self.state.is_loading,
+            &sort_order,
+            file_count,
+        ) {
+            return;
+        }
+
+        let Some(files) = self.state.groups.first() else {
+            return;
+        };
+
+        if let Some(target_idx) = super::timeline::render_timeline_scrubber(
+            ui,
+            &mut self.timeline,
+            files,
+            self.state.current_file_idx,
+            &sort_order,
+        ) && target_idx != self.state.current_file_idx
+        {
+            self.dir_selection_idx = None;
+            self.state.current_group_idx = 0;
+            self.state.current_file_idx = target_idx;
+            self.state.manual_rotation = 0;
+            self.state.selection_changed = true;
+            self.last_preload_pos = None;
+        }
     }
 
     fn render_status_bar(
@@ -5513,6 +5633,9 @@ impl eframe::App for GuiApp {
 
         // GPS Map Panel (right side, when visible)
         self.render_gps_map_panel(ui, ctx);
+
+        // Timeline / Date Scrubber Panel (bottom of image canvas, above status bar)
+        self.render_timeline_panel(ui);
 
         // Central Image Panel
         self.render_central_image_panel(ui, ctx, current_image_path, current_group_idx);
