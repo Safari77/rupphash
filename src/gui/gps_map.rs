@@ -444,6 +444,21 @@ impl GpsMapState {
         }
     }
 
+    /// Update a marker's path in place when its underlying file is renamed.
+    pub fn rename_marker(&mut self, old_path: &std::path::Path, new_path: PathBuf) {
+        if old_path == new_path.as_path() {
+            return;
+        }
+        // Drop any marker previously occupying `new_path` (rename overwrite).
+        self.remove_marker(&new_path);
+        if let Some(idx) = self.path_to_marker.remove(old_path) {
+            if let Some(marker) = self.markers.get_mut(idx) {
+                marker.path = new_path.clone();
+            }
+            self.path_to_marker.insert(new_path, idx);
+        }
+    }
+
     /// Add a GPS marker, returns true if this is a new marker
     pub fn add_marker(
         &mut self,

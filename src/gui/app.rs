@@ -94,6 +94,51 @@ const TRANSIENT_RETRY_DELAY: Duration = Duration::from_millis(500);
 const MAX_TRANSIENT_RETRIES: u8 = 5;
 
 #[derive(Debug, Clone)]
+struct SelectionSnapshot {
+    path: PathBuf,
+    unique_file_id: u128,
+    /// All paths in the previous file list that shared `unique_file_id`
+    /// (distinguishes a renamed path from an already-existing hardlink).
+    prev_paths_for_id: HashSet<PathBuf>,
+}
+
+impl SelectionSnapshot {
+    fn capture(group: &[FileMetadata], current_idx: usize) -> Option<Self> {
+        let current = group.get(current_idx)?;
+        let unique_file_id = current.unique_file_id;
+        let prev_paths_for_id = group
+            .iter()
+            .filter(|f| f.unique_file_id == unique_file_id)
+            .map(|f| f.path.clone())
+            .collect();
+        Some(Self { path: current.path.clone(), unique_file_id, prev_paths_for_id })
+    }
+
+    fn resolve_index(&self, new_group: &[FileMetadata]) -> Option<usize> {
+        // 1. Exact path + FileId match (unchanged file, including hardlinks).
+        if let Some(idx) = new_group
+            .iter()
+            .position(|f| f.path == self.path && f.unique_file_id == self.unique_file_id)
+        {
+            return Some(idx);
+        }
+        // 2. Same FileId at a path that was not present before (external rename,
+        //    even if another file took the old name or a hardlink already existed).
+        if let Some(idx) = new_group.iter().position(|f| {
+            f.unique_file_id == self.unique_file_id && !self.prev_paths_for_id.contains(&f.path)
+        }) {
+            return Some(idx);
+        }
+        // 3. Same path with a new FileId (atomic save-and-replace).
+        if let Some(idx) = new_group.iter().position(|f| f.path == self.path) {
+            return Some(idx);
+        }
+        // 4. Fallback: any remaining entry with the same FileId (e.g. surviving hardlink).
+        new_group.iter().position(|f| f.unique_file_id == self.unique_file_id)
+    }
+}
+
+#[derive(Debug, Clone)]
 enum LoadFailureState {
     /// Temporarily unreadable (e.g. mode 600 owned by another user).
     /// Displays `message` while probing readability periodically whenever the
@@ -271,6 +316,8 @@ pub struct GuiApp {
     pub(super) dir_scan_rx: Option<Receiver<Vec<FileMetadata>>>,
     // Total file count from directory (for progress display)
     pub(super) dir_total_count: Option<usize>,
+    // Selection snapshot preserved across async view-flatten refreshes
+    pending_selection_restore: Option<SelectionSnapshot>,
 
     // --- Fullscreen ---
     // Last `state.is_fullscreen` value we pushed to the windowing system.
@@ -536,6 +583,7 @@ impl GuiApp {
             db_tx: None,
             dir_scan_rx: None,
             dir_total_count: None,
+            pending_selection_restore: None,
             fullscreen_applied: None,
             fullscreen_sent_at: None,
             luts3d: Vec::new(),
@@ -1106,6 +1154,7 @@ impl GuiApp {
             self.last_preload_pos = None;
             self.file_index.clear();
             self.enrichment_rx = None;
+            self.pending_selection_restore = None;
 
             // Background directory scanning with batch database lookups
             let sort_order = self.view_mode_sort.clone().unwrap_or_else(|| "name".to_string());
@@ -1161,13 +1210,20 @@ impl GuiApp {
         }
 
         if rescan_fs {
-            // Save current selection so we can restore it after rebuilding the list
-            let prev_path = self
+            // Save current selection (path + FileId) so external renames keep the
+            // same file selected after re-sorting.
+            let prev_selection = self
                 .state
                 .groups
                 .first()
-                .and_then(|g| g.get(self.state.current_file_idx))
-                .map(|f| f.path.clone());
+                .and_then(|g| SelectionSnapshot::capture(g, self.state.current_file_idx));
+
+            let prev_paths: HashSet<PathBuf> = self
+                .state
+                .groups
+                .first()
+                .map(|g| g.iter().map(|f| f.path.clone()).collect())
+                .unwrap_or_default();
 
             // Snapshot existing metadata by inode to preserve resolution/hashes across refreshes
             let existing: HashMap<u128, FileMetadata> = self
@@ -1257,6 +1313,25 @@ impl GuiApp {
                 if let Some(sort_order) = &self.view_mode_sort {
                     crate::scanner::sort_files(&mut new_files, sort_order);
                 }
+
+                // Migrate caches and path-keyed state for files whose path changed while
+                // keeping the same FileId (external renames).
+                let new_paths: HashSet<&std::path::Path> =
+                    new_files.iter().map(|f| f.path.as_path()).collect();
+                let mut renames: Vec<(PathBuf, PathBuf)> = Vec::new();
+                for (old_id, old_meta) in &existing {
+                    if !new_paths.contains(old_meta.path.as_path())
+                        && let Some(renamed) = new_files
+                            .iter()
+                            .find(|f| f.unique_file_id == *old_id && !prev_paths.contains(&f.path))
+                    {
+                        renames.push((old_meta.path.clone(), renamed.path.clone()));
+                    }
+                }
+                for (old_path, new_path) in renames {
+                    self.migrate_renamed_path(&old_path, &new_path);
+                }
+
                 // Rebuild file_index for O(1) lookup
                 self.file_index =
                     new_files.iter().enumerate().map(|(idx, f)| (f.unique_file_id, idx)).collect();
@@ -1266,21 +1341,16 @@ impl GuiApp {
                 // File list changed — force layout cache + scroll area rebuild
                 self.cache_dirty = true;
 
-                // Restore selection: find the previously-viewed file in the new sorted list
+                // Restore selection: follow the previously-viewed file by path or FileId
                 let group_len = self.state.groups.first().map_or(0, |g| g.len());
-                if let Some(ref prev) = prev_path {
-                    if let Some(new_idx) = self
-                        .state
-                        .groups
-                        .first()
-                        .and_then(|g| g.iter().position(|f| f.path == *prev))
+                if let Some(ref snapshot) = prev_selection {
+                    if let Some(new_idx) =
+                        self.state.groups.first().and_then(|g| snapshot.resolve_index(g))
                     {
                         self.state.current_file_idx = new_idx;
-                    } else {
+                    } else if self.state.current_file_idx >= group_len {
                         // File was removed — clamp index to stay in bounds
-                        if self.state.current_file_idx >= group_len {
-                            self.state.current_file_idx = group_len.saturating_sub(1);
-                        }
+                        self.state.current_file_idx = group_len.saturating_sub(1);
                     }
                 } else if self.state.current_file_idx >= group_len {
                     self.state.current_file_idx = group_len.saturating_sub(1);
@@ -1301,6 +1371,42 @@ impl GuiApp {
         self.raw_loading.retain(|p| !p.starts_with(path));
         self.transient_retry_counts.retain(|p, _| !p.starts_with(path));
         self.failed_images.len() != before
+    }
+
+    fn migrate_renamed_path(&mut self, old_path: &std::path::Path, new_path: &std::path::Path) {
+        if old_path == new_path {
+            return;
+        }
+        let new_buf = new_path.to_path_buf();
+
+        if let Some(tex) = self.raw_cache.remove(old_path) {
+            self.raw_cache.entry(new_buf.clone()).or_insert(tex);
+        }
+        if let Some(gpu) = self.gpu_cache.remove(old_path) {
+            self.gpu_cache.entry(new_buf.clone()).or_insert(gpu);
+        }
+        if let Some(anim) = self.animation_cache.remove(old_path) {
+            self.animation_cache.entry(new_buf.clone()).or_insert(anim);
+        }
+        if let Some(hist) = self.cached_histogram.remove(old_path) {
+            self.cached_histogram.entry(new_buf.clone()).or_insert(hist);
+        }
+        if let Some(blur) = self.blur_textures.remove(old_path) {
+            self.blur_textures.entry(new_buf.clone()).or_insert(blur);
+        }
+        if let Some(exif) = self.exif_search_cache.remove(old_path) {
+            self.exif_search_cache.entry(new_buf.clone()).or_insert(exif);
+        }
+        if let Some((cached_path, _)) = self.cached_exif.as_mut()
+            && cached_path == old_path
+        {
+            *cached_path = new_buf.clone();
+        }
+        if self.state.marked_for_deletion.remove(old_path) {
+            self.state.marked_for_deletion.insert(new_buf.clone());
+        }
+        self.gps_map.rename_marker(old_path, new_buf);
+        self.clear_retry_state_for_path(old_path);
     }
 
     fn invalidate_image_cache(&mut self, path: &std::path::Path) {
@@ -1369,7 +1475,14 @@ impl GuiApp {
             )) = event.kind
             {
                 if let (Some(source), Some(dest)) = (event.paths.first(), event.paths.get(1)) {
-                    self.clear_retry_state_for_path(source);
+                    self.failed_images.remove(source);
+                    self.raw_loading.remove(source);
+                    self.transient_retry_counts.remove(source);
+                    if let Some(src_name) = source.file_name() {
+                        let src_name_str = src_name.to_string_lossy();
+                        self.fs_rem_files.remove(src_name_str.as_ref());
+                        self.fs_rem_dirs.remove(src_name_str.as_ref());
+                    }
                     if let Some(name) = dest.file_name() {
                         let name_str = name.to_string_lossy().to_string();
                         if classify(dest) {
@@ -1387,6 +1500,26 @@ impl GuiApp {
 
             // 2. Handle other events
             match event.kind {
+                // Rename source (inotify MOVED_FROM): keep cached texture/EXIF intact until
+                // refresh_dir_cache runs so an in-directory rename migrates them cleanly
+                // without flashing a transient missing-file error during debounce.
+                notify::EventKind::Modify(notify::event::ModifyKind::Name(
+                    notify::event::RenameMode::From,
+                )) => {
+                    for path in &event.paths {
+                        self.failed_images.remove(path);
+                        self.raw_loading.remove(path);
+                        self.transient_retry_counts.remove(path);
+                        if let Some(name) = path.file_name() {
+                            let name_str = name.to_string_lossy().to_string();
+                            if classify(path) {
+                                self.fs_rem_files.insert(name_str);
+                            } else {
+                                self.fs_rem_dirs.insert(name_str);
+                            }
+                        }
+                    }
+                },
                 notify::EventKind::Remove(_) => {
                     for path in &event.paths {
                         self.clear_retry_state_for_path(path);
@@ -2495,6 +2628,19 @@ impl GuiApp {
                         self.apply_location_sort();
                     }
 
+                    if let Some(snapshot) = self.pending_selection_restore.take() {
+                        let group_len = self.state.groups.first().map_or(0, Vec::len);
+                        if let Some(new_idx) =
+                            self.state.groups.first().and_then(|g| snapshot.resolve_index(g))
+                        {
+                            self.state.current_file_idx = new_idx;
+                        } else if self.state.current_file_idx >= group_len {
+                            self.state.current_file_idx = group_len.saturating_sub(1);
+                        }
+                        self.state.selection_changed = true;
+                        self.last_preload_pos = None;
+                    }
+
                     // Collect files needing enrichment
                     if let Some(group) = self.state.groups.first() {
                         let mut files_to_enrich: Vec<_> = group
@@ -2634,6 +2780,12 @@ impl GuiApp {
             // Force re-preload in case current file changed (e.g., after rename)
             self.last_preload_pos = None;
         } else if self.state.view_mode_flatten {
+            // Preserve selection (by path or FileId) across flatten rescan
+            self.pending_selection_restore = self
+                .state
+                .groups
+                .first()
+                .and_then(|g| SelectionSnapshot::capture(g, self.state.current_file_idx));
             // Flatten mode: trigger background flatten rescan
             let (progress_tx, progress_rx) = unbounded::<(usize, usize)>();
             let (batch_tx, batch_rx) = unbounded::<Vec<FileMetadata>>();
@@ -4815,6 +4967,179 @@ mod tests {
             thread::sleep(Duration::from_millis(10));
         }
         assert!(app.is_cached(&canonical_img), "image should load automatically once readable");
+        Ok(())
+    }
+
+    #[test]
+    fn selection_snapshot_follows_external_rename_by_file_id() {
+        let make_file = |name: &str, id: u128| FileMetadata {
+            path: PathBuf::from(format!("/tmp/{name}")),
+            size: 100,
+            modified: Timestamp::UNIX_EPOCH,
+            pdqhash: None,
+            pdq_quality: None,
+            resolution: None,
+            content_hash: [0u8; 32],
+            pixel_hash: None,
+            orientation: 1,
+            gps_pos: None,
+            unique_file_id: id,
+            exif_timestamp: None,
+        };
+
+        // c.jpg (selected, idx 0) renamed to z.jpg while h.webp remains -> follows z.jpg (idx 1)
+        let before = vec![make_file("c.jpg", 100), make_file("h.webp", 200)];
+        let snap = SelectionSnapshot::capture(&before, 0);
+        let after_rename = vec![make_file("h.webp", 200), make_file("z.jpg", 100)];
+        assert_eq!(snap.as_ref().and_then(|s| s.resolve_index(&after_rename)), Some(1));
+
+        // Swap/chain rename: c.jpg -> z.jpg AND h.webp -> c.jpg -> still follows z.jpg (FileId 100)
+        let after_swap = vec![make_file("c.jpg", 200), make_file("z.jpg", 100)];
+        assert_eq!(snap.as_ref().and_then(|s| s.resolve_index(&after_swap)), Some(1));
+
+        // Atomic save-and-replace: c.jpg gets a brand-new FileId 300 while old FileId 100 is gone
+        let after_replace = vec![make_file("c.jpg", 300), make_file("h.webp", 200)];
+        assert_eq!(snap.as_ref().and_then(|s| s.resolve_index(&after_replace)), Some(0));
+
+        // Hardlink case: c.jpg + link.jpg both share FileId 100; renaming c.jpg -> z.jpg follows z.jpg
+        let before_hl =
+            vec![make_file("c.jpg", 100), make_file("h.webp", 200), make_file("link.jpg", 100)];
+        let snap_hl = SelectionSnapshot::capture(&before_hl, 0);
+        let after_hl_rename =
+            vec![make_file("h.webp", 200), make_file("link.jpg", 100), make_file("z.jpg", 100)];
+        assert_eq!(snap_hl.as_ref().and_then(|s| s.resolve_index(&after_hl_rename)), Some(2));
+
+        // Deleted file -> returns None so caller clamps index
+        let after_delete = vec![make_file("h.webp", 200)];
+        assert_eq!(snap.as_ref().and_then(|s| s.resolve_index(&after_delete)), None);
+    }
+
+    #[test]
+    fn refresh_dir_cache_follows_external_rename_and_migrates_state()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let c_path = dir.path().join("c.jpg");
+        let h_path = dir.path().join("h.webp");
+        let z_path = dir.path().join("z.jpg");
+        std::fs::write(&c_path, b"img-c")?;
+        std::fs::write(&h_path, b"img-h")?;
+        let c_canon = c_path.canonicalize()?;
+        let h_canon = h_path.canonicalize()?;
+
+        let (mut app, _rx) = make_test_app(dir.path(), false, Vec::new())?;
+        app.current_dir = Some(dir.path().canonicalize()?);
+        app.view_mode_sort = Some("name".to_string());
+        app.refresh_dir_cache(true);
+
+        // Initially c.jpg is at index 0 and h.webp is at index 1.
+        app.state.current_file_idx = 0;
+        assert_eq!(
+            app.state.get_current_image_path().map(PathBuf::as_path),
+            Some(c_canon.as_path())
+        );
+
+        // Populate path-keyed caches/state for c.jpg before external rename.
+        let egui_ctx = egui::Context::default();
+        let tex = egui_ctx.load_texture(
+            "test_c",
+            egui::ColorImage::new([1, 1], vec![egui::Color32::RED]),
+            Default::default(),
+        );
+        app.raw_cache.insert(c_canon.clone(), tex);
+        app.state.marked_for_deletion.insert(c_canon.clone());
+        app.cached_exif = Some((c_canon.clone(), vec![("Make".to_string(), "Cam".to_string())]));
+        app.gps_map.add_marker(c_canon.clone(), 60.0, 24.0, None);
+
+        // Simulate RenameMode::From arriving before debounce — must keep raw_cache intact.
+        let (fs_tx, fs_rx) = channel();
+        app.fs_event_rx = Some(fs_rx);
+        let mut from_evt = notify::Event::new(notify::EventKind::Modify(
+            notify::event::ModifyKind::Name(notify::event::RenameMode::From),
+        ));
+        from_evt.paths.push(c_canon.clone());
+        fs_tx.send(Ok(from_evt))?;
+        app.last_fs_refresh = Instant::now(); // keep within debounce window
+        app.check_fs_events(&egui_ctx);
+        assert!(
+            app.raw_cache.contains_key(&c_canon),
+            "RenameMode::From must not evict cached texture before refresh_dir_cache migrates it"
+        );
+
+        // Perform the real external rename: c.jpg -> z.jpg.
+        std::fs::rename(&c_canon, &z_path)?;
+        let z_canon = z_path.canonicalize()?;
+
+        // Refresh directory cache and verify selection stays on z.jpg (index 1, after h.webp).
+        app.refresh_dir_cache(true);
+        assert_eq!(app.state.current_file_idx, 1);
+        assert_eq!(
+            app.state.get_current_image_path().map(PathBuf::as_path),
+            Some(z_canon.as_path())
+        );
+        assert_eq!(
+            app.state.groups.first().and_then(|g| g.first()).map(|f| f.path.as_path()),
+            Some(h_canon.as_path())
+        );
+
+        // Verify caches and path-keyed metadata migrated from c.jpg to z.jpg.
+        assert!(!app.raw_cache.contains_key(&c_canon));
+        assert!(app.raw_cache.contains_key(&z_canon));
+        assert!(!app.state.marked_for_deletion.contains(&c_canon));
+        assert!(app.state.marked_for_deletion.contains(&z_canon));
+        assert_eq!(app.cached_exif.as_ref().map(|(p, _)| p.as_path()), Some(z_canon.as_path()));
+        assert!(app.gps_map.get_marker_by_path(&c_canon).is_none());
+        assert!(app.gps_map.get_marker_by_path(&z_canon).is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn flatten_refresh_follows_external_rename_by_file_id() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let dir = tempfile::tempdir()?;
+        let sub = dir.path().join("sub");
+        std::fs::create_dir(&sub)?;
+        let c_path = sub.join("c.jpg");
+        let h_path = sub.join("h.webp");
+        let z_path = sub.join("z.jpg");
+        std::fs::write(&c_path, b"img-c")?;
+        std::fs::write(&h_path, b"img-h")?;
+        let c_canon = c_path.canonicalize()?;
+        let h_canon = h_path.canonicalize()?;
+
+        let c_id = crate::fileops::get_file_key(&c_canon).ok_or("missing file id for c.jpg")?;
+        let h_id = crate::fileops::get_file_key(&h_canon).ok_or("missing file id for h.webp")?;
+
+        let (mut app, _rx) =
+            make_test_app(dir.path(), true, vec![c_canon.clone(), h_canon.clone()])?;
+        if let Some(group) = app.state.groups.first_mut() {
+            if let Some(f0) = group.get_mut(0) {
+                f0.unique_file_id = c_id;
+            }
+            if let Some(f1) = group.get_mut(1) {
+                f1.unique_file_id = h_id;
+            }
+        }
+        app.view_mode_sort = Some("name".to_string());
+        app.state.current_file_idx = 0;
+
+        // Rename externally: c.jpg -> z.jpg, then trigger flatten refresh (Ctrl+L).
+        std::fs::rename(&c_canon, &z_path)?;
+        let z_canon = z_path.canonicalize()?;
+        app.handle_refresh_intent();
+
+        // Poll until background flatten scan completes.
+        let egui_ctx = egui::Context::default();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while app.dir_scan_rx.is_some() && Instant::now() < deadline {
+            app.poll_dir_scan_results(&egui_ctx);
+            thread::sleep(Duration::from_millis(10));
+        }
+
+        assert_eq!(app.state.current_file_idx, 1);
+        assert_eq!(
+            app.state.get_current_image_path().map(PathBuf::as_path),
+            Some(z_canon.as_path())
+        );
         Ok(())
     }
 }
