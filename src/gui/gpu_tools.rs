@@ -364,12 +364,15 @@ pub(super) struct GpuHudActions {
     pub(super) clear_pin_a: bool,
     pub(super) diff_mode_selected: Option<super::compare::DiffMode>,
     pub(super) forensics_mode_selected: Option<super::forensics::ForensicsMode>,
+    pub(super) shadow_preset_selected: Option<rupphash::wavelet_shadow::ShadowEnhancePreset>,
+    pub(super) shadow_export_clicked: bool,
     pub(super) hud_rect: Option<egui::Rect>,
 }
 
 /// Render the compact translucent corner HUD on the top-right of the image canvas
 /// whenever a 3D LUT is enabled, a GPU inspection mode is active, the eyedropper is on,
-/// image comparison / diff highlighting is active, or forensics mode is active.
+/// image comparison / diff highlighting is active, forensics mode is active, or
+/// wavelet shadow enhancement is open.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn render_gpu_tools_hud(
     ui: &mut egui::Ui,
@@ -377,6 +380,7 @@ pub(super) fn render_gpu_tools_hud(
     tools: &mut GpuToolsState,
     compare: &mut super::compare::CompareState,
     forensics: &mut super::forensics::ForensicsState,
+    shadow: &mut super::shadow_enhance::ShadowEnhanceState,
     current_path: Option<&std::path::Path>,
     lut_active: bool,
     lut_name: Option<&str>,
@@ -386,19 +390,23 @@ pub(super) fn render_gpu_tools_hud(
 
     let compare_visible = compare.mode.is_active() || compare.pinned_a.is_some();
     let forensics_visible = forensics.is_active();
+    let shadow_visible = shadow.is_panel_visible();
     let show_hud = lut_active
         || tools.inspection != GpuInspectionMode::Off
         || tools.eyedropper != EyedropperMode::Off
         || compare_visible
-        || forensics_visible;
+        || forensics_visible
+        || shadow_visible;
     if !show_hud {
         tools.lut_bypass_hold = false;
         forensics.hold_original = false;
+        shadow.hold_original = false;
         return actions;
     }
 
     let padding = 10.0;
-    let hud_width = 250.0f32.min((available_rect.width() - padding * 2.0).max(160.0));
+    let target_width = if shadow_visible { 275.0f32 } else { 250.0f32 };
+    let hud_width = target_width.min((available_rect.width() - padding * 2.0).max(160.0));
     let anchor_pos =
         egui::pos2(available_rect.max.x - hud_width - padding, available_rect.min.y + padding);
 
@@ -792,6 +800,7 @@ pub(super) fn render_gpu_tools_hud(
                         if need_sep {
                             ui.separator();
                         }
+                        need_sep = true;
 
                         ui.horizontal(|ui| {
                             ui.label(
@@ -923,11 +932,237 @@ pub(super) fn render_gpu_tools_hud(
                     } else {
                         forensics.hold_original = false;
                     }
+
+                    // --- 7. Wavelet Shadow / HDR Enhancement Section ---
+                    if shadow_visible {
+                        if need_sep {
+                            ui.separator();
+                        }
+                        render_wavelet_shadow_hud_section(
+                            ui,
+                            shadow,
+                            current_path,
+                            &mut actions,
+                        );
+                    } else {
+                        shadow.hold_original = false;
+                    }
                 });
         });
 
     actions.hud_rect = Some(area_resp.response.rect);
     actions
+}
+
+fn render_wavelet_shadow_hud_section(
+    ui: &mut egui::Ui,
+    shadow: &mut super::shadow_enhance::ShadowEnhanceState,
+    current_path: Option<&std::path::Path>,
+    actions: &mut GpuHudActions,
+) {
+    use rupphash::wavelet_shadow::{
+        MAX_WAVELET_LEVELS, MIN_WAVELET_LEVELS, SHADOW_DENOISE_MAX, SHADOW_DENOISE_MIN,
+        SHADOW_DETAIL_MAX, SHADOW_DETAIL_MIN, SHADOW_LIFT_MAX, SHADOW_LIFT_MIN, SHADOW_RANGE_MAX,
+        SHADOW_RANGE_MIN, ShadowEnhancePreset,
+    };
+
+    ui.horizontal(|ui| {
+        ui.label(
+            egui::RichText::new("Wavelet Shadow / HDR [8]")
+                .size(11.0)
+                .strong()
+                .color(egui::Color32::from_rgb(130, 215, 255)),
+        );
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui
+                .small_button("Off")
+                .on_hover_text("Turn off Wavelet Shadow enhancement (Esc)")
+                .clicked()
+            {
+                actions.shadow_preset_selected = Some(ShadowEnhancePreset::Off);
+            }
+            if ui
+                .small_button("Reset")
+                .on_hover_text("Reset sliders to current preset defaults")
+                .clicked()
+            {
+                shadow.reset_params();
+            }
+            let orig_resp = ui.small_button("Orig").on_hover_text("Hold to preview original image");
+            shadow.hold_original = orig_resp.is_pointer_button_down_on();
+        });
+    });
+
+    ui.checkbox(
+        &mut shadow.params.enabled,
+        egui::RichText::new("Enable Wavelet Shadow Enhancement")
+            .size(10.0)
+            .color(egui::Color32::LIGHT_GRAY),
+    );
+
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 3.0;
+        for preset in ShadowEnhancePreset::ALL_ACTIVE {
+            let selected = shadow.preset == preset && shadow.params.enabled;
+            if ui
+                .selectable_label(selected, egui::RichText::new(preset.label()).size(10.0))
+                .clicked()
+            {
+                actions.shadow_preset_selected = Some(preset);
+            }
+        }
+        let custom_modified = shadow.preset.is_active()
+            && shadow.params.enabled
+            && !shadow.params.approx_eq(&shadow.preset.params());
+        if custom_modified {
+            ui.label(
+                egui::RichText::new("(Custom)")
+                    .size(9.5)
+                    .color(egui::Color32::from_rgb(180, 220, 255)),
+            );
+        }
+    });
+
+    ui.add_enabled_ui(shadow.params.enabled, |ui| {
+        egui::Grid::new("phdupes_wavelet_shadow_sliders").num_columns(2).spacing([6.0, 3.0]).show(
+            ui,
+            |ui| {
+                ui.label(
+                    egui::RichText::new("Shadow Lift").size(10.0).color(egui::Color32::LIGHT_GRAY),
+                );
+                ui.add(
+                    egui::Slider::new(
+                        &mut shadow.params.shadow_lift,
+                        SHADOW_LIFT_MIN..=SHADOW_LIFT_MAX,
+                    )
+                    .fixed_decimals(2)
+                    .clamping(egui::SliderClamping::Always),
+                );
+                ui.end_row();
+
+                ui.label(
+                    egui::RichText::new("Shadow Contrast")
+                        .size(10.0)
+                        .color(egui::Color32::LIGHT_GRAY),
+                );
+                ui.add(
+                    egui::Slider::new(
+                        &mut shadow.params.shadow_detail,
+                        SHADOW_DETAIL_MIN..=SHADOW_DETAIL_MAX,
+                    )
+                    .fixed_decimals(2)
+                    .clamping(egui::SliderClamping::Always),
+                );
+                ui.end_row();
+
+                ui.label(
+                    egui::RichText::new("Shadow Range").size(10.0).color(egui::Color32::LIGHT_GRAY),
+                );
+                ui.add(
+                    egui::Slider::new(
+                        &mut shadow.params.shadow_range,
+                        SHADOW_RANGE_MIN..=SHADOW_RANGE_MAX,
+                    )
+                    .fixed_decimals(2)
+                    .clamping(egui::SliderClamping::Always),
+                );
+                ui.end_row();
+
+                ui.label(
+                    egui::RichText::new("Shadow Denoise")
+                        .size(10.0)
+                        .color(egui::Color32::LIGHT_GRAY),
+                );
+                ui.add(
+                    egui::Slider::new(
+                        &mut shadow.params.shadow_denoise,
+                        SHADOW_DENOISE_MIN..=SHADOW_DENOISE_MAX,
+                    )
+                    .fixed_decimals(2)
+                    .clamping(egui::SliderClamping::Always),
+                );
+                ui.end_row();
+
+                ui.label(
+                    egui::RichText::new("Wavelet Levels")
+                        .size(10.0)
+                        .color(egui::Color32::LIGHT_GRAY),
+                );
+                ui.add(
+                    egui::Slider::new(
+                        &mut shadow.params.levels,
+                        MIN_WAVELET_LEVELS..=MAX_WAVELET_LEVELS,
+                    )
+                    .integer()
+                    .clamping(egui::SliderClamping::Always),
+                );
+                ui.end_row();
+            },
+        );
+    });
+
+    ui.horizontal(|ui| {
+        ui.toggle_value(
+            &mut shadow.compare_original,
+            egui::RichText::new("Compare Original").size(10.0),
+        )
+        .on_hover_text("Toggle between enhanced view and unmodified original");
+
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let can_save =
+                current_path.is_some() && shadow.params.enabled && !shadow.export_in_progress;
+            let save_label = if shadow.export_in_progress { "Saving..." } else { "Save PNG" };
+            if ui
+                .add_enabled(
+                    can_save,
+                    egui::Button::new(egui::RichText::new(save_label).size(10.0)).small(),
+                )
+                .on_hover_text("Export full-resolution enhanced PNG atomically next to source file")
+                .clicked()
+            {
+                actions.shadow_export_clicked = true;
+            }
+        });
+    });
+
+    if let Some(path) = current_path {
+        if shadow.is_computing_layers(path) {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(
+                    egui::RichText::new("Computing wavelet layers...")
+                        .size(10.0)
+                        .color(egui::Color32::from_rgb(160, 225, 255)),
+                );
+            });
+        } else if shadow.is_pending() {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(
+                    egui::RichText::new("Recomposing...")
+                        .size(10.0)
+                        .color(egui::Color32::LIGHT_GRAY),
+                );
+            });
+        } else if let Some(summary) = shadow.summary_for(path) {
+            let status = match summary.decompose_ms {
+                Some(dwt_ms) => format!(
+                    "{} lv · DWT {dwt_ms}ms · Recomp {}ms",
+                    summary.effective_levels, summary.recompose_ms
+                ),
+                None => format!(
+                    "{} lv · Cached · Recomp {}ms",
+                    summary.effective_levels, summary.recompose_ms
+                ),
+            };
+            ui.label(
+                egui::RichText::new(status)
+                    .size(9.5)
+                    .family(egui::FontFamily::Monospace)
+                    .color(egui::Color32::GRAY),
+            );
+        }
+    }
 }
 
 /// Render the Pixel Inspector cursor reticle and floating readout card over the image.

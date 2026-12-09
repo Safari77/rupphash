@@ -3,7 +3,7 @@ name = "rupphash"
 version = "0.9.5"
 publish = false
 edition = "2024"
-license = "GPL-3.0-only"
+license = "GPL-3.0-only AND Apache-2.0"
 authors = ["Sami Farin"]
 repository = "https://github.com/Safari77/rupphash"
 

@@ -61,6 +61,8 @@ Hold Right-Click     : Instant in-place Peek at Reference [A] / previous image (
 6                    : Cycle Digital Image Forensics mode (Noise Inconsistency Standard ->
                        Noise Inconsistency Hardened [saturation masking + sliding window] ->
                        Clone Patch Detection [ignores flat/sky regions] -> Off)
+8                    : Cycle Wavelet Shadow Contrast / HDR Enhancement level
+                       (Subtle -> Medium -> Strong -> Off; interactive HUD sliders & PNG export)
 L                    : Cycle GPU Inspection overlay (Focus Peaking Sobel ->
                        Highlight/Shadow Clipping Zebras + Live Exposure -> Off)
 [ / ]                : Adjust Live Exposure by -0.25 / +0.25 EV (in Zebras+Exposure mode)
@@ -108,5 +110,5 @@ Shift + Q            : Same as Q but for the whole Group.
 SYSTEM
 ------------------------------------------------------------------------------
 Esc                  : Cancel current action / Close dialogs / Clear Diff Mode,
-                       Forensics Mode, or unpin Compare [A] / Quit app
+                       Forensics Mode, Shadow Enhancement, or unpin Compare [A] / Quit app
 Alt+F4               : Quit application and save state

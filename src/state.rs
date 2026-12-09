@@ -72,6 +72,7 @@ pub enum InputIntent {
     CycleEyedropper,     // Key '5': 1px -> 5px circle -> Off
     CycleForensics,      // Key '6': Noise Std -> Noise Hardened -> Clone Patch -> Off
     ToggleTimeline,      // Key '7' in view mode: toggle Timeline / Date Scrubber bar
+    CycleShadowEnhance,  // Key '8': Subtle -> Medium -> Strong -> Off (Wavelet Shadow HDR)
     PinCompareA,         // Key '1': pin or unpin current image as Compare Reference [A]
     ToggleCompareAB,     // Key '2': jump/toggle between Reference [A] and partner B (or prev)
     CycleDiffMode,       // Ctrl+2: cycle GPU difference highlight mode
@@ -633,6 +634,7 @@ impl AppState {
             | InputIntent::CycleEyedropper
             | InputIntent::CycleForensics
             | InputIntent::ToggleTimeline
+            | InputIntent::CycleShadowEnhance
             | InputIntent::PinCompareA
             | InputIntent::ToggleCompareAB
             | InputIntent::CycleDiffMode => { // handled in handle_dialogs

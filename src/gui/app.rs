@@ -339,6 +339,8 @@ pub struct GuiApp {
     pub(super) compare: super::compare::CompareState,
     // Digital image forensics state (noise inconsistency & clone patch detection)
     pub(super) forensics: super::forensics::ForensicsState,
+    // Interactive Wavelet Shadow / HDR enhancement state (key '8')
+    pub(super) shadow_enhance: super::shadow_enhance::ShadowEnhanceState,
     // Last frame's top-right HUD rect, used so right-clicking the HUD doesn't trigger Peek A
     last_hud_rect: Option<egui::Rect>,
 
@@ -633,6 +635,7 @@ impl GuiApp {
             timeline: super::timeline::TimelineState::default(),
             compare: super::compare::CompareState::default(),
             forensics: super::forensics::ForensicsState::new(),
+            shadow_enhance: super::shadow_enhance::ShadowEnhanceState::new(),
             last_hud_rect: None,
         }
     }
@@ -1211,6 +1214,7 @@ impl GuiApp {
             self.gpu_cache.clear();
             self.pixel_cache.clear();
             self.forensics.clear_cache();
+            self.shadow_enhance.clear_cache();
             self.animation_cache.clear();
             self.cached_histogram.clear();
             self.blur_textures.clear();
@@ -1546,6 +1550,7 @@ impl GuiApp {
         self.gps_map.rename_marker(old_path, new_buf);
         self.compare.sync_renamed_path(old_path, new_path);
         self.forensics.rename_path(old_path, new_path);
+        self.shadow_enhance.rename_path(old_path, new_path);
         self.clear_retry_state_for_path(old_path);
     }
 
@@ -1554,6 +1559,7 @@ impl GuiApp {
         self.gpu_cache.remove(path);
         self.pixel_cache.remove(path);
         self.forensics.remove_path(path);
+        self.shadow_enhance.remove_path(path);
         self.animation_cache.remove(path);
         self.cached_histogram.remove(path);
         self.blur_textures.clear();
@@ -2153,6 +2159,7 @@ impl GuiApp {
         self.gpu_cache.retain(|k, _| retention_paths.contains(k));
         self.pixel_cache.retain(|k, _| retention_paths.contains(k));
         self.forensics.retain_paths(&retention_paths);
+        self.shadow_enhance.retain_paths(&retention_paths);
         self.animation_cache.retain(|k, _| retention_paths.contains(k));
         self.cached_histogram.retain(|k, _| retention_paths.contains(k));
         self.blur_textures.retain(|k, _| retention_paths.contains(k));
@@ -2451,6 +2458,9 @@ impl GuiApp {
 
     fn poll_image_preload_results(&mut self, ctx: &egui::Context) {
         self.forensics.poll_results(ctx);
+        if let Some(outcome) = self.shadow_enhance.poll_results(ctx) {
+            self.set_status(outcome.message, outcome.is_error);
+        }
 
         // Receive finished histogram/palette work. These are the overlay's
         // cache misses, computed on the histogram pool instead of inline in
@@ -2515,12 +2525,18 @@ impl GuiApp {
                                 sm.register_color_image(&rs.device, &rs.queue, &path, &color_image);
                             }
 
-                            self.pixel_cache.insert(
-                                path.clone(),
-                                Arc::new(super::gpu_tools::DecodedPixelBuffer::Srgb8(
-                                    color_image.clone(),
-                                )),
-                            );
+                            if self
+                                .pixel_cache
+                                .insert(
+                                    path.clone(),
+                                    Arc::new(super::gpu_tools::DecodedPixelBuffer::Srgb8(
+                                        color_image.clone(),
+                                    )),
+                                )
+                                .is_some()
+                            {
+                                self.shadow_enhance.remove_path(&path);
+                            }
 
                             let name = format!("img_{}", path.display());
                             let texture = ctx.load_texture(name, color_image, Default::default());
@@ -2574,14 +2590,20 @@ impl GuiApp {
                             match uploaded {
                                 Some(gpu) => {
                                     self.gpu_cache.insert(path.clone(), gpu);
-                                    self.pixel_cache.insert(
-                                        path.clone(),
-                                        Arc::new(super::gpu_tools::DecodedPixelBuffer::Deep {
-                                            width,
-                                            height,
-                                            pixels,
-                                        }),
-                                    );
+                                    if self
+                                        .pixel_cache
+                                        .insert(
+                                            path.clone(),
+                                            Arc::new(super::gpu_tools::DecodedPixelBuffer::Deep {
+                                                width,
+                                                height,
+                                                pixels,
+                                            }),
+                                        )
+                                        .is_some()
+                                    {
+                                        self.shadow_enhance.remove_path(&path);
+                                    }
                                     self.failed_images.remove(&path);
                                     self.transient_retry_counts.remove(&path);
                                     self.histogram_pending.remove(&path);
@@ -5569,7 +5591,33 @@ impl GuiApp {
                             None
                         };
 
-                        if let Some(src) = forensics_src {
+                        // Wavelet Shadow / HDR enhancement: when active (and not shadowed by
+                        // Forensics, Orig/Compare Original, or Peek A), ensure the worker has
+                        // decomposed/recomposed the current image and display its texture.
+                        let shadow_display_active = !forensics_display_active
+                            && self.shadow_enhance.is_active()
+                            && !self.shadow_enhance.is_comparing_original()
+                            && !self.compare.peek_a_held;
+                        let shadow_src = if shadow_display_active {
+                            if let Some(buf) = self.pixel_cache.get(&path) {
+                                let buf = Arc::clone(buf);
+                                self.shadow_enhance.ensure_requested(
+                                    &path,
+                                    &buf,
+                                    self.egui_ctx.clone(),
+                                );
+                            }
+                            self.shadow_enhance.texture_for(&path).map(|tex| {
+                                super::image::ImageSource::Egui {
+                                    id: tex.id(),
+                                    size: tex.resolution_vec2(),
+                                }
+                            })
+                        } else {
+                            None
+                        };
+
+                        if let Some(src) = forensics_src.or(shadow_src) {
                             super::image::render_image_texture(
                                 self,
                                 ui,
@@ -5662,6 +5710,14 @@ impl GuiApp {
                                 available_rect,
                                 self.forensics.mode,
                             );
+                        } else if shadow_display_active
+                            && self.shadow_enhance.is_computing_layers(&path)
+                        {
+                            super::shadow_enhance::render_shadow_computing_badge(
+                                ui,
+                                available_rect,
+                                self.shadow_enhance.preset,
+                            );
                         }
 
                         // Compact top-left A/B indicator during Peek A or Blink Comparator
@@ -5741,6 +5797,7 @@ impl GuiApp {
                     &mut self.gpu_tools,
                     &mut self.compare,
                     &mut self.forensics,
+                    &mut self.shadow_enhance,
                     Some(path.as_path()),
                     lut_active,
                     lut_name,
@@ -5777,6 +5834,26 @@ impl GuiApp {
                         false,
                     );
                     ctx.request_repaint();
+                }
+                if let Some(selected_shadow) = hud_actions.shadow_preset_selected {
+                    self.shadow_enhance.apply_preset(selected_shadow);
+                    self.set_status(
+                        format!("Shadow Contrast: {}", selected_shadow.full_name()),
+                        false,
+                    );
+                    ctx.request_repaint();
+                }
+                if hud_actions.shadow_export_clicked {
+                    if let Some(buf) = self.pixel_cache.get(&path) {
+                        let buf = Arc::clone(buf);
+                        self.shadow_enhance.request_export(&path, &buf, self.egui_ctx.clone());
+                        self.set_status("Exporting shadow-enhanced PNG...".to_string(), false);
+                    } else {
+                        self.set_status(
+                            "Image pixels not yet loaded for export.".to_string(),
+                            true,
+                        );
+                    }
                 }
 
                 // Pixel Inspector / Eyedropper reticle & readout card
