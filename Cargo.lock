@@ -6279,7 +6279,7 @@ dependencies = [
 
 [[package]]
 name = "rupphash"
-version = "0.9.5"
+version = "0.9.6"
 dependencies = [
  "anyhow",
  "blake3",
