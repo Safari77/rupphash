@@ -169,3 +169,15 @@ git lfs pull --include="assets/fonts"
 ### Duplicate finding mode
 ![Screenshot dupe1](phdupes-dupe1.webp)
 ![Screenshot dupe2](phdupes-dupe2.webp)
+
+### GPU Inspection overlay / Zebras and LUT
+![Zebras - key L](zebras-and-lut.webp)
+
+### Wavelet Shadow Contrast
+![Wavelet Shadow Contrast - key 8](Wavelet_Shadow_Contrast.webp)
+
+### Pixel Inspector / Eyedropper
+![Eyedropper - key 5](color-picker.webp)
+
+### Forensics
+![Clone detection](forensics.clone.webp)
