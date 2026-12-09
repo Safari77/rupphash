@@ -1788,6 +1788,89 @@ fn get_ext_priority(path: &Path, ext_priorities: &HashMap<String, usize>) -> usi
         .unwrap_or(usize::MAX)
 }
 
+/// Sort files within a duplicate group according to `sort_order`, using
+/// `ext_priorities` only as a tie-breaker when two files compare equal under
+/// `sort_order`.
+///
+/// Bit-identical and pixel-identical subgroups are kept contiguous while being
+/// ordered by their highest-ranked member under `sort_order`, so neither
+/// extension priorities nor identical subgroups override the requested file
+/// sort order.
+pub fn sort_group_files(
+    files: &mut Vec<FileMetadata>,
+    sort_order: &str,
+    ext_priorities: &HashMap<String, usize>,
+) {
+    if files.len() <= 1 {
+        return;
+    }
+
+    // 1. Pre-sort by extension priority so it acts strictly as a tie-breaker
+    //    for the stable primary sort below.
+    if !ext_priorities.is_empty() {
+        files.sort_by_cached_key(|f| get_ext_priority(&f.path, ext_priorities));
+    }
+
+    // 2. Apply the user's primary within-group sort order.
+    sort_files(files, sort_order);
+
+    if sort_order == "random" || sort_order == "location" {
+        return;
+    }
+
+    // 3. Keep bit-identical and pixel-identical subgroups contiguous, anchored
+    //    at each subgroup's first (best-ranked) member in `sort_order`.
+    let mut bit_counts: HashMap<[u8; 32], usize> = HashMap::with_capacity(files.len());
+    let mut pixel_counts: HashMap<[u8; 32], usize> = HashMap::new();
+    for f in files.iter() {
+        if f.content_hash != [0u8; 32] {
+            let entry = bit_counts.entry(f.content_hash).or_insert(0);
+            *entry = entry.saturating_add(1);
+        }
+        if let Some(ph) = f.pixel_hash {
+            let entry = pixel_counts.entry(ph).or_insert(0);
+            *entry = entry.saturating_add(1);
+        }
+    }
+
+    let has_bit_dupes = bit_counts.values().any(|&c| c > 1);
+    let has_pixel_dupes = pixel_counts.values().any(|&c| c > 1);
+    if !has_bit_dupes && !has_pixel_dupes {
+        return;
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq, Hash)]
+    enum SubgroupKey {
+        Pixel([u8; 32]),
+        Bit([u8; 32]),
+        Unique(usize),
+    }
+
+    let mut outer_first_idx: HashMap<SubgroupKey, usize> = HashMap::with_capacity(files.len());
+    let mut bit_first_idx: HashMap<[u8; 32], usize> = HashMap::with_capacity(files.len());
+    let mut ranks: Vec<(usize, usize)> = Vec::with_capacity(files.len());
+
+    for (idx, f) in files.iter().enumerate() {
+        let is_bit_dupe = f.content_hash != [0u8; 32]
+            && bit_counts.get(&f.content_hash).copied().unwrap_or(0) > 1;
+        let outer_key = match f.pixel_hash {
+            Some(ph) if pixel_counts.get(&ph).copied().unwrap_or(0) > 1 => SubgroupKey::Pixel(ph),
+            _ if is_bit_dupe => SubgroupKey::Bit(f.content_hash),
+            _ => SubgroupKey::Unique(idx),
+        };
+        let outer_rank = *outer_first_idx.entry(outer_key).or_insert(idx);
+
+        let inner_rank =
+            if is_bit_dupe { *bit_first_idx.entry(f.content_hash).or_insert(idx) } else { idx };
+
+        ranks.push((outer_rank, inner_rank));
+    }
+
+    let mut ranked: Vec<(FileMetadata, (usize, usize))> = files.drain(..).zip(ranks).collect();
+    ranked.sort_by_key(|(_, rank)| *rank);
+    files.extend(ranked.into_iter().map(|(f, _)| f));
+}
+
 pub fn analyze_group(
     files: &mut Vec<FileMetadata>,
     sort_order: &str,
@@ -1825,28 +1908,9 @@ fn analyze_group_with_features(
         }
     }
 
-    // 3. Partition: Anything that is a duplicate (Bit OR Pixel) goes to the top
-    let (mut duplicates, mut unique): (Vec<FileMetadata>, Vec<FileMetadata>) =
-        files.drain(..).partition(|f| {
-            let is_bit_dupe = *bit_counts.get(&f.content_hash).unwrap_or(&0) > 1;
-            let is_pixel_dupe =
-                f.pixel_hash.is_some_and(|ph| *pixel_counts.get(&ph).unwrap_or(&0) > 1);
-            is_bit_dupe || is_pixel_dupe
-        });
-
-    sort_files(&mut duplicates, sort_order);
-    duplicates.sort_by_cached_key(|f| {
-        (f.pixel_hash, f.content_hash, get_ext_priority(&f.path, ext_priorities))
-    });
-
-    // 4. Sort Unique: Standard user sort, then stable sort by extension priority if configured
-    sort_files(&mut unique, sort_order);
-    if !ext_priorities.is_empty() {
-        unique.sort_by_cached_key(|f| get_ext_priority(&f.path, ext_priorities));
-    }
-
-    files.append(&mut duplicates);
-    files.append(&mut unique);
+    // 3. Sort files according to `sort_order` (with `ext_priorities` as tie-breaker)
+    //    while keeping bit-/pixel-identical subgroups contiguous.
+    sort_group_files(files, sort_order, ext_priorities);
 
     let pivot_features: Option<&crate::pdqhash::PdqFeatures> =
         files.iter().find_map(|f| features_map.get(f.path.as_path()).copied());
@@ -2242,9 +2306,10 @@ pub fn sort_files(files: &mut [FileMetadata], sort_order: &str) {
         },
         "name-desc" => {
             files.sort_by_cached_key(|f| {
-                f.path.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default()
+                std::cmp::Reverse(
+                    f.path.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default(),
+                )
             });
-            files.reverse();
         },
         "name-natural" => {
             // Use wrapper struct to cache string AND use natural compare
@@ -2256,11 +2321,10 @@ pub fn sort_files(files: &mut [FileMetadata], sort_order: &str) {
         },
         "name-natural-desc" => {
             files.sort_by_cached_key(|f| {
-                NaturalSortKey(
+                std::cmp::Reverse(NaturalSortKey(
                     f.path.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default(),
-                )
+                ))
             });
-            files.reverse();
         },
         "date" => files.sort_by_key(|a| a.modified),
         "date-desc" => files.sort_by_key(|b| std::cmp::Reverse(b.modified)),
@@ -3338,5 +3402,96 @@ mod tests {
             run_sort(GroupSortOrder::NameNaturalDesc, false),
             vec!["img_10.jpg", "img_2.jpg", "img_1.jpg"]
         );
+    }
+
+    fn make_meta_with_hashes(
+        name: &str,
+        size: u64,
+        content_hash: [u8; 32],
+        pixel_hash: Option<[u8; 32]>,
+    ) -> FileMetadata {
+        let mut meta = make_meta(name, size, 100, Some((1920, 1080)));
+        meta.content_hash = content_hash;
+        meta.pixel_hash = pixel_hash;
+        meta
+    }
+
+    #[test]
+    fn test_analyze_group_respects_file_sort_over_ext_priority() {
+        let ext_priorities: HashMap<String, usize> =
+            [("jpg".to_string(), 0), ("jpeg".to_string(), 1)].into_iter().collect();
+
+        // Smallest file is JPEG (in ext_priorities), larger files are PNG (not in ext_priorities).
+        let mut files = vec![
+            make_meta_with_hashes("small.jpg", 100, [1u8; 32], None),
+            make_meta_with_hashes("medium.png", 500, [2u8; 32], None),
+            make_meta_with_hashes("large.png", 2_000, [3u8; 32], None),
+        ];
+
+        analyze_group(&mut files, "size-desc", &ext_priorities);
+        let desc_names: Vec<&str> = files.iter().filter_map(|f| f.path.to_str()).collect();
+        assert_eq!(desc_names, vec!["large.png", "medium.png", "small.jpg"]);
+
+        analyze_group(&mut files, "size", &ext_priorities);
+        let asc_names: Vec<&str> = files.iter().filter_map(|f| f.path.to_str()).collect();
+        assert_eq!(asc_names, vec!["small.jpg", "medium.png", "large.png"]);
+
+        // Equal sizes still use extension priority as tie-breaker.
+        let mut tied = vec![
+            make_meta_with_hashes("a.png", 500, [1u8; 32], None),
+            make_meta_with_hashes("b.jpg", 500, [2u8; 32], None),
+        ];
+        analyze_group(&mut tied, "size-desc", &ext_priorities);
+        let tied_names: Vec<&str> = tied.iter().filter_map(|f| f.path.to_str()).collect();
+        assert_eq!(tied_names, vec!["b.jpg", "a.png"]);
+    }
+
+    #[test]
+    fn test_analyze_group_keeps_identical_subgroups_contiguous_in_sort_order() {
+        let ext_priorities: HashMap<String, usize> = [("jpg".to_string(), 0)].into_iter().collect();
+
+        // Pixel-identical JPEG (small) and PNGs (larger) stay in size-desc order.
+        let shared_px = Some([0xAAu8; 32]);
+        let mut pixel_group = vec![
+            make_meta_with_hashes("small.jpg", 100, [1u8; 32], shared_px),
+            make_meta_with_hashes("medium.png", 1_000, [2u8; 32], shared_px),
+            make_meta_with_hashes("large.png", 2_000, [3u8; 32], shared_px),
+        ];
+        analyze_group(&mut pixel_group, "size-desc", &ext_priorities);
+        let px_names: Vec<&str> = pixel_group.iter().filter_map(|f| f.path.to_str()).collect();
+        assert_eq!(px_names, vec!["large.png", "medium.png", "small.jpg"]);
+
+        // Two bit-identical small JPEGs + one larger unique PNG: largest file first,
+        // bit-identical copies kept contiguous after it.
+        let mut mixed = vec![
+            make_meta_with_hashes("small1.jpg", 100, [0x10u8; 32], None),
+            make_meta_with_hashes("small2.jpg", 100, [0x10u8; 32], None),
+            make_meta_with_hashes("large.png", 2_000, [0x20u8; 32], None),
+        ];
+        analyze_group(&mut mixed, "size-desc", &ext_priorities);
+        let mixed_names: Vec<&str> = mixed.iter().filter_map(|f| f.path.to_str()).collect();
+        assert_eq!(mixed_names, vec!["large.png", "small1.jpg", "small2.jpg"]);
+
+        // Two separate bit-identical pairs of different sizes: larger pair comes first
+        // even when its content_hash sorts after the smaller pair's hash.
+        let mut two_pairs = vec![
+            make_meta_with_hashes("s1.jpg", 100, [0x01u8; 32], None),
+            make_meta_with_hashes("s2.jpg", 100, [0x01u8; 32], None),
+            make_meta_with_hashes("b1.png", 2_000, [0xFFu8; 32], None),
+            make_meta_with_hashes("b2.png", 2_000, [0xFFu8; 32], None),
+        ];
+        analyze_group(&mut two_pairs, "size-desc", &ext_priorities);
+        let pair_names: Vec<&str> = two_pairs.iter().filter_map(|f| f.path.to_str()).collect();
+        assert_eq!(pair_names, vec!["b1.png", "b2.png", "s1.jpg", "s2.jpg"]);
+
+        // Interleaved bit-identical copies stay contiguous at their first-ranked slot.
+        let mut interleaved = vec![
+            make_meta_with_hashes("c_copy2.png", 500, [0x11u8; 32], None),
+            make_meta_with_hashes("b_unique.jpg", 500, [0x22u8; 32], None),
+            make_meta_with_hashes("a_copy1.png", 500, [0x11u8; 32], None),
+        ];
+        analyze_group(&mut interleaved, "name", &ext_priorities);
+        let inter_names: Vec<&str> = interleaved.iter().filter_map(|f| f.path.to_str()).collect();
+        assert_eq!(inter_names, vec!["a_copy1.png", "c_copy2.png", "b_unique.jpg"]);
     }
 }

@@ -11,7 +11,7 @@ use crate::{
     configs::GroupSortOrder,
     fileops,
     gui::slideshow::SlideshowEffectChoice,
-    scanner::{analyze_group, sort_duplicate_groups, sort_files},
+    scanner::{analyze_group, sort_duplicate_groups, sort_files, sort_group_files},
 };
 
 #[derive(Debug, Clone, PartialEq)]
@@ -713,8 +713,14 @@ impl AppState {
         let current_path = self.get_current_image_path().cloned();
 
         self.group_by = sort_order.to_string();
-        for group in &mut self.groups {
-            sort_files(group, sort_order);
+        if self.view_mode {
+            for group in &mut self.groups {
+                sort_files(group, sort_order);
+            }
+        } else {
+            for group in &mut self.groups {
+                sort_group_files(group, sort_order, &self.ext_priorities);
+            }
         }
 
         // Restore selection
@@ -1299,5 +1305,44 @@ mod tests {
         assert_eq!(state.current_group_idx, 0);
         assert_eq!(state.current_file_idx, 0);
         assert_eq!(state.get_current_image_path(), Some(&PathBuf::from("big.jpg")));
+    }
+
+    #[test]
+    fn perform_sort_matches_analyze_group_with_ext_priorities() {
+        let ext_priorities: HashMap<String, usize> =
+            [("jpg".to_string(), 0), ("jpeg".to_string(), 1)].into_iter().collect();
+
+        let mut initial = vec![
+            make_file("small.jpg", 100, 100, Some((1920, 1080))),
+            make_file("tie.png", 500, 100, Some((1920, 1080))),
+            make_file("tie.jpg", 500, 100, Some((1920, 1080))),
+            make_file("large.png", 2_000, 100, Some((1920, 1080))),
+        ];
+        for (i, f) in initial.iter_mut().enumerate() {
+            f.content_hash = [u8::try_from(i.saturating_add(1)).unwrap_or(1); 32];
+        }
+
+        let mut analyzed = initial.clone();
+        let info = analyze_group(&mut analyzed, "size-desc", &ext_priorities);
+
+        let mut state = AppState::new(
+            vec![initial],
+            vec![info],
+            false,
+            false,
+            "name".to_string(),
+            ext_priorities,
+        );
+        state.perform_sort("size-desc");
+
+        let analyzed_names: Vec<&str> = analyzed.iter().filter_map(|f| f.path.to_str()).collect();
+        let state_names: Vec<&str> = state
+            .groups
+            .first()
+            .map(|g| g.iter().filter_map(|f| f.path.to_str()).collect())
+            .unwrap_or_default();
+
+        assert_eq!(analyzed_names, vec!["large.png", "tie.jpg", "tie.png", "small.jpg"]);
+        assert_eq!(state_names, analyzed_names);
     }
 }
