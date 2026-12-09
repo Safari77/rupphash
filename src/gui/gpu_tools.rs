@@ -363,18 +363,21 @@ pub(super) struct GpuHudActions {
     pub(super) toggle_ab: bool,
     pub(super) clear_pin_a: bool,
     pub(super) diff_mode_selected: Option<super::compare::DiffMode>,
+    pub(super) forensics_mode_selected: Option<super::forensics::ForensicsMode>,
     pub(super) hud_rect: Option<egui::Rect>,
 }
 
 /// Render the compact translucent corner HUD on the top-right of the image canvas
 /// whenever a 3D LUT is enabled, a GPU inspection mode is active, the eyedropper is on,
-/// or image comparison / diff highlighting is active.
+/// image comparison / diff highlighting is active, or forensics mode is active.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn render_gpu_tools_hud(
     ui: &mut egui::Ui,
     available_rect: egui::Rect,
     tools: &mut GpuToolsState,
     compare: &mut super::compare::CompareState,
+    forensics: &mut super::forensics::ForensicsState,
+    current_path: Option<&std::path::Path>,
     lut_active: bool,
     lut_name: Option<&str>,
     lut_count: usize,
@@ -382,12 +385,15 @@ pub(super) fn render_gpu_tools_hud(
     let mut actions = GpuHudActions::default();
 
     let compare_visible = compare.mode.is_active() || compare.pinned_a.is_some();
+    let forensics_visible = forensics.is_active();
     let show_hud = lut_active
         || tools.inspection != GpuInspectionMode::Off
         || tools.eyedropper != EyedropperMode::Off
-        || compare_visible;
+        || compare_visible
+        || forensics_visible;
     if !show_hud {
         tools.lut_bypass_hold = false;
+        forensics.hold_original = false;
         return actions;
     }
 
@@ -676,6 +682,7 @@ pub(super) fn render_gpu_tools_hud(
                         if need_sep {
                             ui.separator();
                         }
+                        need_sep = true;
 
                         ui.horizontal(|ui| {
                             ui.label(
@@ -778,6 +785,143 @@ pub(super) fn render_gpu_tools_hud(
                                 );
                             });
                         }
+                    }
+
+                    // --- 6. Digital Image Forensics Section ---
+                    if forensics_visible {
+                        if need_sep {
+                            ui.separator();
+                        }
+
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                egui::RichText::new("Forensics [6]")
+                                    .size(11.0)
+                                    .strong()
+                                    .color(egui::Color32::from_rgb(255, 175, 85)),
+                            );
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if ui
+                                        .small_button("Off")
+                                        .on_hover_text("Turn off Forensics mode (Esc)")
+                                        .clicked()
+                                    {
+                                        actions.forensics_mode_selected =
+                                            Some(super::forensics::ForensicsMode::Off);
+                                    }
+                                    let orig_resp = ui
+                                        .small_button("Orig")
+                                        .on_hover_text("Hold to preview original image");
+                                    forensics.hold_original =
+                                        orig_resp.is_pointer_button_down_on();
+                                },
+                            );
+                        });
+
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing.x = 3.0;
+                            for mode in super::forensics::ForensicsMode::ALL_ACTIVE {
+                                let selected = forensics.mode == mode;
+                                if ui
+                                    .selectable_label(
+                                        selected,
+                                        egui::RichText::new(mode.label()).size(10.0),
+                                    )
+                                    .clicked()
+                                    && !selected
+                                {
+                                    actions.forensics_mode_selected = Some(mode);
+                                }
+                            }
+                        });
+
+                        if let Some(path) = current_path {
+                            if let Some(summary) = forensics.summary_for(path) {
+                                match summary {
+                                    super::forensics::ForensicsSummary::Noise {
+                                        global_median_sigma,
+                                        max_deviation,
+                                        masked_blocks,
+                                        total_blocks,
+                                        elapsed_ms,
+                                    } => {
+                                        ui.label(
+                                            egui::RichText::new(format!(
+                                                "Median σ: {global_median_sigma:.2} · Max Δ: {max_deviation:.2} · {elapsed_ms}ms"
+                                            ))
+                                            .size(10.0)
+                                            .family(egui::FontFamily::Monospace)
+                                            .color(egui::Color32::LIGHT_GRAY),
+                                        );
+                                        if masked_blocks > 0 && total_blocks > 0 {
+                                            let pct = (masked_blocks as f32 / total_blocks as f32)
+                                                * 100.0;
+                                            ui.label(
+                                                egui::RichText::new(format!(
+                                                    "Clipped masked: {masked_blocks}/{total_blocks} ({pct:.1}%)"
+                                                ))
+                                                .size(9.5)
+                                                .color(egui::Color32::GRAY),
+                                            );
+                                        }
+                                        ui.label(
+                                            egui::RichText::new(
+                                                "Bright = local noise anomaly (smooth or spliced)",
+                                            )
+                                            .size(9.5)
+                                            .color(egui::Color32::GRAY),
+                                        );
+                                    },
+                                    super::forensics::ForensicsSummary::Clone {
+                                        cluster_count,
+                                        matched_blocks,
+                                        affected_ratio,
+                                        elapsed_ms,
+                                    } => {
+                                        let (text, color) = if cluster_count > 0 {
+                                            (
+                                                format!(
+                                                    "Clones: {cluster_count} group(s) · {matched_blocks} blks ({:.1}%) · {elapsed_ms}ms",
+                                                    affected_ratio * 100.0
+                                                ),
+                                                egui::Color32::from_rgb(255, 195, 110),
+                                            )
+                                        } else {
+                                            (
+                                                format!("No cloned patches detected · {elapsed_ms}ms"),
+                                                egui::Color32::from_rgb(150, 235, 160),
+                                            )
+                                        };
+                                        ui.label(
+                                            egui::RichText::new(text)
+                                                .size(10.0)
+                                                .family(egui::FontFamily::Monospace)
+                                                .color(color),
+                                        );
+                                        ui.label(
+                                            egui::RichText::new(
+                                                "Matching colors = copied pair · flat/sky ignored",
+                                            )
+                                            .size(9.5)
+                                            .color(egui::Color32::GRAY),
+                                        );
+                                    },
+                                }
+                            } else if forensics.is_pending(path) {
+                                ui.horizontal(|ui| {
+                                    ui.spinner();
+                                    ui.label(
+                                        egui::RichText::new("Analyzing...")
+                                            .size(10.0)
+                                            .color(egui::Color32::LIGHT_GRAY),
+                                    );
+                                });
+                            }
+                        }
+                    } else {
+                        forensics.hold_original = false;
                     }
                 });
         });

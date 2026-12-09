@@ -55,6 +55,10 @@ pub(super) fn handle_input(
             if let Some(msg) = app.compare.clear_on_escape() {
                 app.set_status(msg.to_string(), false);
             }
+        } else if app.forensics.is_active() {
+            if let Some(msg) = app.forensics.clear_on_escape() {
+                app.set_status(msg.to_string(), false);
+            }
         } else {
             *intent.borrow_mut() = Some(InputIntent::Quit);
         }
@@ -419,8 +423,16 @@ pub(super) fn handle_input(
             *intent.borrow_mut() = Some(InputIntent::CycleEyedropper);
         }
         if plain
-            && app.state.view_mode
             && ctx.input(|i| i.key_pressed(egui::Key::Num6))
+            && !app.state.is_any_dialog_open()
+            && !app.show_move_input
+            && !app.show_dir_picker
+        {
+            *intent.borrow_mut() = Some(InputIntent::CycleForensics);
+        }
+        if plain
+            && app.state.view_mode
+            && ctx.input(|i| i.key_pressed(egui::Key::Num7))
             && !app.state.is_any_dialog_open()
             && !app.show_move_input
             && !app.show_dir_picker
@@ -1028,6 +1040,10 @@ pub(super) fn handle_dialogs(
                     format!("Pixel Inspector: {}", app.gpu_tools.eyedropper.label()),
                     false,
                 );
+            },
+            InputIntent::CycleForensics => {
+                let next_mode = app.forensics.cycle_mode();
+                app.set_status(format!("Forensics: {}", next_mode.full_name()), false);
             },
             InputIntent::PinCompareA => {
                 app.pin_compare_a_current();
@@ -1691,6 +1707,7 @@ pub(super) fn handle_dialogs(
                     app.raw_cache.remove(old_path);
                     app.gpu_cache.remove(old_path);
                     app.pixel_cache.remove(old_path);
+                    app.forensics.remove_path(old_path);
                     app.animation_cache.remove(old_path);
                     app.cached_histogram.remove(old_path);
                     app.blur_textures.remove(old_path);

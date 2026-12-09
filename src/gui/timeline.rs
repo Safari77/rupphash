@@ -374,7 +374,7 @@ pub(super) fn render_timeline_scrubber(
                     );
                     let kind = if timeline.is_date_sorted { "Timeline" } else { "Dates" };
                     ui.label(
-                        egui::RichText::new(format!("{kind} [6] · [Tab]"))
+                        egui::RichText::new(format!("{kind} [7] · [Tab]"))
                             .size(9.0)
                             .color(egui::Color32::GRAY),
                     );

@@ -58,6 +58,9 @@ Hold Right-Click     : Instant in-place Peek at Reference [A] / previous image (
 4                    : Load next 3D LUT
 5                    : Cycle Pixel Inspector / Eyedropper (1px -> 5px circle avg -> Off;
                        click image to copy hex color)
+6                    : Cycle Digital Image Forensics mode (Noise Inconsistency Standard ->
+                       Noise Inconsistency Hardened [saturation masking + sliding window] ->
+                       Clone Patch Detection [ignores flat/sky regions] -> Off)
 L                    : Cycle GPU Inspection overlay (Focus Peaking Sobel ->
                        Highlight/Shadow Clipping Zebras + Live Exposure -> Off)
 [ / ]                : Adjust Live Exposure by -0.25 / +0.25 EV (in Zebras+Exposure mode)
@@ -93,7 +96,7 @@ K                    : Toggle RAW + companion (JPEG/HEIC/JXL) stacking on/off
                        (Mark, Delete, Move, and Rename apply to the whole stack;
                        also configurable via --stack-raw or [gui] stack_raw)
 Shift + K            : Flip active image within the selected stack (RAW <-> companion)
-6                    : Toggle Timeline / Date Scrubber bar (auto-shown in
+7                    : Toggle Timeline / Date Scrubber bar (auto-shown in
                        --view-flatten when sorted by date/exif-date)
 
 DUPLICATE MODE SPECIFIC (--use-gui)
@@ -104,6 +107,6 @@ Shift + Q            : Same as Q but for the whole Group.
 
 SYSTEM
 ------------------------------------------------------------------------------
-Esc                  : Cancel current action / Close dialogs / Clear Diff Mode or
-                       unpin Compare [A] / Quit app
+Esc                  : Cancel current action / Close dialogs / Clear Diff Mode,
+                       Forensics Mode, or unpin Compare [A] / Quit app
 Alt+F4               : Quit application and save state

@@ -2,6 +2,7 @@ mod app;
 mod compare;
 mod dialogs;
 mod fonts;
+mod forensics;
 pub mod gps_map;
 mod gpu_tools;
 pub mod image;

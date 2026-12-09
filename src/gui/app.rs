@@ -208,8 +208,8 @@ pub struct GuiApp {
     pub(super) render_state: Option<egui_wgpu::RenderState>,
     // Textures for images decoded at 10 bits. Same lifecycle as raw_cache.
     pub(super) gpu_cache: HashMap<std::path::PathBuf, super::image::GpuImage>,
-    // CPU-resident decoded pixels for Pixel Inspector and lazy 8-bit GPU upload.
-    pub(super) pixel_cache: HashMap<std::path::PathBuf, super::gpu_tools::DecodedPixelBuffer>,
+    // CPU-resident decoded pixels for Pixel Inspector, Forensics, and lazy 8-bit GPU upload.
+    pub(super) pixel_cache: HashMap<std::path::PathBuf, Arc<super::gpu_tools::DecodedPixelBuffer>>,
     // GPU inspection overlays, LUT intensity, and Pixel Inspector state.
     pub(super) gpu_tools: super::gpu_tools::GpuToolsState,
     // What the GPU can display, shared with the worker pool so it only packs
@@ -337,6 +337,8 @@ pub struct GuiApp {
 
     // A/B image comparison & GPU difference highlighting state
     pub(super) compare: super::compare::CompareState,
+    // Digital image forensics state (noise inconsistency & clone patch detection)
+    pub(super) forensics: super::forensics::ForensicsState,
     // Last frame's top-right HUD rect, used so right-clicking the HUD doesn't trigger Peek A
     last_hud_rect: Option<egui::Rect>,
 
@@ -630,6 +632,7 @@ impl GuiApp {
             stack_raw_persisted: persisted_stack_raw,
             timeline: super::timeline::TimelineState::default(),
             compare: super::compare::CompareState::default(),
+            forensics: super::forensics::ForensicsState::new(),
             last_hud_rect: None,
         }
     }
@@ -1207,6 +1210,7 @@ impl GuiApp {
             self.raw_cache.clear();
             self.gpu_cache.clear();
             self.pixel_cache.clear();
+            self.forensics.clear_cache();
             self.animation_cache.clear();
             self.cached_histogram.clear();
             self.blur_textures.clear();
@@ -1541,6 +1545,7 @@ impl GuiApp {
         }
         self.gps_map.rename_marker(old_path, new_buf);
         self.compare.sync_renamed_path(old_path, new_path);
+        self.forensics.rename_path(old_path, new_path);
         self.clear_retry_state_for_path(old_path);
     }
 
@@ -1548,6 +1553,7 @@ impl GuiApp {
         self.raw_cache.remove(path);
         self.gpu_cache.remove(path);
         self.pixel_cache.remove(path);
+        self.forensics.remove_path(path);
         self.animation_cache.remove(path);
         self.cached_histogram.remove(path);
         self.blur_textures.clear();
@@ -2146,6 +2152,7 @@ impl GuiApp {
         self.raw_cache.retain(|k, _| retention_paths.contains(k));
         self.gpu_cache.retain(|k, _| retention_paths.contains(k));
         self.pixel_cache.retain(|k, _| retention_paths.contains(k));
+        self.forensics.retain_paths(&retention_paths);
         self.animation_cache.retain(|k, _| retention_paths.contains(k));
         self.cached_histogram.retain(|k, _| retention_paths.contains(k));
         self.blur_textures.retain(|k, _| retention_paths.contains(k));
@@ -2443,6 +2450,8 @@ impl GuiApp {
     }
 
     fn poll_image_preload_results(&mut self, ctx: &egui::Context) {
+        self.forensics.poll_results(ctx);
+
         // Receive finished histogram/palette work. These are the overlay's
         // cache misses, computed on the histogram pool instead of inline in
         // render_histogram, which used to mean a full RAW decode in the paint
@@ -2508,7 +2517,9 @@ impl GuiApp {
 
                             self.pixel_cache.insert(
                                 path.clone(),
-                                super::gpu_tools::DecodedPixelBuffer::Srgb8(color_image.clone()),
+                                Arc::new(super::gpu_tools::DecodedPixelBuffer::Srgb8(
+                                    color_image.clone(),
+                                )),
                             );
 
                             let name = format!("img_{}", path.display());
@@ -2565,11 +2576,11 @@ impl GuiApp {
                                     self.gpu_cache.insert(path.clone(), gpu);
                                     self.pixel_cache.insert(
                                         path.clone(),
-                                        super::gpu_tools::DecodedPixelBuffer::Deep {
+                                        Arc::new(super::gpu_tools::DecodedPixelBuffer::Deep {
                                             width,
                                             height,
                                             pixels,
-                                        },
+                                        }),
                                     );
                                     self.failed_images.remove(&path);
                                     self.transient_retry_counts.remove(&path);
@@ -3796,8 +3807,8 @@ impl GuiApp {
             return true;
         }
         if let Some(rs) = self.render_state.as_ref()
-            && let Some(super::gpu_tools::DecodedPixelBuffer::Srgb8(color_img)) =
-                self.pixel_cache.get(path)
+            && let Some(buf) = self.pixel_cache.get(path)
+            && let super::gpu_tools::DecodedPixelBuffer::Srgb8(color_img) = buf.as_ref()
             && let Some(gpu) = super::image::upload_gpu_image_8bit(rs, color_img)
         {
             self.gpu_cache.insert(path.to_path_buf(), gpu);
@@ -3911,7 +3922,7 @@ impl GuiApp {
         self.set_status(format!("Diff Mode: {}", next.full_name()), false);
     }
 
-    /// Toggle the Timeline / Date Scrubber bar (`6` key in view mode).
+    /// Toggle the Timeline / Date Scrubber bar (`7` key in view mode).
     pub(super) fn toggle_timeline(&mut self) {
         if !self.state.view_mode {
             return;
@@ -5532,7 +5543,42 @@ impl GuiApp {
                         let showing_ref_on_canvas = compare_params.is_some()
                             && (self.compare.peek_a_held || blink_showing_ref);
 
-                        if let Some(src) = self.gpu_cache.get(&path).map(|gpu| {
+                        // Forensics overlay: when active (and not temporarily holding Orig or Peek A),
+                        // queue background analysis from pixel_cache and render the resulting map.
+                        let forensics_display_active = self.forensics.is_active()
+                            && !self.forensics.hold_original
+                            && !self.compare.peek_a_held;
+                        let forensics_src = if forensics_display_active {
+                            if let Some(tex) = self.forensics.texture_for(&path) {
+                                Some(super::image::ImageSource::Egui {
+                                    id: tex.id(),
+                                    size: tex.resolution_vec2(),
+                                })
+                            } else {
+                                if let Some(buf) = self.pixel_cache.get(&path) {
+                                    let buf = Arc::clone(buf);
+                                    self.forensics.ensure_requested(
+                                        &path,
+                                        &buf,
+                                        self.egui_ctx.clone(),
+                                    );
+                                }
+                                None
+                            }
+                        } else {
+                            None
+                        };
+
+                        if let Some(src) = forensics_src {
+                            super::image::render_image_texture(
+                                self,
+                                ui,
+                                src,
+                                available_rect,
+                                current_group_idx,
+                                None,
+                            );
+                        } else if let Some(src) = self.gpu_cache.get(&path).map(|gpu| {
                             // Cloned out of the map so the borrow of self ends here and
                             // render_image_texture can take &mut self.
                             super::image::ImageSource::Gpu {
@@ -5609,6 +5655,15 @@ impl GuiApp {
                             );
                         }
 
+                        // Analyzing indicator while forensics computes in the background
+                        if forensics_display_active && self.forensics.is_pending(&path) {
+                            super::forensics::render_forensics_analyzing_badge(
+                                ui,
+                                available_rect,
+                                self.forensics.mode,
+                            );
+                        }
+
                         // Compact top-left A/B indicator during Peek A or Blink Comparator
                         if let Some(ref ref_p) = ref_path {
                             if showing_ref_on_canvas {
@@ -5676,7 +5731,7 @@ impl GuiApp {
                     super::image::render_exif(self, ui, available_rect, &path);
                 }
 
-                // Translucent top-right GPU Tools HUD (LUT, Peaking, Zebras+EV, Eyedropper, Compare/Diff)
+                // Translucent top-right GPU Tools HUD (LUT, Peaking, Zebras+EV, Eyedropper, Compare/Diff, Forensics)
                 let lut_active = self.state.has_lut && self.state.lut_enabled;
                 let lut_name = self.state.lut_names.get(self.state.lut_index).map(String::as_str);
                 let lut_count = self.lut_gpu_resources.len();
@@ -5685,6 +5740,8 @@ impl GuiApp {
                     available_rect,
                     &mut self.gpu_tools,
                     &mut self.compare,
+                    &mut self.forensics,
+                    Some(path.as_path()),
                     lut_active,
                     lut_name,
                     lut_count,
@@ -5711,6 +5768,14 @@ impl GuiApp {
                 }
                 if hud_actions.toggle_ab {
                     self.toggle_compare_ab();
+                    ctx.request_repaint();
+                }
+                if let Some(selected_forensics) = hud_actions.forensics_mode_selected {
+                    self.forensics.set_mode(selected_forensics);
+                    self.set_status(
+                        format!("Forensics: {}", selected_forensics.full_name()),
+                        false,
+                    );
                     ctx.request_repaint();
                 }
 
