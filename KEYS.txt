@@ -60,7 +60,9 @@ Hold Right-Click     : Instant in-place Peek at Reference [A] / previous image (
                        click image to copy hex color)
 6                    : Cycle Digital Image Forensics mode (Noise Inconsistency Standard ->
                        Noise Inconsistency Hardened [saturation masking + sliding window] ->
-                       Clone Patch Detection [ignores flat/sky regions] -> Off)
+                       Wavelet Multi-Scale [À Trous noise & upscaling/inpainting map] ->
+                       Residual Spectrum [À Trous w₀ pre-filtered 2D DCT periodicity + inset] ->
+                       Clone Patch Detection [optional Illum-Invariant w₁+w₂ NCC toggle] -> Off)
 8                    : Cycle Wavelet Shadow Contrast / HDR Enhancement level
                        (Subtle -> Medium -> Strong -> Off; interactive HUD sliders & PNG export)
 L                    : Cycle GPU Inspection overlay (Focus Peaking Sobel ->

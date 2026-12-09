@@ -5710,6 +5710,10 @@ impl GuiApp {
                                 available_rect,
                                 self.forensics.mode,
                             );
+                        } else if forensics_display_active
+                            && let Some(inset_tex) = self.forensics.spectrum_inset_for(&path)
+                        {
+                            super::forensics::render_spectrum_inset(ui, available_rect, inset_tex);
                         } else if shadow_display_active
                             && self.shadow_enhance.is_computing_layers(&path)
                         {

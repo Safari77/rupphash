@@ -1,6 +1,6 @@
 //! Digital image forensics detectors.
 //!
-//! Provides three blind tampering detectors operating on 8-bit grayscale luminance (`GrayImage`):
+//! Provides five blind tampering detectors operating on 8-bit grayscale luminance (`GrayImage`):
 //!
 //! 1. **Mahdian & Saic Blind Local Noise Inconsistency (Standard)**: extracts the level-1 2D Haar
 //!    wavelet `HH` diagonal subband, estimates local Gaussian noise standard deviation per
@@ -10,16 +10,30 @@
 //!    (excluding windows where more than 5% of source pixels are clipped to `0` or `255`) and
 //!    overlapping sliding windows (default stride `4` over `16x16` `HH` blocks) for sharper
 //!    localization along irregular splice boundaries.
-//! 3. **Clone Patch Detection (Copy-Move)**: detects copied identical or near-identical patches via
+//! 3. **Wavelet Multi-Scale Noise & Upscaling Inconsistency**: decomposes full-resolution luma via
+//!    the shift-invariant À Trous B3-spline wavelet transform (`w_0`, `w_1`, `w_2`), computes
+//!    per-window robust MAD noise floors and scale ratios `sigma(w_0) / sigma(w_1)` with
+//!    saturation masking, and builds a signed anomaly map distinguishing smoothed/upscaled/inpainted
+//!    regions from sharpened/noisy regions.
+//! 4. **Pre-Filtered Residual Spectrum & Local Periodicity**: strips low-frequency scene content
+//!    with À Trous `w_0`, computes a Welch-averaged 2D DCT-II residual spectrum via `rustdct` to
+//!    expose periodic artifacts (8x8 JPEG grids, resampling peaks, checkerboard artifacts), and
+//!    maps local periodicity anomalies spatially across the image.
+//! 5. **Clone Patch Detection (Copy-Move)**: detects copied identical or near-identical patches via
 //!    quantized low-frequency 2D DCT descriptors, lexicographic neighbor matching, sub-stride
-//!    direct pixel verification, and shift-vector clustering while filtering out flat or smoothly
-//!    graded regions such as skies.
+//!    direct verification, and shift-vector clustering while filtering out flat or smoothly graded
+//!    regions such as skies. Supports an optional illumination-invariant mode operating on
+//!    À Trous mid-scale layers (`w_1 + w_2`) with contrast-normalized descriptors and NCC
+//!    verification.
 
 use std::collections::HashMap;
 
 use image::{GrayImage, Luma};
 use ndarray::Array2;
 use rayon::prelude::*;
+use rustdct::DctPlanner;
+
+use crate::image_dwt::{ATrousTransform, Kernel, WaveletLayerBuffer};
 
 /// Default block side in the `HH` subband (`16x16` `HH` samples = `32x32` source pixels).
 pub const DEFAULT_NOISE_BLOCK_SIZE: usize = 16;
@@ -27,6 +41,18 @@ pub const DEFAULT_NOISE_BLOCK_SIZE: usize = 16;
 /// Default sliding-window stride in the `HH` subband for hardened noise analysis
 /// (`4` `HH` samples = `8` source pixels).
 pub const DEFAULT_HARDENED_STRIDE: usize = 4;
+
+/// Default block side in source pixels for full-resolution multi-scale wavelet forensics.
+pub const DEFAULT_MULTISCALE_BLOCK_SIZE: usize = 32;
+
+/// Default sliding-window stride in source pixels for full-resolution multi-scale wavelet forensics.
+pub const DEFAULT_MULTISCALE_STRIDE: usize = 8;
+
+/// Default window side in source pixels for local 2D DCT residual periodicity analysis.
+pub const DEFAULT_SPECTRUM_BLOCK_SIZE: usize = 32;
+
+/// Default sliding-window stride in source pixels for local 2D DCT residual periodicity analysis.
+pub const DEFAULT_SPECTRUM_STRIDE: usize = 16;
 
 /// Default maximum fraction of clipped (`0` or `255`) source pixels allowed in an unmasked window.
 pub const DEFAULT_MAX_CLIPPED_FRACTION: f32 = 0.05;
@@ -498,6 +524,13 @@ pub struct CloneDetectionConfig {
     pub max_pixel_mad: f32,
     /// Minimum number of verified matching blocks sharing a shift vector to form a clone cluster.
     pub min_cluster_blocks: usize,
+    /// When `true`, extract contrast-normalized DCT descriptors from À Trous mid-scale layers
+    /// (`w_1 + w_2`) and verify candidates using Normalized Cross-Correlation (NCC) so clones that
+    /// were relit, brightened/darkened, or contrast-adjusted still match.
+    pub illumination_invariant: bool,
+    /// Minimum Pearson Normalized Cross-Correlation required during illumination-invariant
+    /// verification (`0.0..=1.0`).
+    pub min_ncc: f32,
 }
 
 impl Default for CloneDetectionConfig {
@@ -514,6 +547,8 @@ impl Default for CloneDetectionConfig {
             max_feature_l1: 16,
             max_pixel_mad: 7.0,
             min_cluster_blocks: 24,
+            illumination_invariant: false,
+            min_ncc: 0.88,
         }
     }
 }
@@ -645,6 +680,9 @@ pub fn analyze_clone_patches(
     let basis = dct4x8_basis();
     let basis_ref = &basis;
     let raw = work_img.as_raw();
+    let mid_band =
+        if config.illumination_invariant { Some(extract_atrous_mid_band(&work_img)) } else { None };
+    let mid_band_ref = mid_band.as_deref();
 
     let ys: Vec<usize> = (0..=wh.saturating_sub(block_size)).step_by(stride).collect();
     let xs: Vec<usize> = (0..=ww.saturating_sub(block_size)).step_by(stride).collect();
@@ -669,7 +707,11 @@ pub fn analyze_clone_patches(
                 ) {
                     return None;
                 }
-                let key = compute_block_dct_key(raw, ww, x, y, block_size, basis_ref);
+                let key = if let Some(band) = mid_band_ref {
+                    compute_block_dct_key_normalized(band, ww, x, y, block_size, basis_ref)?
+                } else {
+                    compute_block_dct_key(raw, ww, x, y, block_size, basis_ref)
+                };
                 let (Ok(xu), Ok(yu)) = (u16::try_from(x), u16::try_from(y)) else {
                     return None;
                 };
@@ -696,6 +738,7 @@ pub fn analyze_clone_patches(
     let min_dist_sq = config.min_spatial_distance * config.min_spatial_distance;
     let max_l1 = config.max_feature_l1;
     let max_mad = config.max_pixel_mad;
+    let min_ncc = config.min_ncc.clamp(0.5, 0.999);
 
     // Scan lexicographic neighbors in parallel and verify candidates directly in pixel space.
     let verified_pairs: Vec<VerifiedPair> = (0..descriptors.len())
@@ -725,19 +768,35 @@ pub fn analyze_clone_patches(
                     continue;
                 }
 
-                // Direct pixel-space verification with +/-1px refinement to handle
-                // sub-pixel alignment shifts from downscaling large images.
-                if let Some((rx2, ry2)) = verify_patch_match(
-                    raw,
-                    ww,
-                    wh,
-                    usize::from(a.x),
-                    usize::from(a.y),
-                    usize::from(b.x),
-                    usize::from(b.y),
-                    block_size,
-                    max_mad,
-                ) {
+                // Direct verification with +/-1px refinement to handle sub-pixel shifts from
+                // downscaling large images.
+                let matched_pos = if let Some(band) = mid_band_ref {
+                    verify_patch_match_ncc(
+                        band,
+                        ww,
+                        wh,
+                        usize::from(a.x),
+                        usize::from(a.y),
+                        usize::from(b.x),
+                        usize::from(b.y),
+                        block_size,
+                        min_ncc,
+                    )
+                } else {
+                    verify_patch_match(
+                        raw,
+                        ww,
+                        wh,
+                        usize::from(a.x),
+                        usize::from(a.y),
+                        usize::from(b.x),
+                        usize::from(b.y),
+                        block_size,
+                        max_mad,
+                    )
+                };
+
+                if let Some((rx2, ry2)) = matched_pos {
                     let (p1x, p1y, p2x, p2y, cdx, cdy) = canonicalize_pair(
                         a.x,
                         a.y,
@@ -1373,6 +1432,1081 @@ fn upscale_label_mask(
     out
 }
 
+/// Extracts the illumination-stripped mid-scale band (`w_1 + w_2`) via the À Trous B3-spline DWT.
+///
+/// Discards both the coarse illumination residual (`c_3`) and pixel-level noise (`w_0`), leaving
+/// structural texture that is invariant to additive brightness shifts and linear in contrast.
+fn extract_atrous_mid_band(luma: &GrayImage) -> Vec<f32> {
+    let (w, h) = luma.dimensions();
+    let len = (w as usize).saturating_mul(h as usize);
+    if len == 0 {
+        return Vec::new();
+    }
+    let arr = luma_to_f32_array(luma);
+    let mut w1: Option<Vec<f32>> = None;
+    let mut w2: Option<Vec<f32>> = None;
+    for layer in ATrousTransform::from_luma_array(arr, 3, Kernel::B3SplineKernel) {
+        if let Some(scale) = layer.pixel_scale {
+            let WaveletLayerBuffer::Grayscale { data } = layer.buffer;
+            let flat = array2_into_vec(data);
+            match scale {
+                1 => w1 = Some(flat),
+                2 => w2 = Some(flat),
+                _ => {},
+            }
+        }
+    }
+    match (w1, w2) {
+        (Some(a), Some(b)) => a.par_iter().zip(b.par_iter()).map(|(&x, &y)| x + y).collect(),
+        (Some(a), None) => a,
+        _ => vec![0.0; len],
+    }
+}
+
+/// Computes a brightness- and contrast-invariant 15-AC DCT descriptor from an À Trous mid-scale band.
+///
+/// The `block_size x block_size` patch is box-reduced to `8x8`, zero-meaned, normalized to unit
+/// standard deviation, transformed by the orthonormal 4x4 DCT basis, and quantized with AC
+/// coefficients packed starting at index `0` so lexicographic sorting and `key[0]` early exit
+/// operate on the strongest AC component.
+fn compute_block_dct_key_normalized(
+    band: &[f32],
+    width: usize,
+    x0: usize,
+    y0: usize,
+    block_size: usize,
+    basis: &[[f32; 8]; 4],
+) -> Option<[i16; 16]> {
+    let cell = (block_size / 8).max(1);
+    let inv_cell_area = 1.0_f32 / ((cell.saturating_mul(cell)) as f32);
+
+    let mut patch8 = [[0.0_f32; 8]; 8];
+    let mut sum_all = 0.0_f32;
+    for (by, patch_row) in patch8.iter_mut().enumerate() {
+        let py0 = y0.saturating_add(by.saturating_mul(cell));
+        for (bx, slot) in patch_row.iter_mut().enumerate() {
+            let px0 = x0.saturating_add(bx.saturating_mul(cell));
+            let mut sum = 0.0_f32;
+            for dy in 0..cell {
+                let row_off = py0.saturating_add(dy).saturating_mul(width).saturating_add(px0);
+                if let Some(seg) = band.get(row_off..row_off.saturating_add(cell)) {
+                    for &v in seg {
+                        sum += v;
+                    }
+                }
+            }
+            let avg = sum * inv_cell_area;
+            *slot = avg;
+            sum_all += avg;
+        }
+    }
+
+    let mean = sum_all / 64.0_f32;
+    let mut var_sum = 0.0_f32;
+    for row in &mut patch8 {
+        for v in row.iter_mut() {
+            *v -= mean;
+            var_sum += *v * *v;
+        }
+    }
+    let std_dev = (var_sum / 64.0_f32).sqrt();
+    // Reject patches with negligible mid-scale structure (smooth illumination gradients).
+    if !std_dev.is_finite() || std_dev < 0.75 {
+        return None;
+    }
+    let inv_std = 1.0_f32 / std_dev;
+    for row in &mut patch8 {
+        for v in row.iter_mut() {
+            *v *= inv_std;
+        }
+    }
+
+    let mut tmp = [[0.0_f32; 4]; 8];
+    for (p_row, t_row) in patch8.iter().zip(tmp.iter_mut()) {
+        for (u, t_slot) in t_row.iter_mut().enumerate() {
+            if let Some(b_row) = basis.get(u) {
+                let mut acc = 0.0_f32;
+                for (&val, &coeff) in p_row.iter().zip(b_row.iter()) {
+                    acc += val * coeff;
+                }
+                *t_slot = acc;
+            }
+        }
+    }
+
+    let mut dct4 = [[0.0_f32; 4]; 4];
+    for (v, d_row) in dct4.iter_mut().enumerate() {
+        if let Some(b_row) = basis.get(v) {
+            for (u, d_slot) in d_row.iter_mut().enumerate() {
+                let mut acc = 0.0_f32;
+                for (r, &coeff) in b_row.iter().enumerate() {
+                    if let Some(val) = tmp.get(r).and_then(|tr| tr.get(u)) {
+                        acc += *val * coeff;
+                    }
+                }
+                *d_slot = acc;
+            }
+        }
+    }
+
+    // Pack the 15 AC coefficients starting at index 0 (DC is zero after zero-meaning).
+    let mut key = [0_i16; 16];
+    for (dst_idx, &(v, u)) in ZIGZAG_4X4.iter().skip(1).enumerate() {
+        let coeff = dct4.get(v).and_then(|row| row.get(u)).copied().unwrap_or(0.0);
+        let quant = (coeff * 4.0_f32).round();
+        let val = if quant.is_finite() {
+            quant.clamp(f32::from(i16::MIN), f32::from(i16::MAX)) as i16
+        } else {
+            0
+        };
+        if let Some(slot) = key.get_mut(dst_idx) {
+            *slot = val;
+        }
+    }
+    Some(key)
+}
+
+/// Verifies two candidate patches on the À Trous mid-scale band using Normalized Cross-Correlation
+/// (NCC) with `+/-1px` sub-pixel refinement and quadrant consistency checks.
+#[allow(clippy::too_many_arguments)]
+fn verify_patch_match_ncc(
+    band: &[f32],
+    width: usize,
+    height: usize,
+    x1: usize,
+    y1: usize,
+    x2: usize,
+    y2: usize,
+    block_size: usize,
+    min_ncc: f32,
+) -> Option<(usize, usize)> {
+    if patch_ncc_with_quadrants(band, width, x1, y1, x2, y2, block_size, min_ncc) >= min_ncc {
+        return Some((x2, y2));
+    }
+
+    let max_x = width.saturating_sub(block_size);
+    let max_y = height.saturating_sub(block_size);
+    let mut best_ncc = min_ncc;
+    let mut best_pos = None;
+
+    for oy in -1_isize..=1 {
+        for ox in -1_isize..=1 {
+            if ox == 0 && oy == 0 {
+                continue;
+            }
+            let Some(nx) = x2.checked_add_signed(ox) else {
+                continue;
+            };
+            let Some(ny) = y2.checked_add_signed(oy) else {
+                continue;
+            };
+            if nx > max_x || ny > max_y {
+                continue;
+            }
+            let ncc = patch_ncc_with_quadrants(band, width, x1, y1, nx, ny, block_size, min_ncc);
+            if ncc > best_ncc {
+                best_ncc = ncc;
+                best_pos = Some((nx, ny));
+            }
+        }
+    }
+
+    best_pos
+}
+
+/// Computes whole-patch and per-quadrant Pearson NCC on the mid-scale wavelet band.
+///
+/// Returns `-1.0` if either patch has negligible mid-scale variance or any active quadrant falls
+/// below the quadrant correlation threshold (preventing half-flat horizon mismatches).
+#[allow(clippy::too_many_arguments)]
+fn patch_ncc_with_quadrants(
+    band: &[f32],
+    width: usize,
+    x1: usize,
+    y1: usize,
+    x2: usize,
+    y2: usize,
+    block_size: usize,
+    min_ncc: f32,
+) -> f32 {
+    let n = block_size.saturating_mul(block_size);
+    if n == 0 {
+        return -1.0;
+    }
+    let half = block_size / 2;
+    let quad_n = (half.saturating_mul(half)).max(1) as f64;
+
+    let mut q_sum_a = [0.0_f64; 4];
+    let mut q_sum_b = [0.0_f64; 4];
+    let mut q_sum_aa = [0.0_f64; 4];
+    let mut q_sum_bb = [0.0_f64; 4];
+    let mut q_sum_ab = [0.0_f64; 4];
+
+    for dy in 0..block_size {
+        let off1 = y1.saturating_add(dy).saturating_mul(width).saturating_add(x1);
+        let off2 = y2.saturating_add(dy).saturating_mul(width).saturating_add(x2);
+        let (Some(r1), Some(r2)) = (
+            band.get(off1..off1.saturating_add(block_size)),
+            band.get(off2..off2.saturating_add(block_size)),
+        ) else {
+            return -1.0;
+        };
+        let (Some((r1_l, r1_r)), Some((r2_l, r2_r))) =
+            (r1.split_at_checked(half), r2.split_at_checked(half))
+        else {
+            return -1.0;
+        };
+        let q_row = usize::from(dy >= half).saturating_mul(2);
+
+        for (q_off, (s1, s2)) in [(0usize, (r1_l, r2_l)), (1usize, (r1_r, r2_r))] {
+            let qi = q_row.saturating_add(q_off);
+            let mut sa = 0.0_f64;
+            let mut sb = 0.0_f64;
+            let mut saa = 0.0_f64;
+            let mut sbb = 0.0_f64;
+            let mut sab = 0.0_f64;
+            for (&a, &b) in s1.iter().zip(s2.iter()) {
+                let fa = f64::from(a);
+                let fb = f64::from(b);
+                sa += fa;
+                sb += fb;
+                saa += fa * fa;
+                sbb += fb * fb;
+                sab += fa * fb;
+            }
+            if let (Some(da), Some(db), Some(daa), Some(dbb), Some(dab)) = (
+                q_sum_a.get_mut(qi),
+                q_sum_b.get_mut(qi),
+                q_sum_aa.get_mut(qi),
+                q_sum_bb.get_mut(qi),
+                q_sum_ab.get_mut(qi),
+            ) {
+                *da += sa;
+                *db += sb;
+                *daa += saa;
+                *dbb += sbb;
+                *dab += sab;
+            }
+        }
+    }
+
+    let nf = n as f64;
+    let sum_a: f64 = q_sum_a.iter().sum();
+    let sum_b: f64 = q_sum_b.iter().sum();
+    let sum_aa: f64 = q_sum_aa.iter().sum();
+    let sum_bb: f64 = q_sum_bb.iter().sum();
+    let sum_ab: f64 = q_sum_ab.iter().sum();
+
+    let var_a = (sum_aa - (sum_a * sum_a) / nf).max(0.0);
+    let var_b = (sum_bb - (sum_b * sum_b) / nf).max(0.0);
+    let min_patch_var = 0.64 * nf;
+    if var_a < min_patch_var || var_b < min_patch_var {
+        return -1.0;
+    }
+
+    let cov = sum_ab - (sum_a * sum_b) / nf;
+    let ncc = (cov / (var_a * var_b).sqrt()) as f32;
+    if !ncc.is_finite() || ncc < min_ncc {
+        return -1.0;
+    }
+
+    // Require active quadrants to also correlate strongly so localized mismatches cannot hide.
+    let quad_floor = (min_ncc - 0.18).max(0.65);
+    let min_q_var = 0.20 * (var_a.min(var_b) / 4.0);
+    for qi in 0..4 {
+        let (Some(&sa), Some(&sb), Some(&saa), Some(&sbb), Some(&sab)) = (
+            q_sum_a.get(qi),
+            q_sum_b.get(qi),
+            q_sum_aa.get(qi),
+            q_sum_bb.get(qi),
+            q_sum_ab.get(qi),
+        ) else {
+            return -1.0;
+        };
+        let qva = (saa - (sa * sa) / quad_n).max(0.0);
+        let qvb = (sbb - (sb * sb) / quad_n).max(0.0);
+        if qva > min_q_var && qvb > min_q_var {
+            let qcov = sab - (sa * sb) / quad_n;
+            let qncc = (qcov / (qva * qvb).sqrt()) as f32;
+            if !qncc.is_finite() || qncc < quad_floor {
+                return -1.0;
+            }
+        }
+    }
+
+    ncc
+}
+
+// ============================================================================
+// Multi-Scale Wavelet Noise & Upscaling/Inpainting Inconsistency
+// ============================================================================
+
+/// Output of the shift-invariant À Trous multi-scale noise and upscaling/inpainting detector.
+#[derive(Debug, Clone)]
+pub struct MultiScaleNoiseResult {
+    /// Source image width in pixels.
+    pub width: u32,
+    /// Source image height in pixels.
+    pub height: u32,
+    /// Signed normalized anomaly map (`width * height` samples in `[-1.0, 1.0]`).
+    /// Negative values indicate smoothed, upscaled, or AI-inpainted regions (dropped `w_0` energy or
+    /// shifted `sigma(w_0)/sigma(w_1)` ratio); positive values indicate sharpened or HF-noisy
+    /// regions.
+    pub signed_map: Vec<f32>,
+    /// Global baseline median noise standard deviation at finest À Trous scale `w_0`.
+    pub global_median_s0: f32,
+    /// Global baseline median noise standard deviation at mid-fine À Trous scale `w_1`.
+    pub global_median_s1: f32,
+    /// Global baseline scale ratio `global_median_s0 / global_median_s1`.
+    pub global_scale_ratio: f32,
+    /// Maximum absolute robust anomaly z-score observed across unmasked tiles.
+    pub max_anomaly_sigma: f32,
+    /// Total number of sliding windows evaluated.
+    pub total_blocks: usize,
+    /// Number of windows excluded by saturation masking.
+    pub masked_blocks: usize,
+}
+
+/// Runs shift-invariant À Trous multi-scale noise & upscaling/inpainting inconsistency analysis.
+///
+/// Decomposes full-resolution luma into À Trous B3-spline layers `w_0`, `w_1`, and `w_2`, then
+/// evaluates per-window robust MAD noise floors and the scale ratio `sigma(w_0) / sigma(w_1)`
+/// across saturation-masked sliding windows.
+#[must_use]
+pub fn analyze_wavelet_multiscale(
+    luma: &GrayImage,
+    block_size: usize,
+    stride: usize,
+    max_clipped_fraction: f32,
+) -> MultiScaleNoiseResult {
+    let (w, h) = luma.dimensions();
+    let wi = w as usize;
+    let hi = h as usize;
+    let len = wi.saturating_mul(hi);
+
+    if block_size == 0 || wi < block_size || hi < block_size || len == 0 {
+        return MultiScaleNoiseResult {
+            width: w,
+            height: h,
+            signed_map: vec![0.0; len],
+            global_median_s0: 0.0,
+            global_median_s1: 0.0,
+            global_scale_ratio: 0.0,
+            max_anomaly_sigma: 0.0,
+            total_blocks: 0,
+            masked_blocks: 0,
+        };
+    }
+
+    let arr = luma_to_f32_array(luma);
+    let mut w0_opt: Option<Vec<f32>> = None;
+    let mut w1_opt: Option<Vec<f32>> = None;
+    for layer in ATrousTransform::from_luma_array(arr, 2, Kernel::B3SplineKernel) {
+        if let Some(scale) = layer.pixel_scale {
+            let WaveletLayerBuffer::Grayscale { data } = layer.buffer;
+            let flat = array2_into_vec(data);
+            match scale {
+                0 => w0_opt = Some(flat),
+                1 => w1_opt = Some(flat),
+                _ => {},
+            }
+        }
+    }
+
+    let (Some(w0), Some(w1)) = (w0_opt, w1_opt) else {
+        return MultiScaleNoiseResult {
+            width: w,
+            height: h,
+            signed_map: vec![0.0; len],
+            global_median_s0: 0.0,
+            global_median_s1: 0.0,
+            global_scale_ratio: 0.0,
+            max_anomaly_sigma: 0.0,
+            total_blocks: 0,
+            masked_blocks: 0,
+        };
+    };
+
+    let eff_stride = stride.clamp(1, block_size);
+    let win_h = (hi.saturating_sub(block_size)) / eff_stride + 1;
+    let win_w = (wi.saturating_sub(block_size)) / eff_stride + 1;
+    let total_blocks = win_h.saturating_mul(win_w);
+
+    let clipped_sat = build_clipped_integral(luma);
+    let sat_w = wi.saturating_add(1);
+    let window_pixels = block_size.saturating_mul(block_size) as f32;
+    let max_clipped_limit = max_clipped_fraction.clamp(0.0, 1.0);
+
+    const NOISE_EPS: f32 = 0.25;
+
+    #[derive(Clone, Copy)]
+    struct MultiScaleWindowSample {
+        s0: f32,
+        s1: f32,
+        log_s0: f32,
+        log_ratio: f32,
+    }
+
+    // Evaluate per-window (s0, s1, log_s0, log_ratio) in parallel.
+    let window_rows: Vec<Vec<Option<MultiScaleWindowSample>>> = (0..win_h)
+        .into_par_iter()
+        .map_init(
+            || {
+                (
+                    Vec::with_capacity(block_size.saturating_mul(block_size)),
+                    Vec::with_capacity(block_size.saturating_mul(block_size)),
+                )
+            },
+            |(buf0, buf1), wy| {
+                let mut row_out = Vec::with_capacity(win_w);
+                let y0 = wy.saturating_mul(eff_stride);
+                let y1 = y0.saturating_add(block_size);
+
+                for wx in 0..win_w {
+                    let x0 = wx.saturating_mul(eff_stride);
+                    let x1 = x0.saturating_add(block_size);
+                    let clipped = query_integral_u32(&clipped_sat, sat_w, x0, y0, x1, y1);
+                    if (clipped as f32) / window_pixels > max_clipped_limit {
+                        row_out.push(None);
+                        continue;
+                    }
+
+                    buf0.clear();
+                    buf1.clear();
+                    collect_slice_window(&w0, wi, y0, x0, block_size, buf0);
+                    collect_slice_window(&w1, wi, y0, x0, block_size, buf1);
+
+                    let s0 = mad_sigma(buf0);
+                    let s1 = mad_sigma(buf1);
+                    let log_s0 = (s0 + NOISE_EPS).ln();
+                    let log_ratio = ((s0 + NOISE_EPS) / (s1 + NOISE_EPS)).ln();
+                    row_out.push(Some(MultiScaleWindowSample { s0, s1, log_s0, log_ratio }));
+                }
+                row_out
+            },
+        )
+        .collect();
+
+    let mut all_s0 = Vec::with_capacity(total_blocks);
+    let mut all_s1 = Vec::with_capacity(total_blocks);
+    let mut all_log_s0 = Vec::with_capacity(total_blocks);
+    let mut all_log_ratio = Vec::with_capacity(total_blocks);
+    let mut masked_blocks = 0usize;
+
+    for row in &window_rows {
+        for &entry in row {
+            if let Some(sample) = entry {
+                all_s0.push(sample.s0);
+                all_s1.push(sample.s1);
+                all_log_s0.push(sample.log_s0);
+                all_log_ratio.push(sample.log_ratio);
+            } else {
+                masked_blocks = masked_blocks.saturating_add(1);
+            }
+        }
+    }
+
+    if all_s0.is_empty() {
+        return MultiScaleNoiseResult {
+            width: w,
+            height: h,
+            signed_map: vec![0.0; len],
+            global_median_s0: 0.0,
+            global_median_s1: 0.0,
+            global_scale_ratio: 0.0,
+            max_anomaly_sigma: 0.0,
+            total_blocks,
+            masked_blocks,
+        };
+    }
+
+    let global_median_s0 = median_in_place(&mut all_s0);
+    let global_median_s1 = median_in_place(&mut all_s1);
+    let global_scale_ratio = global_median_s0 / global_median_s1.max(0.05);
+
+    let med_log_s0 = median_in_place(&mut all_log_s0);
+    let med_log_ratio = median_in_place(&mut all_log_ratio);
+
+    let mut dev_log_s0: Vec<f32> = all_log_s0.iter().map(|&v| v - med_log_s0).collect();
+    let mut dev_log_ratio: Vec<f32> = all_log_ratio.iter().map(|&v| v - med_log_ratio).collect();
+    let scale_log_s0 = mad_sigma(&mut dev_log_s0).max(0.15);
+    let scale_log_ratio = mad_sigma(&mut dev_log_ratio).max(0.15);
+
+    // Accumulate signed z-scores onto a stride-resolution tile grid.
+    let tiles_per_block = block_size.div_ceil(eff_stride);
+    let tile_h = win_h.saturating_add(tiles_per_block).saturating_sub(1);
+    let tile_w = win_w.saturating_add(tiles_per_block).saturating_sub(1);
+    let tile_count = tile_h.saturating_mul(tile_w);
+
+    let mut score_sum = vec![0.0_f32; tile_count];
+    let mut score_cnt = vec![0_u32; tile_count];
+
+    for (wy, row) in window_rows.iter().enumerate() {
+        for (wx, &entry) in row.iter().enumerate() {
+            let Some(sample) = entry else {
+                continue;
+            };
+            let z_s0 = (sample.log_s0 - med_log_s0) / scale_log_s0;
+            let z_ratio = (sample.log_ratio - med_log_ratio) / scale_log_ratio;
+            let signed_z = 0.55 * z_s0 + 0.45 * z_ratio;
+
+            let ty_end = wy.saturating_add(tiles_per_block).min(tile_h);
+            let tx_end = wx.saturating_add(tiles_per_block).min(tile_w);
+            for ty in wy..ty_end {
+                let row_base = ty.saturating_mul(tile_w);
+                for tx in wx..tx_end {
+                    let idx = row_base.saturating_add(tx);
+                    if let (Some(sum_slot), Some(cnt_slot)) =
+                        (score_sum.get_mut(idx), score_cnt.get_mut(idx))
+                    {
+                        *sum_slot += signed_z;
+                        *cnt_slot = cnt_slot.saturating_add(1);
+                    }
+                }
+            }
+        }
+    }
+
+    let mut tile_scores = Vec::with_capacity(tile_count);
+    let mut max_anomaly_sigma = 0.0_f32;
+    for (&sum, &cnt) in score_sum.iter().zip(score_cnt.iter()) {
+        let avg = if cnt > 0 { sum / (cnt as f32) } else { 0.0 };
+        let abs_v = avg.abs();
+        if abs_v > max_anomaly_sigma {
+            max_anomaly_sigma = abs_v;
+        }
+        tile_scores.push(avg);
+    }
+
+    // Floor normalization at 2.5 sigma so uniform authentic images stay calm and unhighlighted.
+    let norm_denom = max_anomaly_sigma.max(2.5);
+    let signed_map =
+        upscale_signed_grid(&tile_scores, tile_w, tile_h, norm_denom, eff_stride, w, h);
+
+    MultiScaleNoiseResult {
+        width: w,
+        height: h,
+        signed_map,
+        global_median_s0,
+        global_median_s1,
+        global_scale_ratio,
+        max_anomaly_sigma,
+        total_blocks,
+        masked_blocks,
+    }
+}
+
+// ============================================================================
+// Pre-Filtered Residual Spectrum & Local Periodicity Forensics
+// ============================================================================
+
+/// Output of the À Trous `w_0` pre-filtered 2D DCT-II residual spectrum & periodicity detector.
+#[derive(Debug, Clone)]
+pub struct ResidualSpectrumResult {
+    /// Spatial local-periodicity anomaly heatmap upscaled to source image dimensions (`0..=255`).
+    pub heatmap: GrayImage,
+    /// Welch-averaged global 2D log-magnitude DCT-II spectrum of the `w_0` residual (e.g. `128x128`).
+    pub spectrum_map: GrayImage,
+    /// Global AC peak-to-median power ratio in the 2D residual spectrum (high = strong periodicity).
+    pub peak_ratio: f32,
+    /// Mean power along 8-pixel JPEG grid harmonic lines relative to median AC power.
+    pub grid_score: f32,
+    /// Maximum local periodicity anomaly z-score across unmasked spatial tiles.
+    pub max_deviation: f32,
+    /// Total spatial sliding windows evaluated.
+    pub total_blocks: usize,
+    /// Number of spatial windows excluded by saturation masking.
+    pub masked_blocks: usize,
+}
+
+/// Strips low-frequency scene content with À Trous `w_0`, computes a global Welch-averaged 2D
+/// DCT-II residual spectrum via `rustdct`, and maps local periodicity anomalies spatially.
+#[must_use]
+pub fn analyze_residual_spectrum(
+    luma: &GrayImage,
+    block_size: usize,
+    stride: usize,
+    max_clipped_fraction: f32,
+) -> ResidualSpectrumResult {
+    let (w, h) = luma.dimensions();
+    let wi = w as usize;
+    let hi = h as usize;
+    let block = block_size.max(16);
+
+    if wi < block || hi < block || wi == 0 || hi == 0 {
+        return ResidualSpectrumResult {
+            heatmap: GrayImage::from_pixel(w, h, Luma([0])),
+            spectrum_map: GrayImage::from_pixel(32, 32, Luma([0])),
+            peak_ratio: 1.0,
+            grid_score: 1.0,
+            max_deviation: 0.0,
+            total_blocks: 0,
+            masked_blocks: 0,
+        };
+    }
+
+    // 1. Pre-filter low-frequency scene content using level-0 À Trous B3-spline detail layer w_0.
+    let arr = luma_to_f32_array(luma);
+    let w0 = ATrousTransform::from_luma_array(arr, 1, Kernel::B3SplineKernel)
+        .next()
+        .map(|layer| {
+            let WaveletLayerBuffer::Grayscale { data } = layer.buffer;
+            array2_into_vec(data)
+        })
+        .unwrap_or_default();
+
+    if w0.len() < wi.saturating_mul(hi) {
+        return ResidualSpectrumResult {
+            heatmap: GrayImage::from_pixel(w, h, Luma([0])),
+            spectrum_map: GrayImage::from_pixel(32, 32, Luma([0])),
+            peak_ratio: 1.0,
+            grid_score: 1.0,
+            max_deviation: 0.0,
+            total_blocks: 0,
+            masked_blocks: 0,
+        };
+    }
+
+    let clipped_sat = build_clipped_integral(luma);
+    let sat_w = wi.saturating_add(1);
+    let max_clipped_limit = max_clipped_fraction.clamp(0.0, 1.0);
+
+    // 2. Global Welch-averaged 2D DCT-II spectrum of w_0 (compact corner inset + global metrics).
+    let (spectrum_map, peak_ratio, grid_score) =
+        compute_global_residual_spectrum(&w0, wi, hi, &clipped_sat, sat_w, max_clipped_limit);
+
+    // 3. Spatial local-periodicity heatmap via sliding Hann-windowed 2D DCT-II over w_0.
+    // Auto-scale stride slightly on very large images so window count stays responsive.
+    let auto_min_stride = ((wi.max(hi) / 256).saturating_mul(8)).min(block);
+    let eff_stride = stride.max(auto_min_stride).clamp(1, block);
+    let win_h = (hi.saturating_sub(block)) / eff_stride + 1;
+    let win_w = (wi.saturating_sub(block)) / eff_stride + 1;
+    let total_blocks = win_h.saturating_mul(win_w);
+    let window_pixels = block.saturating_mul(block) as f32;
+
+    let hann = hann_window_1d(block);
+    let mut planner = DctPlanner::<f32>::new();
+    let dct = planner.plan_dct2(block);
+    let grid_bins = jpeg_grid_dct_bins(block);
+
+    let window_rows: Vec<Vec<Option<f32>>> = (0..win_h)
+        .into_par_iter()
+        .map_init(
+            || {
+                (
+                    vec![0.0_f32; block.saturating_mul(block)],
+                    vec![0.0_f32; block],
+                    Vec::with_capacity(block.saturating_mul(block)),
+                )
+            },
+            |(tile, col_buf, ac_buf), wy| {
+                let mut row_out = Vec::with_capacity(win_w);
+                let y0 = wy.saturating_mul(eff_stride);
+                let y1 = y0.saturating_add(block);
+
+                for wx in 0..win_w {
+                    let x0 = wx.saturating_mul(eff_stride);
+                    let x1 = x0.saturating_add(block);
+                    let clipped = query_integral_u32(&clipped_sat, sat_w, x0, y0, x1, y1);
+                    if (clipped as f32) / window_pixels > max_clipped_limit {
+                        row_out.push(None);
+                        continue;
+                    }
+
+                    fill_windowed_tile(&w0, wi, x0, y0, block, &hann, tile);
+                    dct2_2d_in_place(tile, block, &*dct, col_buf);
+                    let score = local_periodicity_score(tile, block, &grid_bins, ac_buf);
+                    row_out.push(Some(score));
+                }
+                row_out
+            },
+        )
+        .collect();
+
+    let mut valid_scores = Vec::with_capacity(total_blocks);
+    let mut masked_blocks = 0usize;
+    for row in &window_rows {
+        for &entry in row {
+            if let Some(score) = entry {
+                valid_scores.push(score);
+            } else {
+                masked_blocks = masked_blocks.saturating_add(1);
+            }
+        }
+    }
+
+    if valid_scores.is_empty() {
+        return ResidualSpectrumResult {
+            heatmap: GrayImage::from_pixel(w, h, Luma([0])),
+            spectrum_map,
+            peak_ratio,
+            grid_score,
+            max_deviation: 0.0,
+            total_blocks,
+            masked_blocks,
+        };
+    }
+
+    let global_median = median_in_place(&mut valid_scores);
+    let mut centered: Vec<f32> = valid_scores.iter().map(|&v| v - global_median).collect();
+    let robust_scale = mad_sigma(&mut centered).max(0.25);
+
+    let tiles_per_block = block.div_ceil(eff_stride);
+    let tile_h = win_h.saturating_add(tiles_per_block).saturating_sub(1);
+    let tile_w = win_w.saturating_add(tiles_per_block).saturating_sub(1);
+    let tile_count = tile_h.saturating_mul(tile_w);
+
+    let mut dev_sum = vec![0.0_f32; tile_count];
+    let mut dev_cnt = vec![0_u32; tile_count];
+
+    for (wy, row) in window_rows.iter().enumerate() {
+        for (wx, &entry) in row.iter().enumerate() {
+            let Some(score) = entry else {
+                continue;
+            };
+            let dev = (score - global_median).abs() / robust_scale;
+            let ty_end = wy.saturating_add(tiles_per_block).min(tile_h);
+            let tx_end = wx.saturating_add(tiles_per_block).min(tile_w);
+            for ty in wy..ty_end {
+                let row_base = ty.saturating_mul(tile_w);
+                for tx in wx..tx_end {
+                    let idx = row_base.saturating_add(tx);
+                    if let (Some(sum_slot), Some(cnt_slot)) =
+                        (dev_sum.get_mut(idx), dev_cnt.get_mut(idx))
+                    {
+                        *sum_slot += dev;
+                        *cnt_slot = cnt_slot.saturating_add(1);
+                    }
+                }
+            }
+        }
+    }
+
+    let mut tile_devs = Vec::with_capacity(tile_count);
+    let mut max_deviation = 0.0_f32;
+    for (&sum, &cnt) in dev_sum.iter().zip(dev_cnt.iter()) {
+        let avg = if cnt > 0 { sum / (cnt as f32) } else { 0.0 };
+        if avg > max_deviation {
+            max_deviation = avg;
+        }
+        tile_devs.push(avg);
+    }
+
+    let norm_denom = max_deviation.max(2.5);
+    let heatmap = upscale_deviation_grid(&tile_devs, tile_w, tile_h, norm_denom, eff_stride, w, h);
+
+    ResidualSpectrumResult {
+        heatmap,
+        spectrum_map,
+        peak_ratio,
+        grid_score,
+        max_deviation,
+        total_blocks,
+        masked_blocks,
+    }
+}
+
+/// Computes the global Welch-averaged 2D DCT-II log-magnitude spectrum of `w_0` plus peak/grid scores.
+fn compute_global_residual_spectrum(
+    w0: &[f32],
+    width: usize,
+    height: usize,
+    clipped_sat: &[u32],
+    sat_w: usize,
+    max_clipped_limit: f32,
+) -> (GrayImage, f32, f32) {
+    let tile_n = if width >= 128 && height >= 128 {
+        128usize
+    } else if width >= 64 && height >= 64 {
+        64usize
+    } else {
+        32usize
+    };
+
+    if width < tile_n || height < tile_n {
+        return (GrayImage::from_pixel(tile_n as u32, tile_n as u32, Luma([0])), 1.0, 1.0);
+    }
+
+    // Sample up to an 8x8 evenly distributed grid of tiles (max 64 tiles) for Welch averaging.
+    let nx = (width / tile_n).clamp(1, 8);
+    let ny = (height / tile_n).clamp(1, 8);
+    let step_x = if nx > 1 { (width - tile_n) / (nx - 1) } else { 0 };
+    let step_y = if ny > 1 { (height - tile_n) / (ny - 1) } else { 0 };
+    let tile_pixels = tile_n.saturating_mul(tile_n) as f32;
+
+    let mut all_coords = Vec::with_capacity(nx.saturating_mul(ny));
+    let mut unmasked_coords = Vec::with_capacity(nx.saturating_mul(ny));
+    for iy in 0..ny {
+        let y0 = iy.saturating_mul(step_y);
+        for ix in 0..nx {
+            let x0 = ix.saturating_mul(step_x);
+            all_coords.push((x0, y0));
+            let clipped = query_integral_u32(
+                clipped_sat,
+                sat_w,
+                x0,
+                y0,
+                x0.saturating_add(tile_n),
+                y0.saturating_add(tile_n),
+            );
+            if (clipped as f32) / tile_pixels <= max_clipped_limit {
+                unmasked_coords.push((x0, y0));
+            }
+        }
+    }
+    let coords = if unmasked_coords.is_empty() { all_coords } else { unmasked_coords };
+
+    let hann = hann_window_1d(tile_n);
+    let mut planner = DctPlanner::<f32>::new();
+    let dct = planner.plan_dct2(tile_n);
+    let tile_len = tile_n.saturating_mul(tile_n);
+
+    let tile_powers: Vec<Vec<f32>> = coords
+        .par_iter()
+        .map_init(
+            || (vec![0.0_f32; tile_len], vec![0.0_f32; tile_n]),
+            |(tile, col_buf), &(x0, y0)| {
+                fill_windowed_tile(w0, width, x0, y0, tile_n, &hann, tile);
+                dct2_2d_in_place(tile, tile_n, &*dct, col_buf);
+                tile.iter().map(|&v| v * v).collect()
+            },
+        )
+        .collect();
+
+    let mut avg_power = vec![0.0_f32; tile_len];
+    let inv_tiles = 1.0_f32 / (tile_powers.len().max(1) as f32);
+    for tp in &tile_powers {
+        for (dst, &val) in avg_power.iter_mut().zip(tp.iter()) {
+            *dst += val * inv_tiles;
+        }
+    }
+
+    // Evaluate global AC peak-to-median ratio and 8x8 JPEG harmonic grid score.
+    let low_cut = (tile_n / 16).max(2);
+    let grid_bins = jpeg_grid_dct_bins(tile_n);
+    let mut ac_values = Vec::with_capacity(tile_len);
+    let mut max_ac = 0.0_f32;
+    let mut grid_sum = 0.0_f64;
+    let mut grid_cnt = 0usize;
+
+    for v in 0..tile_n {
+        let row_base = v.saturating_mul(tile_n);
+        let v_on_grid = is_near_grid_bin(v, &grid_bins);
+        for u in 0..tile_n {
+            if u < low_cut && v < low_cut {
+                continue;
+            }
+            let p = avg_power.get(row_base.saturating_add(u)).copied().unwrap_or(0.0);
+            ac_values.push(p);
+            if p > max_ac {
+                max_ac = p;
+            }
+            if v_on_grid || is_near_grid_bin(u, &grid_bins) {
+                grid_sum += f64::from(p);
+                grid_cnt = grid_cnt.saturating_add(1);
+            }
+        }
+    }
+
+    let median_ac = median_in_place(&mut ac_values).max(1e-6);
+    let peak_ratio = (max_ac / median_ac).max(1.0);
+    let grid_mean = if grid_cnt > 0 { (grid_sum / (grid_cnt as f64)) as f32 } else { median_ac };
+    let grid_score = (grid_mean / median_ac).max(1.0);
+
+    // Render normalized log-magnitude spectrum image.
+    let log_power: Vec<f32> = avg_power.iter().map(|&p| (p / median_ac).max(0.0).ln_1p()).collect();
+    let max_log = log_power.iter().copied().fold(0.0_f32, f32::max);
+    let norm = if max_log > DEVIATION_EPSILON { 255.0_f32 / max_log } else { 0.0_f32 };
+
+    let mut raw = Vec::with_capacity(tile_len);
+    for &lp in &log_power {
+        raw.push((lp * norm).round().clamp(0.0, 255.0) as u8);
+    }
+    let spectrum_map = GrayImage::from_raw(tile_n as u32, tile_n as u32, raw)
+        .unwrap_or_else(|| GrayImage::from_pixel(tile_n as u32, tile_n as u32, Luma([0])));
+
+    (spectrum_map, peak_ratio, grid_score)
+}
+
+#[inline]
+fn luma_to_f32_array(luma: &GrayImage) -> Array2<f32> {
+    let (w, h) = luma.dimensions();
+    let data: Vec<f32> = luma.as_raw().iter().map(|&p| f32::from(p)).collect();
+    Array2::from_shape_vec((h as usize, w as usize), data)
+        .unwrap_or_else(|_| Array2::zeros((h as usize, w as usize)))
+}
+
+#[inline]
+fn array2_into_vec(data: Array2<f32>) -> Vec<f32> {
+    if data.is_standard_layout() {
+        data.into_raw_vec_and_offset().0
+    } else {
+        data.iter().copied().collect()
+    }
+}
+
+#[inline]
+fn collect_slice_window(
+    buf: &[f32],
+    width: usize,
+    y0: usize,
+    x0: usize,
+    block_size: usize,
+    out: &mut Vec<f32>,
+) {
+    for dy in 0..block_size {
+        let start = y0.saturating_add(dy).saturating_mul(width).saturating_add(x0);
+        if let Some(row) = buf.get(start..start.saturating_add(block_size)) {
+            out.extend_from_slice(row);
+        }
+    }
+}
+
+/// Normalizes a signed deviation grid into `[-1.0, 1.0]` and upscales each grid cell to
+/// `cell_px x cell_px` source pixels.
+fn upscale_signed_grid(
+    grid: &[f32],
+    grid_w: usize,
+    grid_h: usize,
+    norm_denom: f32,
+    cell_px: usize,
+    dst_w: u32,
+    dst_h: u32,
+) -> Vec<f32> {
+    let w = dst_w as usize;
+    let h = dst_h as usize;
+    let len = w.saturating_mul(h);
+    if len == 0 || grid_w == 0 || grid_h == 0 || norm_denom <= DEVIATION_EPSILON {
+        return vec![0.0; len];
+    }
+
+    let step = cell_px.max(1);
+    let inv_denom = 1.0_f32 / norm_denom;
+    let mut out = vec![0.0_f32; len];
+
+    out.par_chunks_exact_mut(w).enumerate().for_each(|(y, row)| {
+        let gy = (y / step).min(grid_h.saturating_sub(1));
+        let grid_row_base = gy.saturating_mul(grid_w);
+        for (x, slot) in row.iter_mut().enumerate() {
+            let gx = (x / step).min(grid_w.saturating_sub(1));
+            let val = grid.get(grid_row_base.saturating_add(gx)).copied().unwrap_or(0.0);
+            *slot = (val * inv_denom).clamp(-1.0, 1.0);
+        }
+    });
+    out
+}
+
+fn hann_window_1d(n: usize) -> Vec<f32> {
+    if n <= 1 {
+        return vec![1.0; n];
+    }
+    let denom = (n - 1) as f32;
+    (0..n)
+        .map(|i| 0.5_f32 * (1.0_f32 - (2.0_f32 * std::f32::consts::PI * (i as f32) / denom).cos()))
+        .collect()
+}
+
+/// DCT-II indices corresponding to 8-pixel periodic harmonics (`lambda = 8, 4, 8/3`, i.e., `u = k * N / 4`).
+fn jpeg_grid_dct_bins(n: usize) -> [usize; 3] {
+    [n / 4, n / 2, (3 * n) / 4]
+}
+
+#[inline]
+fn is_near_grid_bin(idx: usize, grid_bins: &[usize; 3]) -> bool {
+    grid_bins.iter().any(|&b| idx.abs_diff(b) <= 1)
+}
+
+fn fill_windowed_tile(
+    src: &[f32],
+    width: usize,
+    x0: usize,
+    y0: usize,
+    n: usize,
+    hann: &[f32],
+    dst: &mut [f32],
+) {
+    for dy in 0..n {
+        let wy = hann.get(dy).copied().unwrap_or(1.0);
+        let src_start = y0.saturating_add(dy).saturating_mul(width).saturating_add(x0);
+        let dst_start = dy.saturating_mul(n);
+        if let (Some(in_row), Some(out_row)) = (
+            src.get(src_start..src_start.saturating_add(n)),
+            dst.get_mut(dst_start..dst_start.saturating_add(n)),
+        ) {
+            for ((out, &val), &wx) in out_row.iter_mut().zip(in_row.iter()).zip(hann.iter()) {
+                *out = val * wy * wx;
+            }
+        }
+    }
+}
+
+/// Runs a separable 2D DCT-II in place on an `n x n` row-major buffer using `rustdct`.
+fn dct2_2d_in_place(
+    buf: &mut [f32],
+    n: usize,
+    dct: &dyn rustdct::TransformType2And3<f32>,
+    col: &mut [f32],
+) {
+    if n == 0 || buf.len() < n.saturating_mul(n) || col.len() < n {
+        return;
+    }
+    for row in buf.chunks_exact_mut(n) {
+        dct.process_dct2(row);
+    }
+    for x in 0..n {
+        for (y, slot) in col.iter_mut().take(n).enumerate() {
+            *slot = buf.get(y.saturating_mul(n).saturating_add(x)).copied().unwrap_or(0.0);
+        }
+        if let Some(col_slice) = col.get_mut(..n) {
+            dct.process_dct2(col_slice);
+        }
+        for (y, &val) in col.iter().take(n).enumerate() {
+            if let Some(slot) = buf.get_mut(y.saturating_mul(n).saturating_add(x)) {
+                *slot = val;
+            }
+        }
+    }
+}
+
+/// Computes a scalar local-periodicity signature from one `n x n` 2D DCT-II tile.
+fn local_periodicity_score(
+    dct_tile: &[f32],
+    n: usize,
+    grid_bins: &[usize; 3],
+    ac_buf: &mut Vec<f32>,
+) -> f32 {
+    ac_buf.clear();
+    let mut max_ac = 0.0_f32;
+    let mut grid_sum = 0.0_f64;
+    let mut grid_cnt = 0usize;
+
+    for v in 0..n {
+        let row_base = v.saturating_mul(n);
+        let v_on_grid = is_near_grid_bin(v, grid_bins);
+        for u in 0..n {
+            if u < 4 && v < 4 {
+                continue;
+            }
+            let val = dct_tile.get(row_base.saturating_add(u)).copied().unwrap_or(0.0);
+            let p = val * val;
+            ac_buf.push(p);
+            if p > max_ac {
+                max_ac = p;
+            }
+            if v_on_grid || is_near_grid_bin(u, grid_bins) {
+                grid_sum += f64::from(p);
+                grid_cnt = grid_cnt.saturating_add(1);
+            }
+        }
+    }
+
+    let median_ac = median_in_place(ac_buf).max(1e-6);
+    let peak_log = (max_ac / median_ac).max(1.0).ln();
+    let grid_mean = if grid_cnt > 0 { (grid_sum / (grid_cnt as f64)) as f32 } else { median_ac };
+    let grid_log = (grid_mean / median_ac).max(1.0).ln();
+    0.55 * peak_log + 0.45 * grid_log
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1628,6 +2762,276 @@ mod tests {
             "flat/gradient/horizon image should have 0 clone clusters"
         );
         assert_eq!(res.textured_blocks, 0);
+        assert_eq!(res.affected_ratio, 0.0);
+    }
+
+    #[test]
+    fn multiscale_detects_upscaled_patch_as_negative_and_noisy_patch_as_positive() {
+        // Arrange: 256x256 noisy image (amp 14) with:
+        // - Top-left 64x64 patch [16..80)x[16..80): 2x upscaled noise (smoothed w_0, intact w_1)
+        // - Bottom-right 64x64 patch [160..224)x[160..224): excess high-frequency noise (amp 36)
+        let mut img = make_noisy_image(256, 256, 128, 14, 0xA1B2_C3D4);
+        let coarse = make_noisy_image(32, 32, 128, 22, 0x5566_7788);
+        for dy in 0..64u32 {
+            for dx in 0..64u32 {
+                let p = coarse.get_pixel(dx / 2, dy / 2)[0];
+                img.put_pixel(16 + dx, 16 + dy, Luma([p]));
+            }
+        }
+        let mut hi_rng = XorShift32(0x99AA_BBCC);
+        for dy in 0..64u32 {
+            for dx in 0..64u32 {
+                let v = (128 + hi_rng.signed_noise(36)).clamp(0, 255) as u8;
+                img.put_pixel(160 + dx, 160 + dy, Luma([v]));
+            }
+        }
+
+        // Act
+        let res = analyze_wavelet_multiscale(
+            &img,
+            DEFAULT_MULTISCALE_BLOCK_SIZE,
+            DEFAULT_MULTISCALE_STRIDE,
+            DEFAULT_MAX_CLIPPED_FRACTION,
+        );
+
+        let region_mean = |x0: u32, y0: u32, x1: u32, y1: u32| -> f32 {
+            let mut sum = 0.0_f32;
+            let mut cnt = 0usize;
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    let idx = (y * 256 + x) as usize;
+                    sum += res.signed_map.get(idx).copied().unwrap_or(0.0);
+                    cnt += 1;
+                }
+            }
+            if cnt > 0 { sum / cnt as f32 } else { 0.0 }
+        };
+
+        let upscaled_mean = region_mean(24, 24, 72, 72);
+        let noisy_mean = region_mean(168, 168, 216, 216);
+        let bg_mean = region_mean(168, 24, 232, 88);
+
+        // Assert
+        assert!(
+            upscaled_mean < -0.35,
+            "expected upscaled/smoothed splice to score strongly negative, got {upscaled_mean:.3}"
+        );
+        assert!(
+            noisy_mean > 0.35,
+            "expected excess HF noise splice to score strongly positive, got {noisy_mean:.3}"
+        );
+        assert!(bg_mean.abs() < 0.25, "expected authentic background near 0, got {bg_mean:.3}");
+        assert!(res.global_median_s0 > 0.0);
+        assert!(res.global_scale_ratio > 0.0);
+    }
+
+    #[test]
+    fn multiscale_masks_clipped_sky_while_highlighting_smoothed_splice() {
+        // Arrange: top 80 rows pure clipped white sky (255), bottom rows noisy with a smoothed splice
+        let mut img = make_noisy_image(256, 256, 120, 14, 0x3344_5566);
+        for y in 0..80 {
+            for x in 0..256 {
+                img.put_pixel(x, y, Luma([255]));
+            }
+        }
+        for y in 140..204 {
+            for x in 96..160 {
+                img.put_pixel(x, y, Luma([120]));
+            }
+        }
+
+        // Act
+        let res = analyze_wavelet_multiscale(
+            &img,
+            DEFAULT_MULTISCALE_BLOCK_SIZE,
+            DEFAULT_MULTISCALE_STRIDE,
+            DEFAULT_MAX_CLIPPED_FRACTION,
+        );
+
+        let mut sky_abs_sum = 0.0_f32;
+        let mut sky_cnt = 0usize;
+        for y in 0..48 {
+            for x in 0..256 {
+                sky_abs_sum +=
+                    res.signed_map.get((y * 256 + x) as usize).copied().unwrap_or(0.0).abs();
+                sky_cnt += 1;
+            }
+        }
+        let sky_mean_abs = sky_abs_sum / sky_cnt as f32;
+
+        let mut splice_sum = 0.0_f32;
+        let mut splice_cnt = 0usize;
+        for y in 152..192 {
+            for x in 108..148 {
+                splice_sum += res.signed_map.get((y * 256 + x) as usize).copied().unwrap_or(0.0);
+                splice_cnt += 1;
+            }
+        }
+        let splice_mean = splice_sum / splice_cnt as f32;
+
+        // Assert
+        assert!(res.masked_blocks > 0, "expected clipped sky blocks to be masked");
+        assert!(
+            sky_mean_abs < 0.05,
+            "expected clipped sky to stay unhighlighted, got {sky_mean_abs:.3}"
+        );
+        assert!(
+            splice_mean < -0.45,
+            "expected smoothed splice to score strongly negative, got {splice_mean:.3}"
+        );
+    }
+
+    #[test]
+    fn residual_spectrum_detects_8x8_periodic_grid_and_localized_periodic_splice() {
+        // Arrange A: smooth gradient + noise vs. same image with an 8x8 periodic grid overlay.
+        let base_grad = GrayImage::from_fn(256, 256, |x, y| {
+            let grad = ((x + y) / 4).min(120) as i32 + 60;
+            Luma([grad.clamp(0, 255) as u8])
+        });
+        let mut rng_a = XorShift32(0x1357_2468);
+        let clean = GrayImage::from_fn(256, 256, |x, y| {
+            let b = i32::from(base_grad.get_pixel(x, y)[0]);
+            Luma([(b + rng_a.signed_noise(5)).clamp(0, 255) as u8])
+        });
+        let mut gridded = clean.clone();
+        for y in 0..256u32 {
+            for x in 0..256u32 {
+                if x % 8 == 0 || y % 8 == 0 {
+                    let b = i32::from(gridded.get_pixel(x, y)[0]);
+                    gridded.put_pixel(x, y, Luma([(b + 10).clamp(0, 255) as u8]));
+                }
+            }
+        }
+
+        // Act A
+        let res_clean = analyze_residual_spectrum(
+            &clean,
+            DEFAULT_SPECTRUM_BLOCK_SIZE,
+            DEFAULT_SPECTRUM_STRIDE,
+            DEFAULT_MAX_CLIPPED_FRACTION,
+        );
+        let res_grid = analyze_residual_spectrum(
+            &gridded,
+            DEFAULT_SPECTRUM_BLOCK_SIZE,
+            DEFAULT_SPECTRUM_STRIDE,
+            DEFAULT_MAX_CLIPPED_FRACTION,
+        );
+
+        // Assert A: w_0 pre-filtering strips the smooth gradient so 8x8 periodicity spikes sharply
+        assert!(
+            res_grid.grid_score > res_clean.grid_score * 2.0,
+            "expected 8x8 grid score to rise sharply: clean={:.2}, gridded={:.2}",
+            res_clean.grid_score,
+            res_grid.grid_score
+        );
+        assert!(
+            res_grid.peak_ratio > res_clean.peak_ratio * 2.0,
+            "expected global peak ratio to jump on periodic grid: clean={:.2}, gridded={:.2}",
+            res_clean.peak_ratio,
+            res_grid.peak_ratio
+        );
+
+        // Arrange B: localized 64x64 periodic checkerboard/grid splice inside authentic noise
+        let mut spliced = make_noisy_image(256, 256, 128, 12, 0x2468_ACE0);
+        for y in 96..160u32 {
+            for x in 96..160u32 {
+                let periodic = if x % 8 == 0 || y % 8 == 0 { 16 } else { -2 };
+                let b = i32::from(spliced.get_pixel(x, y)[0]);
+                spliced.put_pixel(x, y, Luma([(b + periodic).clamp(0, 255) as u8]));
+            }
+        }
+
+        // Act B
+        let res_splice = analyze_residual_spectrum(
+            &spliced,
+            DEFAULT_SPECTRUM_BLOCK_SIZE,
+            DEFAULT_SPECTRUM_STRIDE,
+            DEFAULT_MAX_CLIPPED_FRACTION,
+        );
+
+        let mean_heat = |x0: u32, y0: u32, x1: u32, y1: u32| -> f32 {
+            let mut s = 0.0_f32;
+            let mut n = 0usize;
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    s += f32::from(res_splice.heatmap.get_pixel(x, y)[0]);
+                    n += 1;
+                }
+            }
+            if n > 0 { s / n as f32 } else { 0.0 }
+        };
+
+        let center_heat = mean_heat(104, 104, 152, 152);
+        let corner_heat = mean_heat(8, 8, 64, 64);
+
+        // Assert B
+        assert!(
+            center_heat > corner_heat + 40.0,
+            "expected periodic splice to stand out on spatial heatmap: center={center_heat:.1}, corner={corner_heat:.1}"
+        );
+    }
+
+    #[test]
+    fn illumination_invariant_clone_detects_relit_and_contrast_shifted_patch() {
+        // Arrange: 256x256 textured scene with a 48x48 patch copied and modified by both
+        // contrast scaling (0.65x) and brightness darkening (-42).
+        let mut img = make_noisy_image(256, 256, 150, 48, 0xCAFE_1234);
+        for dy in 0..48u32 {
+            for dx in 0..48u32 {
+                let orig = f32::from(img.get_pixel(28 + dx, 28 + dy)[0]);
+                let relit = ((orig - 150.0) * 0.65 + 108.0).round().clamp(0.0, 255.0) as u8;
+                img.put_pixel(148 + dx, 156 + dy, Luma([relit]));
+            }
+        }
+
+        // Act: standard raw-luma clone misses the relit copy; illumination-invariant detects it.
+        let res_raw = analyze_clone_patches(&img, CloneDetectionConfig::default());
+        let res_illum = analyze_clone_patches(
+            &img,
+            CloneDetectionConfig {
+                illumination_invariant: true,
+                ..CloneDetectionConfig::default()
+            },
+        );
+
+        // Assert
+        assert!(
+            res_raw.clusters.is_empty(),
+            "raw-luma clone should miss heavily darkened/contrast-shifted patch"
+        );
+        assert!(
+            !res_illum.clusters.is_empty(),
+            "illumination-invariant clone should detect relit and contrast-shifted patch"
+        );
+        assert!(
+            res_illum
+                .clusters
+                .iter()
+                .any(|c| (c.shift_dx - 120).abs() <= 2 && (c.shift_dy - 128).abs() <= 2),
+            "expected shift (~120, ~128), got {:?}",
+            res_illum.clusters
+        );
+    }
+
+    #[test]
+    fn illumination_invariant_clone_produces_zero_false_positives_on_flat_and_gradient_sky() {
+        let img = GrayImage::from_fn(256, 256, |x, y| {
+            let v = if y < 128 { 200u8 } else { (80 + ((x + y) / 10).min(40)) as u8 };
+            Luma([v])
+        });
+
+        let res = analyze_clone_patches(
+            &img,
+            CloneDetectionConfig {
+                illumination_invariant: true,
+                ..CloneDetectionConfig::default()
+            },
+        );
+
+        assert!(
+            res.clusters.is_empty(),
+            "flat/gradient/horizon image should have 0 illumination-invariant clone clusters"
+        );
         assert_eq!(res.affected_ratio, 0.0);
     }
 }

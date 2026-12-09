@@ -846,6 +846,18 @@ pub(super) fn render_gpu_tools_hud(
                             }
                         });
 
+                        if forensics.mode == super::forensics::ForensicsMode::ClonePatch {
+                            ui.checkbox(
+                                &mut forensics.clone_illum_invariant,
+                                egui::RichText::new("Illum-Invariant (w₁+w₂ NCC)")
+                                    .size(10.0)
+                                    .color(egui::Color32::LIGHT_GRAY),
+                            )
+                            .on_hover_text(
+                                "Match copied patches across brightness and contrast edits using À Trous mid-scale layers",
+                            );
+                        }
+
                         if let Some(path) = current_path {
                             if let Some(summary) = forensics.summary_for(path) {
                                 match summary {
@@ -883,23 +895,138 @@ pub(super) fn render_gpu_tools_hud(
                                             .color(egui::Color32::GRAY),
                                         );
                                     },
+                                    super::forensics::ForensicsSummary::MultiScale {
+                                        global_median_s0,
+                                        global_median_s1,
+                                        scale_ratio,
+                                        max_anomaly_sigma,
+                                        masked_blocks,
+                                        total_blocks,
+                                        elapsed_ms,
+                                    } => {
+                                        ui.label(
+                                            egui::RichText::new(format!(
+                                                "σ₀:{global_median_s0:.2} σ₁:{global_median_s1:.2} R:{scale_ratio:.2} · {elapsed_ms}ms"
+                                            ))
+                                            .size(10.0)
+                                            .family(egui::FontFamily::Monospace)
+                                            .color(egui::Color32::LIGHT_GRAY),
+                                        );
+                                        ui.label(
+                                            egui::RichText::new(format!(
+                                                "Max anomaly: {max_anomaly_sigma:.1}σ"
+                                            ))
+                                            .size(9.5)
+                                            .family(egui::FontFamily::Monospace)
+                                            .color(if max_anomaly_sigma >= 3.5 {
+                                                egui::Color32::from_rgb(255, 195, 110)
+                                            } else {
+                                                egui::Color32::from_rgb(150, 235, 160)
+                                            }),
+                                        );
+                                        if masked_blocks > 0 && total_blocks > 0 {
+                                            let pct = (masked_blocks as f32 / total_blocks as f32)
+                                                * 100.0;
+                                            ui.label(
+                                                egui::RichText::new(format!(
+                                                    "Clipped masked: {masked_blocks}/{total_blocks} ({pct:.1}%)"
+                                                ))
+                                                .size(9.5)
+                                                .color(egui::Color32::GRAY),
+                                            );
+                                        }
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.spacing_mut().item_spacing.x = 4.0;
+                                            ui.label(
+                                                egui::RichText::new("■")
+                                                    .size(9.5)
+                                                    .color(egui::Color32::from_rgb(35, 195, 255)),
+                                            );
+                                            ui.label(
+                                                egui::RichText::new("Smooth/Upscaled")
+                                                    .size(9.5)
+                                                    .color(egui::Color32::GRAY),
+                                            );
+                                            ui.label(
+                                                egui::RichText::new("■")
+                                                    .size(9.5)
+                                                    .color(egui::Color32::from_rgb(255, 95, 45)),
+                                            );
+                                            ui.label(
+                                                egui::RichText::new("Sharp/Noisy")
+                                                    .size(9.5)
+                                                    .color(egui::Color32::GRAY),
+                                            );
+                                        });
+                                    },
+                                    super::forensics::ForensicsSummary::Spectrum {
+                                        peak_ratio,
+                                        grid_score,
+                                        max_deviation,
+                                        masked_blocks,
+                                        total_blocks,
+                                        elapsed_ms,
+                                    } => {
+                                        ui.label(
+                                            egui::RichText::new(format!(
+                                                "Peak: {peak_ratio:.1}x · 8x8 Grid: {grid_score:.2}x · {elapsed_ms}ms"
+                                            ))
+                                            .size(10.0)
+                                            .family(egui::FontFamily::Monospace)
+                                            .color(if peak_ratio >= 12.0 || grid_score >= 2.0 {
+                                                egui::Color32::from_rgb(255, 195, 110)
+                                            } else {
+                                                egui::Color32::LIGHT_GRAY
+                                            }),
+                                        );
+                                        ui.label(
+                                            egui::RichText::new(format!(
+                                                "Local Δ max: {max_deviation:.1}σ"
+                                            ))
+                                            .size(9.5)
+                                            .family(egui::FontFamily::Monospace)
+                                            .color(egui::Color32::GRAY),
+                                        );
+                                        if masked_blocks > 0 && total_blocks > 0 {
+                                            let pct = (masked_blocks as f32 / total_blocks as f32)
+                                                * 100.0;
+                                            ui.label(
+                                                egui::RichText::new(format!(
+                                                    "Clipped masked: {masked_blocks}/{total_blocks} ({pct:.1}%)"
+                                                ))
+                                                .size(9.5)
+                                                .color(egui::Color32::GRAY),
+                                            );
+                                        }
+                                        ui.label(
+                                            egui::RichText::new(
+                                                "Bright = local JPEG/resampling periodicity shift",
+                                            )
+                                            .size(9.5)
+                                            .color(egui::Color32::GRAY),
+                                        );
+                                    },
                                     super::forensics::ForensicsSummary::Clone {
                                         cluster_count,
                                         matched_blocks,
                                         affected_ratio,
+                                        illum_invariant,
                                         elapsed_ms,
                                     } => {
+                                        let mode_tag = if illum_invariant { " [Illum]" } else { "" };
                                         let (text, color) = if cluster_count > 0 {
                                             (
                                                 format!(
-                                                    "Clones: {cluster_count} group(s) · {matched_blocks} blks ({:.1}%) · {elapsed_ms}ms",
+                                                    "Clones{mode_tag}: {cluster_count} grp · {matched_blocks} blks ({:.1}%) · {elapsed_ms}ms",
                                                     affected_ratio * 100.0
                                                 ),
                                                 egui::Color32::from_rgb(255, 195, 110),
                                             )
                                         } else {
                                             (
-                                                format!("No cloned patches detected · {elapsed_ms}ms"),
+                                                format!(
+                                                    "No cloned patches{mode_tag} · {elapsed_ms}ms"
+                                                ),
                                                 egui::Color32::from_rgb(150, 235, 160),
                                             )
                                         };
