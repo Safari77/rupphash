@@ -2,7 +2,7 @@ use std::{
     cell::RefCell,
     collections::{HashMap, HashSet},
     fs,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         Arc, RwLock,
         atomic::{AtomicBool, Ordering},
@@ -335,6 +335,11 @@ pub struct GuiApp {
     // Timeline / Date Scrubber state (view / view-flatten mode)
     pub(super) timeline: super::timeline::TimelineState,
 
+    // A/B image comparison & GPU difference highlighting state
+    pub(super) compare: super::compare::CompareState,
+    // Last frame's top-right HUD rect, used so right-clicking the HUD doesn't trigger Peek A
+    last_hud_rect: Option<egui::Rect>,
+
     // --- Fullscreen ---
     // Last `state.is_fullscreen` value we pushed to the windowing system.
     // None until the first frame, where we adopt whatever the window already is
@@ -624,6 +629,8 @@ impl GuiApp {
             },
             stack_raw_persisted: persisted_stack_raw,
             timeline: super::timeline::TimelineState::default(),
+            compare: super::compare::CompareState::default(),
+            last_hud_rect: None,
         }
     }
 
@@ -1220,6 +1227,7 @@ impl GuiApp {
             self.cancel_similar_filter();
             self.stack_state.clear_files();
             self.timeline.mark_dirty();
+            self.compare.clear_paths();
 
             // Background directory scanning with batch database lookups
             let sort_order = self.view_mode_sort.clone().unwrap_or_else(|| "name".to_string());
@@ -1532,6 +1540,7 @@ impl GuiApp {
                 .sync_renamed_paths(&[(old_path.to_path_buf(), new_path.to_path_buf())]);
         }
         self.gps_map.rename_marker(old_path, new_buf);
+        self.compare.sync_renamed_path(old_path, new_path);
         self.clear_retry_state_for_path(old_path);
     }
 
@@ -2066,6 +2075,14 @@ impl GuiApp {
             active_window_paths.insert(path.clone());
         }
 
+        // Keep comparison paths (pinned [A], paired B, previous image) pinned in the
+        // preload and retention windows so A/B switching and diffing never stall or evict.
+        let compare_protected: Vec<PathBuf> =
+            self.compare.protected_cache_paths().map(Path::to_path_buf).collect();
+        for path in &compare_protected {
+            active_window_paths.insert(path.clone());
+        }
+
         // Update shared active window
         if let Ok(mut w) = self.active_window.write() {
             w.clone_from(&active_window_paths);
@@ -2085,6 +2102,15 @@ impl GuiApp {
                 continue;
             }
             self.enqueue_image_load(path, *g_idx, *f_idx);
+        }
+
+        // Ensure comparison reference paths outside the local neighborhood are decoded too
+        for path in &compare_protected {
+            if !self.is_cached(path) {
+                let (g_idx, f_idx) =
+                    self.find_file_location(path).unwrap_or((current_g, current_f));
+                self.enqueue_image_load(path, g_idx, f_idx);
+            }
         }
 
         // Active worker tasks should still be cancelled strictly based on the active window
@@ -2462,8 +2488,10 @@ impl GuiApp {
                                 self.cached_histogram.insert(path.clone(), hp);
                             }
 
-                            // Upload 8-bit image to VRAM when LUTs or GPU inspection overlays need it
-                            if self.gpu_tools.needs_gpu_shader(self.state.has_lut)
+                            // Upload 8-bit image to VRAM when LUTs, GPU inspection, or diff compare need it
+                            if (self.gpu_tools.needs_gpu_shader(self.state.has_lut)
+                                || self.compare.mode.is_active()
+                                || self.compare.pinned_a.is_some())
                                 && let Some(rs) = self.render_state.as_ref()
                                 && let Some(gpu) =
                                     super::image::upload_gpu_image_8bit(rs, &color_image)
@@ -2956,6 +2984,7 @@ impl GuiApp {
             self.cancel_similar_filter();
             self.stack_state.clear_files();
             self.timeline.mark_dirty();
+            self.compare.clear_paths();
             self.state.is_loading = count > 0;
             self.cache_dirty = true;
             self.last_preload_pos = None;
@@ -3570,6 +3599,7 @@ impl GuiApp {
         if let Some(ref mut filter) = self.similar_filter {
             filter.sync_removed_paths(removed);
         }
+        self.compare.sync_removed_paths(removed);
         if self.stack_state.enabled {
             self.stack_state.sync_removed_paths(removed);
             if let Some(ref mut filter) = self.similar_filter {
@@ -3725,6 +3755,160 @@ impl GuiApp {
         } else {
             self.set_status("Single section only.".to_string(), false);
         }
+    }
+
+    /// Locate a file's `(group_idx, file_idx)` in the currently visible groups.
+    pub(super) fn find_file_location(&self, target: &Path) -> Option<(usize, usize)> {
+        for (g_idx, group) in self.state.groups.iter().enumerate() {
+            if let Some(f_idx) = group.iter().position(|f| f.path == target) {
+                return Some((g_idx, f_idx));
+            }
+        }
+        None
+    }
+
+    /// Look up EXIF orientation and manual rotation/flip transform for `path`
+    /// (falling back to hidden RAW stack members).
+    pub(super) fn file_orientation_and_transform(
+        &self,
+        path: &Path,
+    ) -> (u8, crate::state::FileTransform) {
+        let lookup = self
+            .find_file_location(path)
+            .and_then(|(g_idx, f_idx)| self.state.groups.get(g_idx).and_then(|g| g.get(f_idx)))
+            .or_else(|| {
+                self.stack_state
+                    .stack_for_path(path)
+                    .and_then(|stack| stack.members.iter().find(|m| m.path == path))
+            });
+        match lookup {
+            Some(file) => (
+                file.orientation,
+                self.state.file_transforms.get(&file.unique_file_id).copied().unwrap_or_default(),
+            ),
+            None => (1, crate::state::FileTransform::default()),
+        }
+    }
+
+    /// Lazily upload an 8-bit decoded image from `pixel_cache` into `gpu_cache` if needed.
+    pub(super) fn ensure_gpu_uploaded(&mut self, path: &Path) -> bool {
+        if self.gpu_cache.contains_key(path) {
+            return true;
+        }
+        if let Some(rs) = self.render_state.as_ref()
+            && let Some(super::gpu_tools::DecodedPixelBuffer::Srgb8(color_img)) =
+                self.pixel_cache.get(path)
+            && let Some(gpu) = super::image::upload_gpu_image_8bit(rs, color_img)
+        {
+            self.gpu_cache.insert(path.to_path_buf(), gpu);
+            return true;
+        }
+        false
+    }
+
+    /// Pin or unpin the currently selected image as Compare Reference `[A]` (`1` key).
+    pub(super) fn pin_compare_a_current(&mut self) {
+        let Some(path) = self.state.get_current_image_path().cloned() else {
+            return;
+        };
+        let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        match self.compare.toggle_pin_a(&path) {
+            super::compare::PinAction::Pinned => {
+                self.last_preload_pos = None;
+                self.set_status(format!("Pinned [A]: {name}  ([2] toggle A↔B)"), false);
+            },
+            super::compare::PinAction::Unpinned => {
+                self.set_status(format!("Unpinned [A]: {name}"), false);
+            },
+        }
+    }
+
+    /// Pin a specific path as Compare Reference `[A]` (used by sidebar context menu).
+    pub(super) fn pin_compare_a_path(&mut self, path: &Path) {
+        let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        if self.compare.is_pinned_a(path) {
+            self.compare.clear_pin_a();
+            self.set_status(format!("Unpinned [A]: {name}"), false);
+        } else {
+            self.compare.set_pin_a(path);
+            self.last_preload_pos = None;
+            self.set_status(format!("Pinned [A]: {name}  ([2] toggle A↔B)"), false);
+        }
+    }
+
+    /// Jump selection between Compare Reference `[A]` and partner `B` (or previous image) (`2` key),
+    /// keeping zoom and pan synchronized even across different duplicate groups.
+    pub(super) fn toggle_compare_ab(&mut self) {
+        let current = self.state.get_current_image_path().cloned();
+        let Some(target) =
+            self.compare.toggle_target_for(current.as_deref()).map(Path::to_path_buf)
+        else {
+            self.set_status(
+                "No compare image yet — view another image or press [1] to pin [A].".to_string(),
+                false,
+            );
+            return;
+        };
+
+        let old_group = self.state.current_group_idx;
+        let old_view = *self.group_views.get(&old_group).unwrap_or(&GroupViewState::default());
+
+        if let Some((target_g, target_f)) = self.find_file_location(&target) {
+            if target_g != old_group {
+                self.group_views.insert(target_g, old_view);
+            }
+            self.state.current_group_idx = target_g;
+            self.state.current_file_idx = target_f;
+            self.dir_selection_idx = None;
+            self.state.selection_changed = true;
+            if self.gps_map.visible {
+                self.gps_map.center_on_path(&target);
+            }
+            return;
+        }
+
+        // Handle jumping to a non-active member of a collapsed RAW+companion stack.
+        if self.stack_state.enabled
+            && let Some((stack_key, stack)) = self.stack_state.stack_for_path_mut(&target)
+            && let Some(member_idx) = stack.members.iter().position(|m| m.path == target)
+        {
+            let key_owned = stack_key.clone();
+            stack.active_idx = member_idx;
+            let Some(new_active) = stack.active().cloned() else {
+                return;
+            };
+            let stack_paths: HashSet<PathBuf> = stack.all_paths().into_iter().collect();
+            self.stack_state.active_overrides.insert(key_owned, new_active.path.clone());
+
+            if let Some(group) = self.state.groups.first_mut()
+                && let Some(f_idx) = group.iter().position(|f| stack_paths.contains(&f.path))
+                && let Some(slot) = group.get_mut(f_idx)
+            {
+                let old_id = slot.unique_file_id;
+                let new_id = new_active.unique_file_id;
+                *slot = new_active;
+                self.file_index.remove(&old_id);
+                self.file_index.insert(new_id, f_idx);
+                self.state.current_group_idx = 0;
+                self.state.current_file_idx = f_idx;
+                self.dir_selection_idx = None;
+                self.state.selection_changed = true;
+                self.last_preload_pos = None;
+                if self.gps_map.visible {
+                    self.gps_map.center_on_path(&target);
+                }
+                return;
+            }
+        }
+
+        self.set_status("Compare target is not in the current file list.".to_string(), true);
+    }
+
+    /// Cycle GPU difference highlight mode (`Ctrl+2`).
+    pub(super) fn cycle_diff_mode(&mut self) {
+        let current = self.state.get_current_image_path().cloned();
+        let next = self.compare.cycle_mode(current.as_deref(), Instant::now());
+        self.set_status(format!("Diff Mode: {}", next.full_name()), false);
     }
 
     /// Toggle the Timeline / Date Scrubber bar (`6` key in view mode).
@@ -3941,9 +4125,25 @@ impl GuiApp {
                     String::new()
                 };
 
+                let compare_status =
+                    match (self.compare.pinned_a.as_deref(), self.compare.mode.is_active()) {
+                        (Some(pinned), true) => {
+                            let name = pinned.file_name().unwrap_or_default().to_string_lossy();
+                            format!(" | [1] A:{name} [Ctrl+2] {}", self.compare.mode.label())
+                        },
+                        (Some(pinned), false) => {
+                            let name = pinned.file_name().unwrap_or_default().to_string_lossy();
+                            format!(" | [1] A:{name} [2] A↔B")
+                        },
+                        (None, true) => {
+                            format!(" | [Ctrl+2] Diff: {}", self.compare.mode.label())
+                        },
+                        (None, false) => String::new(),
+                    };
+
                 ui.horizontal(|ui| {
                     ui.label(format!(
-                        "W: {}{} | Z: Zoom{}{}{}{}{}{}{}{}{}{}{}{}{}",
+                        "W: {}{} | Z: Zoom{}{}{}{}{}{}{}{}{}{}{}{}{}{}",
                         mode_str,
                         extra,
                         rel_tag,
@@ -3958,7 +4158,8 @@ impl GuiApp {
                         lut_status,
                         inspect_status,
                         eye_status,
-                        stack_status
+                        stack_status,
+                        compare_status
                     ));
                     ui.separator();
                     ui.label(pos_str);
@@ -4551,6 +4752,7 @@ impl GuiApp {
         let mut action_delete = false;
         let mut copy_path_target: Option<String> = None;
         let mut copy_extended_target: Option<String> = None;
+        let mut pin_compare_target: Option<PathBuf> = None;
 
         // --- 6. RENDER LOOP ---
         // Base absolute Y uses our safe captured coordinate
@@ -4691,6 +4893,8 @@ impl GuiApp {
                     // Fixed width so the filename column stays aligned
                     // whether or not the flag is present.
                     let quality_flag = if is_low_quality { "! " } else { "  " };
+                    let is_pinned_a = self.compare.is_pinned_a(&file.path);
+                    let pin_badge = if is_pinned_a { "[A] " } else { "" };
 
                     let filename_text =
                         format_path_depth(&file.path, self.state.path_display_depth);
@@ -4723,7 +4927,7 @@ impl GuiApp {
                     // Calculate available width for filename (header_rect minus marker width minus padding)
                     let font_id = egui::TextStyle::Monospace.resolve(ui.style());
                     let marker_galley = ui.painter().layout_no_wrap(
-                        format!("{}{}", marker_text, quality_flag),
+                        format!("{}{}{}", marker_text, quality_flag, pin_badge),
                         font_id.clone(),
                         egui::Color32::WHITE,
                     );
@@ -4792,6 +4996,14 @@ impl GuiApp {
                             ui.spacing_mut().item_spacing.x = 0.0;
                             ui.label(marker_rich);
                             ui.label(quality_rich);
+                            if is_pinned_a {
+                                ui.label(
+                                    egui::RichText::new("[A] ")
+                                        .family(egui::FontFamily::Monospace)
+                                        .strong()
+                                        .color(egui::Color32::from_rgb(90, 220, 255)),
+                                );
+                            }
                             if was_truncated
                                 && let Some(main_part) = display_filename.strip_suffix('…')
                             {
@@ -4872,9 +5084,20 @@ impl GuiApp {
                          action_delete: &mut bool,
                          copy_target: &mut Option<String>,
                          copy_extended: &mut Option<String>,
+                         pin_target: &mut Option<PathBuf>,
+                         is_pinned: bool,
                          path: &std::path::Path,
                          content_hash: &[u8; 32],
                          pdqhash: Option<[u8; 32]>| {
+                            let pin_label = if is_pinned {
+                                "Unpin Compare [A] (1)"
+                            } else {
+                                "Pin as Compare [A] (1)"
+                            };
+                            if ui.button(pin_label).clicked() {
+                                ui.close();
+                                *pin_target = Some(path.to_path_buf());
+                            }
                             if ui.button("Rename (R)").clicked() {
                                 ui.close();
                                 *action_rename = true;
@@ -4920,6 +5143,8 @@ impl GuiApp {
                             &mut action_delete,
                             &mut copy_path_target,
                             &mut copy_extended_target,
+                            &mut pin_compare_target,
+                            is_pinned_a,
                             &file.path,
                             &file.content_hash,
                             file.pdqhash,
@@ -4933,6 +5158,8 @@ impl GuiApp {
                             &mut action_delete,
                             &mut copy_path_target,
                             &mut copy_extended_target,
+                            &mut pin_compare_target,
+                            is_pinned_a,
                             &file.path,
                             &file.content_hash,
                             file.pdqhash,
@@ -4971,6 +5198,9 @@ impl GuiApp {
         }
         if action_delete {
             self.state.handle_input(InputIntent::DeleteImmediate);
+        }
+        if let Some(pin_path) = pin_compare_target {
+            self.pin_compare_a_path(&pin_path);
         }
     }
 
@@ -5185,6 +5415,7 @@ impl GuiApp {
                     if let Some((texture_id, texture_size, next_duration, last_frame_time)) =
                         anim_frame_info
                     {
+                        self.compare.peek_a_held = false;
                         // Animations are always 8-bit, so they stay on the egui path.
                         super::image::render_image_texture(
                             self,
@@ -5192,6 +5423,7 @@ impl GuiApp {
                             super::image::ImageSource::Egui { id: texture_id, size: texture_size },
                             available_rect,
                             current_group_idx,
+                            None,
                         );
 
                         // Schedule repaint for next frame transition
@@ -5199,16 +5431,106 @@ impl GuiApp {
                         let remaining = next_duration.saturating_sub(since_last);
                         ctx.request_repaint_after(remaining);
                     } else {
-                        // Lazily upload 8-bit image to VRAM if GPU inspection or LUTs were toggled on
-                        if self.gpu_tools.needs_gpu_shader(self.state.lut_enabled)
-                            && !self.gpu_cache.contains_key(&path)
-                            && let Some(rs) = self.render_state.as_ref()
-                            && let Some(super::gpu_tools::DecodedPixelBuffer::Srgb8(color_img)) =
-                                self.pixel_cache.get(&path)
-                            && let Some(gpu) = super::image::upload_gpu_image_8bit(rs, color_img)
-                        {
-                            self.gpu_cache.insert(path.clone(), gpu);
+                        let now = Instant::now();
+                        let ref_path =
+                            self.compare.reference_for(Some(&path)).map(Path::to_path_buf);
+
+                        // Hold Right-Mouse on the image canvas (outside the HUD) to Peek A in-place
+                        let pointer_pos = ctx.input(|i| i.pointer.interact_pos());
+                        let over_hud = pointer_pos
+                            .is_some_and(|p| self.last_hud_rect.is_some_and(|r| r.contains(p)));
+                        let in_canvas =
+                            pointer_pos.is_some_and(|p| available_rect.contains(p)) && !over_hud;
+                        let secondary_down =
+                            ctx.input(|i| i.pointer.button_down(egui::PointerButton::Secondary));
+                        let can_peek = !self.state.is_any_dialog_open()
+                            && !self.show_dir_picker
+                            && !self.show_move_input
+                            && ref_path.is_some();
+                        self.compare.peek_a_held = in_canvas && secondary_down && can_peek;
+
+                        // Determine active GPU comparison shader mode & repaint timing
+                        let mut blink_showing_ref = false;
+                        let active_diff: Option<(f32, f32)> =
+                            if self.compare.peek_a_held && ref_path.is_some() {
+                                Some((super::compare::SHADER_DIFF_SHOW_REF, 1.0))
+                            } else if ref_path.is_some() {
+                                match self.compare.mode {
+                                    super::compare::DiffMode::Off => None,
+                                    super::compare::DiffMode::SwitchPulse => {
+                                        if self.compare.is_pulse_active_or_pending(now) {
+                                            ctx.request_repaint_after(Duration::from_millis(16));
+                                            Some((
+                                                super::compare::SHADER_DIFF_PULSE,
+                                                self.compare.pulse_strength(now),
+                                            ))
+                                        } else {
+                                            None
+                                        }
+                                    },
+                                    super::compare::DiffMode::HeatmapOverlay => {
+                                        Some((super::compare::SHADER_DIFF_HEATMAP_OVERLAY, 1.0))
+                                    },
+                                    super::compare::DiffMode::HeatmapIsolated => {
+                                        Some((super::compare::SHADER_DIFF_HEATMAP_ISOLATED, 1.0))
+                                    },
+                                    super::compare::DiffMode::Blink => {
+                                        ctx.request_repaint_after(
+                                            self.compare.time_until_next_blink(now),
+                                        );
+                                        if self.compare.blink_showing_ref(now) {
+                                            blink_showing_ref = true;
+                                            Some((super::compare::SHADER_DIFF_SHOW_REF, 1.0))
+                                        } else {
+                                            None
+                                        }
+                                    },
+                                }
+                            } else {
+                                None
+                            };
+
+                        let need_gpu = self.gpu_tools.needs_gpu_shader(self.state.lut_enabled)
+                            || active_diff.is_some();
+                        if need_gpu {
+                            self.ensure_gpu_uploaded(&path);
                         }
+
+                        // Prepare dual-texture compare parameters when a diff/peek/blink mode is active
+                        let compare_params = if let (Some((shader_mode, strength)), Some(ref_p)) =
+                            (active_diff, ref_path.as_deref())
+                        {
+                            if !self.ensure_gpu_uploaded(ref_p) && !self.is_cached(ref_p) {
+                                let (rg, rf) = self
+                                    .find_file_location(ref_p)
+                                    .unwrap_or((current_group_idx, self.state.current_file_idx));
+                                self.enqueue_image_load(ref_p, rg, rf);
+                            }
+                            if self.gpu_cache.contains_key(&path)
+                                && self.gpu_cache.contains_key(ref_p)
+                            {
+                                self.compare.arm_pulse_if_pending(now);
+                            }
+                            self.gpu_cache.get(ref_p).map(|ref_gpu| {
+                                let (ref_orientation, ref_transform) =
+                                    self.file_orientation_and_transform(ref_p);
+                                super::image::CompareRenderParams {
+                                    ref_bind_group: ref_gpu.bind_group.clone(),
+                                    ref_size: ref_gpu.size,
+                                    ref_orientation,
+                                    ref_transform,
+                                    diff_mode: shader_mode,
+                                    diff_gain: self.compare.gain,
+                                    diff_strength: strength,
+                                    diff_threshold: super::compare::DIFF_NOISE_THRESHOLD,
+                                }
+                            })
+                        } else {
+                            None
+                        };
+
+                        let showing_ref_on_canvas = compare_params.is_some()
+                            && (self.compare.peek_a_held || blink_showing_ref);
 
                         if let Some(src) = self.gpu_cache.get(&path).map(|gpu| {
                             // Cloned out of the map so the borrow of self ends here and
@@ -5218,13 +5540,14 @@ impl GuiApp {
                                 size: gpu.size,
                             }
                         }) {
-                            // 1a. GPU shader texture (10/16-bit deep or 8-bit with LUT/inspection)
+                            // 1a. GPU shader texture (10/16-bit deep or 8-bit with LUT/inspection/diff)
                             super::image::render_image_texture(
                                 self,
                                 ui,
                                 src,
                                 available_rect,
                                 current_group_idx,
+                                compare_params,
                             );
                         } else if let Some(src) = self.raw_cache.get(&path).map(|texture| {
                             super::image::ImageSource::Egui {
@@ -5239,6 +5562,7 @@ impl GuiApp {
                                 src,
                                 available_rect,
                                 current_group_idx,
+                                None,
                             );
                         } else if let Some(
                             LoadFailureState::Unreadable { message: err_msg, .. }
@@ -5284,6 +5608,43 @@ impl GuiApp {
                                 self.state.current_file_idx,
                             );
                         }
+
+                        // Compact top-left A/B indicator during Peek A or Blink Comparator
+                        if let Some(ref ref_p) = ref_path {
+                            if showing_ref_on_canvas {
+                                let tag = if self.compare.peek_a_held {
+                                    if self.compare.is_pinned_a(ref_p) {
+                                        "PEEK [A]"
+                                    } else {
+                                        "PEEK [PREV]"
+                                    }
+                                } else if self.compare.is_pinned_a(ref_p) {
+                                    "BLINK [A]"
+                                } else {
+                                    "BLINK [PREV]"
+                                };
+                                super::compare::render_compare_canvas_badge(
+                                    ui,
+                                    available_rect,
+                                    tag,
+                                    ref_p,
+                                    egui::Color32::from_rgb(90, 220, 255),
+                                );
+                            } else if self.compare.mode == super::compare::DiffMode::Blink {
+                                let tag = if self.compare.is_pinned_a(&path) {
+                                    "BLINK [A]"
+                                } else {
+                                    "BLINK [B]"
+                                };
+                                super::compare::render_compare_canvas_badge(
+                                    ui,
+                                    available_rect,
+                                    tag,
+                                    &path,
+                                    egui::Color32::from_rgb(255, 210, 90),
+                                );
+                            }
+                        }
                     }
                 }
 
@@ -5315,7 +5676,7 @@ impl GuiApp {
                     super::image::render_exif(self, ui, available_rect, &path);
                 }
 
-                // Translucent top-right GPU Tools HUD (LUT intensity, Peaking, Zebras+EV, Eyedropper)
+                // Translucent top-right GPU Tools HUD (LUT, Peaking, Zebras+EV, Eyedropper, Compare/Diff)
                 let lut_active = self.state.has_lut && self.state.lut_enabled;
                 let lut_name = self.state.lut_names.get(self.state.lut_index).map(String::as_str);
                 let lut_count = self.lut_gpu_resources.len();
@@ -5323,10 +5684,12 @@ impl GuiApp {
                     ui,
                     available_rect,
                     &mut self.gpu_tools,
+                    &mut self.compare,
                     lut_active,
                     lut_name,
                     lut_count,
                 );
+                self.last_hud_rect = hud_actions.hud_rect;
                 if hud_actions.cycle_lut && !self.state.lut_names.is_empty() {
                     self.state.handle_input(InputIntent::CycleLut);
                 } else if hud_actions.prev_lut && !self.state.lut_names.is_empty() {
@@ -5336,6 +5699,19 @@ impl GuiApp {
                     if let Some(name) = self.state.lut_names.get(self.state.lut_index) {
                         self.set_status(format!("3D LUT: {name}"), false);
                     }
+                }
+                if hud_actions.clear_pin_a {
+                    self.compare.clear_pin_a();
+                    self.set_status("Compare reference [A] unpinned.".to_string(), false);
+                }
+                if let Some(selected_mode) = hud_actions.diff_mode_selected {
+                    self.compare.set_mode(selected_mode, Some(&path), Instant::now());
+                    self.set_status(format!("Diff Mode: {}", selected_mode.full_name()), false);
+                    ctx.request_repaint();
+                }
+                if hud_actions.toggle_ab {
+                    self.toggle_compare_ab();
+                    ctx.request_repaint();
                 }
 
                 // Pixel Inspector / Eyedropper reticle & readout card
@@ -5474,6 +5850,11 @@ impl eframe::App for GuiApp {
 
         // --- RENDER ---
         let current_image_path = self.state.get_current_image_path().cloned();
+        if self.compare.observe_current(current_image_path.as_deref(), Instant::now())
+            && self.compare.mode == super::compare::DiffMode::SwitchPulse
+        {
+            ctx.request_repaint();
+        }
         let current_group_idx = self.state.current_group_idx;
         let current_view_mode =
             *self.group_views.get(&current_group_idx).unwrap_or(&GroupViewState::default());

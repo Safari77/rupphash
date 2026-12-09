@@ -27,7 +27,7 @@ Shift-M              : Force re-enter Move target directory even if already set
 Delete               : Delete the currently selected file immediately
 R                    : Rename the currently selected file
 Ctrl + L             : Reload/Rescan the file list
-Right-Click (List)   : Open context menu (Rename, Copy full path, Delete)
+Right-Click (List)   : Open context menu (Pin Compare [A], Rename, Copy full path, Delete)
 
 SEARCH
 ------------------------------------------------------------------------------
@@ -48,6 +48,12 @@ Backspace            : Reset manual state of rotations and flips
                      : States are remembered for each file individually
 F                    : Toggle Fullscreen mode
 S                    : Toggle Slideshow (Pause/Resume)
+1                    : Pin / Unpin current image as Compare Reference [A]
+2                    : Toggle selection between Reference [A] and partner B (or previous
+                       image when unpinned), with synced zoom & pan across groups
+Ctrl + 2             : Cycle GPU Difference Highlight Mode (Off -> Switch Diff Pulse ->
+                       Diff Heatmap Overlay -> Diff Heatmap Isolated -> Blink Comparator)
+Hold Right-Click     : Instant in-place Peek at Reference [A] / previous image (on canvas)
 3                    : Toggle 3D LUT on/off (--3dlut; intensity slider in top-right HUD)
 4                    : Load next 3D LUT
 5                    : Cycle Pixel Inspector / Eyedropper (1px -> 5px circle avg -> Off;
@@ -98,5 +104,6 @@ Shift + Q            : Same as Q but for the whole Group.
 
 SYSTEM
 ------------------------------------------------------------------------------
-Esc                  : Cancel current action / Close dialogs / Quit app
+Esc                  : Cancel current action / Close dialogs / Clear Diff Mode or
+                       unpin Compare [A] / Quit app
 Alt+F4               : Quit application and save state

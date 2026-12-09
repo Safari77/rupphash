@@ -360,24 +360,32 @@ pub(super) fn sample_pixels(
 pub(super) struct GpuHudActions {
     pub(super) cycle_lut: bool,
     pub(super) prev_lut: bool,
+    pub(super) toggle_ab: bool,
+    pub(super) clear_pin_a: bool,
+    pub(super) diff_mode_selected: Option<super::compare::DiffMode>,
     pub(super) hud_rect: Option<egui::Rect>,
 }
 
 /// Render the compact translucent corner HUD on the top-right of the image canvas
-/// whenever a 3D LUT is enabled, a GPU inspection mode is active, or the eyedropper is on.
+/// whenever a 3D LUT is enabled, a GPU inspection mode is active, the eyedropper is on,
+/// or image comparison / diff highlighting is active.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn render_gpu_tools_hud(
     ui: &mut egui::Ui,
     available_rect: egui::Rect,
     tools: &mut GpuToolsState,
+    compare: &mut super::compare::CompareState,
     lut_active: bool,
     lut_name: Option<&str>,
     lut_count: usize,
 ) -> GpuHudActions {
     let mut actions = GpuHudActions::default();
 
+    let compare_visible = compare.mode.is_active() || compare.pinned_a.is_some();
     let show_hud = lut_active
         || tools.inspection != GpuInspectionMode::Off
-        || tools.eyedropper != EyedropperMode::Off;
+        || tools.eyedropper != EyedropperMode::Off
+        || compare_visible;
     if !show_hud {
         tools.lut_bypass_hold = false;
         return actions;
@@ -624,6 +632,7 @@ pub(super) fn render_gpu_tools_hud(
                         if need_sep {
                             ui.separator();
                         }
+                        need_sep = true;
                         ui.horizontal(|ui| {
                             ui.label(
                                 egui::RichText::new("Eyedropper [5]")
@@ -660,6 +669,115 @@ pub(super) fn render_gpu_tools_hud(
                                 .size(9.5)
                                 .color(egui::Color32::GRAY),
                         );
+                    }
+
+                    // --- 5. Image Compare / Diff Section ---
+                    if compare_visible {
+                        if need_sep {
+                            ui.separator();
+                        }
+
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                egui::RichText::new("Compare [Ctrl+2]")
+                                    .size(11.0)
+                                    .strong()
+                                    .color(egui::Color32::from_rgb(90, 220, 255)),
+                            );
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if compare.pinned_a.is_some()
+                                        && ui
+                                            .small_button("Unpin")
+                                            .on_hover_text("Clear pinned Reference [A] (Esc)")
+                                            .clicked()
+                                    {
+                                        actions.clear_pin_a = true;
+                                    }
+                                    if ui
+                                        .small_button("A↔B [2]")
+                                        .on_hover_text(
+                                            "Toggle between A and B (2) · Hold RMB to peek",
+                                        )
+                                        .clicked()
+                                    {
+                                        actions.toggle_ab = true;
+                                    }
+                                },
+                            );
+                        });
+
+                        if let Some(ref pinned) = compare.pinned_a {
+                            let name = pinned.file_name().unwrap_or_default().to_string_lossy();
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(format!("[A] {name}"))
+                                        .size(10.0)
+                                        .family(egui::FontFamily::Monospace)
+                                        .color(egui::Color32::from_rgb(160, 230, 255)),
+                                )
+                                .wrap_mode(egui::TextWrapMode::Truncate),
+                            );
+                        }
+
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing.x = 3.0;
+                            for mode in super::compare::DiffMode::ALL {
+                                let selected = compare.mode == mode;
+                                if ui
+                                    .selectable_label(
+                                        selected,
+                                        egui::RichText::new(mode.label()).size(10.0),
+                                    )
+                                    .clicked()
+                                    && !selected
+                                {
+                                    actions.diff_mode_selected = Some(mode);
+                                }
+                            }
+                        });
+
+                        if compare.mode.uses_gain() {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    egui::RichText::new("Gain")
+                                        .size(10.5)
+                                        .color(egui::Color32::LIGHT_GRAY),
+                                );
+                                ui.add(
+                                    egui::Slider::new(
+                                        &mut compare.gain,
+                                        super::compare::DIFF_GAIN_MIN
+                                            ..=super::compare::DIFF_GAIN_MAX,
+                                    )
+                                    .step_by(0.5)
+                                    .fixed_decimals(1)
+                                    .suffix("x")
+                                    .clamping(egui::SliderClamping::Always),
+                                );
+                            });
+                        }
+
+                        if compare.mode == super::compare::DiffMode::Blink {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    egui::RichText::new("Speed")
+                                        .size(10.5)
+                                        .color(egui::Color32::LIGHT_GRAY),
+                                );
+                                ui.add(
+                                    egui::Slider::new(
+                                        &mut compare.blink_hz,
+                                        super::compare::BLINK_HZ_MIN..=super::compare::BLINK_HZ_MAX,
+                                    )
+                                    .step_by(0.25)
+                                    .fixed_decimals(2)
+                                    .suffix(" Hz")
+                                    .clamping(egui::SliderClamping::Always),
+                                );
+                            });
+                        }
                     }
                 });
         });

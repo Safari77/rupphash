@@ -51,6 +51,10 @@ pub(super) fn handle_input(
             *intent.borrow_mut() = Some(InputIntent::Cancel);
         } else if app.similar_filter.is_some() {
             app.exit_similar_filter();
+        } else if app.compare.has_active_state() {
+            if let Some(msg) = app.compare.clear_on_escape() {
+                app.set_status(msg.to_string(), false);
+            }
         } else {
             *intent.borrow_mut() = Some(InputIntent::Quit);
         }
@@ -356,6 +360,31 @@ pub(super) fn handle_input(
         }
         if ctx.input(|i| i.key_pressed(egui::Key::Delete)) {
             *intent.borrow_mut() = Some(InputIntent::DeleteImmediate);
+        }
+        if plain
+            && ctx.input(|i| i.key_pressed(egui::Key::Num1))
+            && !app.state.is_any_dialog_open()
+            && !app.show_move_input
+            && !app.show_dir_picker
+        {
+            *intent.borrow_mut() = Some(InputIntent::PinCompareA);
+        }
+        if ctx.input(|i| {
+            (i.modifiers.ctrl || i.modifiers.command)
+                && !i.modifiers.alt
+                && i.key_pressed(egui::Key::Num2)
+        }) && !app.state.is_any_dialog_open()
+            && !app.show_move_input
+            && !app.show_dir_picker
+        {
+            *intent.borrow_mut() = Some(InputIntent::CycleDiffMode);
+        } else if plain
+            && ctx.input(|i| i.key_pressed(egui::Key::Num2))
+            && !app.state.is_any_dialog_open()
+            && !app.show_move_input
+            && !app.show_dir_picker
+        {
+            *intent.borrow_mut() = Some(InputIntent::ToggleCompareAB);
         }
         if plain
             && ctx.input(|i| i.key_pressed(egui::Key::Num3))
@@ -999,6 +1028,15 @@ pub(super) fn handle_dialogs(
                     format!("Pixel Inspector: {}", app.gpu_tools.eyedropper.label()),
                     false,
                 );
+            },
+            InputIntent::PinCompareA => {
+                app.pin_compare_a_current();
+            },
+            InputIntent::ToggleCompareAB => {
+                app.toggle_compare_ab();
+            },
+            InputIntent::CycleDiffMode => {
+                app.cycle_diff_mode();
             },
             InputIntent::ConfirmDelete
             | InputIntent::ConfirmDeleteImmediate

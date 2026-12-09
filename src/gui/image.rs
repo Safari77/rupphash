@@ -353,17 +353,26 @@ struct Uniforms {
     domain_scale: vec3<f32>,
     _pad_ds: f32,
     peaking_color: vec3<f32>,
-    _pad_pc: f32,
+    diff_mode: f32,
+    ref_uv_mat: vec4<f32>,
+    ref_uv_off: vec2<f32>,
+    ref_fit_scale: vec2<f32>,
+    diff_gain: f32,
+    diff_strength: f32,
+    diff_threshold: f32,
+    _pad_diff: f32,
 };
 
 @group(0) @binding(0) var<uniform> u: Uniforms;
 @group(0) @binding(1) var samp: sampler;
 @group(1) @binding(0) var tex: texture_2d<f32>;
 @group(2) @binding(0) var lut_texture: texture_3d<f32>;
+@group(3) @binding(0) var ref_tex: texture_2d<f32>;
 
 struct VsOut {
     @builtin(position) pos: vec4<f32>,
     @location(0) uv: vec2<f32>,
+    @location(1) q: vec2<f32>,
 };
 
 @vertex
@@ -380,6 +389,7 @@ fn vs_main(@builtin(vertex_index) vi: u32) -> VsOut {
         u.uv_mat.x * q.x + u.uv_mat.y * q.y + u.uv_off.x,
         u.uv_mat.z * q.x + u.uv_mat.w * q.y + u.uv_off.y,
     );
+    out.q = q;
     return out;
 }
 
@@ -469,6 +479,32 @@ fn luma_at(uv: vec2<f32>) -> f32 {
     return dot(rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
 }
 
+fn apply_lut(col: vec4<f32>) -> vec4<f32> {
+    if (u.lut_enabled > 0.5 && u.lut_size >= 2.0 && u.lut_intensity > 0.0) {
+        let c = clamp((col.rgb - u.domain_min) * u.domain_scale, vec3<f32>(0.0), vec3<f32>(1.0));
+        let lut_rgb = sample_lut_tetrahedral(c, u32(u.lut_size));
+        return vec4<f32>(mix(col.rgb, lut_rgb, clamp(u.lut_intensity, 0.0, 1.0)), col.a);
+    }
+    return col;
+}
+
+fn diff_heatmap_color(t: f32) -> vec3<f32> {
+    let x = clamp(t, 0.0, 1.0);
+    let c0 = vec3<f32>(0.06, 0.14, 0.48);
+    let c1 = vec3<f32>(0.00, 0.80, 1.00);
+    let c2 = vec3<f32>(1.00, 0.92, 0.14);
+    let c3 = vec3<f32>(1.00, 0.24, 0.06);
+    let c4 = vec3<f32>(1.00, 0.88, 0.96);
+    if (x < 0.25) {
+        return mix(c0, c1, x / 0.25);
+    } else if (x < 0.55) {
+        return mix(c1, c2, (x - 0.25) / 0.30);
+    } else if (x < 0.85) {
+        return mix(c2, c3, (x - 0.55) / 0.30);
+    }
+    return mix(c3, c4, (x - 0.85) / 0.15);
+}
+
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     if (u.debug_mode > 1.5) {
@@ -477,11 +513,68 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     if (u.debug_mode > 0.5) {
         return vec4<f32>(1.0, 0.0, 1.0, 1.0);
     }
-    var col = textureSample(tex, samp, in.uv);
-    if (u.lut_enabled > 0.5 && u.lut_size >= 2.0 && u.lut_intensity > 0.0) {
-        let c = clamp((col.rgb - u.domain_min) * u.domain_scale, vec3<f32>(0.0), vec3<f32>(1.0));
-        let lut_rgb = sample_lut_tetrahedral(c, u32(u.lut_size));
-        col = vec4<f32>(mix(col.rgb, lut_rgb, clamp(u.lut_intensity, 0.0, 1.0)), col.a);
+    var col = apply_lut(textureSample(tex, samp, in.uv));
+
+    // Dual-texture comparison & difference highlighting modes
+    if (u.diff_mode > 0.5) {
+        let q_ref = (in.q - vec2<f32>(0.5, 0.5)) * u.ref_fit_scale + vec2<f32>(0.5, 0.5);
+        let ref_in_bounds = q_ref.x >= 0.0 && q_ref.x <= 1.0 && q_ref.y >= 0.0 && q_ref.y <= 1.0;
+        let q_clamped = clamp(q_ref, vec2<f32>(0.0), vec2<f32>(1.0));
+        let ref_uv = vec2<f32>(
+            u.ref_uv_mat.x * q_clamped.x + u.ref_uv_mat.y * q_clamped.y + u.ref_uv_off.x,
+            u.ref_uv_mat.z * q_clamped.x + u.ref_uv_mat.w * q_clamped.y + u.ref_uv_off.y,
+        );
+        let ref_col = apply_lut(textureSampleLevel(ref_tex, samp, ref_uv, 0.0));
+
+        // Mode 4: Show Reference A in-place (Peek A / Blink Comparator A phase)
+        if (u.diff_mode > 3.5) {
+            if (!ref_in_bounds) {
+                return vec4<f32>(0.0, 0.0, 0.0, 1.0);
+            }
+            return ref_col;
+        }
+
+        let d = abs(col.rgb - ref_col.rgb);
+        let max_d = max(d.r, max(d.g, d.b));
+        let luma_d = dot(d, vec3<f32>(0.299, 0.587, 0.114));
+        let raw_diff = mix(luma_d, max_d, 0.65);
+        let adj = max(raw_diff - u.diff_threshold, 0.0) / max(1.0 - u.diff_threshold, 0.001);
+        let mag = clamp(adj * u.diff_gain, 0.0, 1.0);
+        let heat = diff_heatmap_color(mag);
+        let luma = dot(col.rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
+        let hatch = step(0.5, fract((in.pos.x + in.pos.y) / 10.0));
+
+        // Mode 1: Switch Diff Pulse (auto-fading highlight over current image B)
+        if (u.diff_mode < 1.5) {
+            let strength = clamp(u.diff_strength, 0.0, 1.0);
+            if (!ref_in_bounds) {
+                let margin_col = mix(vec3<f32>(0.35, 0.05, 0.35), vec3<f32>(0.90, 0.20, 0.80), hatch);
+                let out_rgb = mix(col.rgb, margin_col, 0.55 * strength);
+                return vec4<f32>(out_rgb, col.a);
+            }
+            let bg = mix(col.rgb, vec3<f32>(luma) * 0.52, 0.45 * strength);
+            let alpha = smoothstep(0.02, 0.20, mag) * 0.90 * strength;
+            return vec4<f32>(mix(bg, heat, alpha), col.a);
+        }
+
+        // Mode 2: Continuous Diff Heatmap Overlay on dimmed B
+        if (u.diff_mode < 2.5) {
+            if (!ref_in_bounds) {
+                let margin_col = mix(vec3<f32>(0.30, 0.04, 0.32), vec3<f32>(0.85, 0.18, 0.75), hatch);
+                return vec4<f32>(mix(col.rgb * 0.45, margin_col, 0.70), col.a);
+            }
+            let bg = mix(col.rgb, vec3<f32>(luma) * 0.38, 0.65);
+            let alpha = smoothstep(0.015, 0.18, mag) * 0.92;
+            return vec4<f32>(mix(bg, heat, alpha), col.a);
+        }
+
+        // Mode 3: Continuous Diff Heatmap Isolated on black
+        if (!ref_in_bounds) {
+            let margin_col = mix(vec3<f32>(0.10, 0.02, 0.14), vec3<f32>(0.36, 0.08, 0.42), hatch);
+            return vec4<f32>(margin_col, 1.0);
+        }
+        let vis = smoothstep(0.0, 0.05, mag);
+        return vec4<f32>(heat * vis, 1.0);
     }
 
     // Mode 1: Focus Peaking (3x3 Sobel luma gradient)
@@ -781,10 +874,17 @@ struct ImageUniform {
     domain_scale: [f32; 3],
     _pad_ds: f32,
     peaking_color: [f32; 3],
-    _pad_pc: f32,
+    diff_mode: f32,
+    ref_uv_mat: [f32; 4],
+    ref_uv_off: [f32; 2],
+    ref_fit_scale: [f32; 2],
+    diff_gain: f32,
+    diff_strength: f32,
+    diff_threshold: f32,
+    _pad_diff: f32,
 }
 
-const _: () = assert!(std::mem::size_of::<ImageUniform>() == 112);
+const _: () = assert!(std::mem::size_of::<ImageUniform>() == 160);
 
 /// Diagnostic level for the deep-colour blit, from `PHDUPES_GPU_DEBUG`:
 ///
@@ -959,7 +1059,12 @@ pub(super) fn init_gpu_image_pipeline(rs: &egui_wgpu::RenderState) -> bool {
 
     let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
         label: Some("phdupes_image_pipeline_layout"),
-        bind_group_layouts: &[Some(&shared_layout), Some(&texture_layout), Some(&lut_layout)],
+        bind_group_layouts: &[
+            Some(&shared_layout),
+            Some(&texture_layout),
+            Some(&lut_layout),
+            Some(&texture_layout),
+        ],
         immediate_size: 0,
     });
 
@@ -1140,9 +1245,22 @@ pub(super) fn upload_gpu_image(
     })
 }
 
+/// Optional dual-texture GPU comparison parameters passed to `render_image_texture`.
+pub(super) struct CompareRenderParams {
+    pub(super) ref_bind_group: Arc<wgpu::BindGroup>,
+    pub(super) ref_size: egui::Vec2,
+    pub(super) ref_orientation: u8,
+    pub(super) ref_transform: crate::state::FileTransform,
+    pub(super) diff_mode: f32,
+    pub(super) diff_gain: f32,
+    pub(super) diff_strength: f32,
+    pub(super) diff_threshold: f32,
+}
+
 struct ImageCallback {
     bind_group: Arc<wgpu::BindGroup>,
     lut_bind_group: Arc<wgpu::BindGroup>,
+    ref_bind_group: Option<Arc<wgpu::BindGroup>>,
     target_rect: egui::Rect,
     uv_mat: [f32; 4],
     uv_off: [f32; 2],
@@ -1156,6 +1274,13 @@ struct ImageCallback {
     peaking_color: [f32; 3],
     domain_min: [f32; 3],
     domain_scale: [f32; 3],
+    diff_mode: f32,
+    ref_uv_mat: [f32; 4],
+    ref_uv_off: [f32; 2],
+    ref_fit_scale: [f32; 2],
+    diff_gain: f32,
+    diff_strength: f32,
+    diff_threshold: f32,
 }
 
 impl egui_wgpu::CallbackTrait for ImageCallback {
@@ -1197,7 +1322,14 @@ impl egui_wgpu::CallbackTrait for ImageCallback {
             domain_scale: self.domain_scale,
             _pad_ds: 0.0,
             peaking_color: self.peaking_color,
-            _pad_pc: 0.0,
+            diff_mode: self.diff_mode,
+            ref_uv_mat: self.ref_uv_mat,
+            ref_uv_off: self.ref_uv_off,
+            ref_fit_scale: self.ref_fit_scale,
+            diff_gain: self.diff_gain,
+            diff_strength: self.diff_strength,
+            diff_threshold: self.diff_threshold,
+            _pad_diff: 0.0,
         };
 
         queue.write_buffer(&pipe.uniform_buffer, 0, bytemuck::bytes_of(&uniform));
@@ -1218,10 +1350,12 @@ impl egui_wgpu::CallbackTrait for ImageCallback {
         render_pass.set_viewport(0.0, 0.0, w_px as f32, h_px as f32, 0.0, 1.0);
 
         let shared = if self.nearest { &pipe.bind_nearest } else { &pipe.bind_linear };
+        let ref_bg = self.ref_bind_group.as_deref().unwrap_or(self.bind_group.as_ref());
         render_pass.set_pipeline(&pipe.pipeline);
         render_pass.set_bind_group(0, shared, &[]);
         render_pass.set_bind_group(1, self.bind_group.as_ref(), &[]);
         render_pass.set_bind_group(2, self.lut_bind_group.as_ref(), &[]);
+        render_pass.set_bind_group(3, ref_bg, &[]);
         render_pass.draw(0..4, 0..1);
     }
 }
@@ -2430,12 +2564,40 @@ pub(super) fn upload_gpu_image_8bit(
 }
 
 // Helper to render an image with pan/zoom logic, from either backing store.
+/// Combine EXIF orientation and manual rotation/flip into `(total_steps, flip_h, flip_v, visual_size)`.
+fn resolved_orientation_and_size(
+    orientation: u8,
+    file_transform: crate::state::FileTransform,
+    texture_size: egui::Vec2,
+) -> (u8, bool, bool, egui::Vec2, f32) {
+    let manual_rot = file_transform.rotation.rem_euclid(4);
+    let (exif_steps, exif_flip_h, exif_flip_v): (u8, bool, bool) = match orientation {
+        2 => (0, true, false),
+        3 => (2, false, false),
+        4 => (0, false, true),
+        5 => (3, true, false),
+        6 => (1, false, false),
+        7 => (1, true, false),
+        8 => (3, false, false),
+        _ => (0, false, false),
+    };
+    let total_angle = (exif_steps as f32 + manual_rot as f32) * (PI / 2.0);
+    let total_steps = exif_steps.wrapping_add(manual_rot).rem_euclid(4);
+    let is_rotated_90_270 = total_steps == 1 || total_steps == 3;
+    let flip_h = exif_flip_h ^ file_transform.flip_horizontal;
+    let flip_v = exif_flip_v ^ file_transform.flip_vertical;
+    let visual_size =
+        if is_rotated_90_270 { egui::vec2(texture_size.y, texture_size.x) } else { texture_size };
+    (total_steps, flip_h, flip_v, visual_size, total_angle)
+}
+
 pub(super) fn render_image_texture(
     app: &mut GuiApp,
     ui: &mut egui::Ui,
     source: ImageSource,
     available_rect: egui::Rect,
     current_group_idx: usize,
+    compare_params: Option<CompareRenderParams>,
 ) {
     let texture_size = source.size();
     if texture_size.x <= 0.0 || texture_size.y <= 0.0 || !available_rect.is_positive() {
@@ -2449,30 +2611,9 @@ pub(super) fn render_image_texture(
     };
 
     let file_transform = app.state.get_current_file_transform();
-    let manual_rot = file_transform.rotation.rem_euclid(4);
-
-    let (exif_steps, exif_flip_h, exif_flip_v): (u8, bool, bool) = match orientation {
-        2 => (0, true, false),
-        3 => (2, false, false),
-        4 => (0, false, true),
-        5 => (3, true, false),
-        6 => (1, false, false),
-        7 => (1, true, false),
-        8 => (3, false, false),
-        _ => (0, false, false),
-    };
-
-    let manual_angle = manual_rot as f32 * (PI / 2.0);
-    let total_angle = exif_steps as f32 * (PI / 2.0) + manual_angle;
-
-    let total_steps = exif_steps.wrapping_add(manual_rot).rem_euclid(4);
+    let (total_steps, flip_h, flip_v, visual_size, total_angle) =
+        resolved_orientation_and_size(orientation, file_transform, texture_size);
     let is_rotated_90_270 = total_steps == 1 || total_steps == 3;
-    // EXIF mirrors combine with the user's manual flips
-    let flip_h = exif_flip_h ^ file_transform.flip_horizontal;
-    let flip_v = exif_flip_v ^ file_transform.flip_vertical;
-    // Determine Visual Size
-    let visual_size =
-        if is_rotated_90_270 { egui::vec2(texture_size.y, texture_size.x) } else { texture_size };
     // Calculate Zoom & Layout
     let (screen_w, screen_h) = (available_rect.width(), available_rect.height());
     let view_state = *app.group_views.get(&current_group_idx).unwrap_or(&GroupViewState::default());
@@ -2591,11 +2732,54 @@ pub(super) fn render_image_texture(
                     }
                 };
 
+                let (
+                    ref_bind_group,
+                    diff_mode,
+                    ref_uv_mat,
+                    ref_uv_off,
+                    ref_fit_scale,
+                    diff_gain,
+                    diff_strength,
+                    diff_threshold,
+                ) = if let Some(cmp) = compare_params {
+                    let (ref_steps, ref_flip_h, ref_flip_v, ref_visual_size, _) =
+                        resolved_orientation_and_size(
+                            cmp.ref_orientation,
+                            cmp.ref_transform,
+                            cmp.ref_size,
+                        );
+                    let (r_mat, r_off) =
+                        image_uv_transform(u32::from(ref_steps), ref_flip_h, ref_flip_v);
+                    let fit = super::compare::aspect_fit_scale(visual_size, ref_visual_size);
+                    (
+                        Some(cmp.ref_bind_group),
+                        cmp.diff_mode,
+                        r_mat,
+                        r_off,
+                        fit,
+                        cmp.diff_gain,
+                        cmp.diff_strength,
+                        cmp.diff_threshold,
+                    )
+                } else {
+                    (
+                        None,
+                        super::compare::SHADER_DIFF_OFF,
+                        [1.0, 0.0, 0.0, 1.0],
+                        [0.0, 0.0],
+                        [1.0, 1.0],
+                        1.0,
+                        0.0,
+                        0.0,
+                    )
+                };
+
                 painter.add(egui_wgpu::Callback::new_paint_callback(
                     draw_rect,
                     ImageCallback {
                         bind_group,
                         lut_bind_group,
+                        ref_bind_group,
                         target_rect,
                         uv_mat,
                         uv_off,
@@ -2609,13 +2793,20 @@ pub(super) fn render_image_texture(
                         peaking_color: app.gpu_tools.peaking_color.rgb_f32(),
                         domain_min,
                         domain_scale,
+                        diff_mode,
+                        ref_uv_mat,
+                        ref_uv_off,
+                        ref_fit_scale,
+                        diff_gain,
+                        diff_strength,
+                        diff_threshold,
                     },
                 ));
             }
         },
     }
 
-    if response.dragged()
+    if response.dragged_by(egui::PointerButton::Primary)
         && virtual_visual_size.x > f32::EPSILON
         && virtual_visual_size.y > f32::EPSILON
     {

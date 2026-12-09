@@ -71,6 +71,9 @@ pub enum InputIntent {
     ResetExposure,       // Key '0': reset live exposure to 0.0 EV
     CycleEyedropper,     // Key '5': 1px -> 5px circle -> Off
     ToggleTimeline,      // Key '6' in view mode: toggle Timeline / Date Scrubber bar
+    PinCompareA,         // Key '1': pin or unpin current image as Compare Reference [A]
+    ToggleCompareAB,     // Key '2': jump/toggle between Reference [A] and partner B (or prev)
+    CycleDiffMode,       // Ctrl+2: cycle GPU difference highlight mode
 }
 
 #[derive(Debug, Clone)]
@@ -627,7 +630,10 @@ impl AppState {
             | InputIntent::AdjustExposure(_)
             | InputIntent::ResetExposure
             | InputIntent::CycleEyedropper
-            | InputIntent::ToggleTimeline => { // handled in handle_dialogs
+            | InputIntent::ToggleTimeline
+            | InputIntent::PinCompareA
+            | InputIntent::ToggleCompareAB
+            | InputIntent::CycleDiffMode => { // handled in handle_dialogs
             },
             InputIntent::ChangeSortOrder(_) => {},
             InputIntent::ChangeGroupSort { order, identical_first } => {
