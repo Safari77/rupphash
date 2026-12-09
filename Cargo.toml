@@ -27,7 +27,7 @@ flate2 = { version = "1.1", features = [
 getrandom = "0.4"
 hayro = "0"
 hayro-syntax = "0"
-hayro-jpeg2000 = "0.5"
+hayro-jpeg2000 = "0"
 hex = "0.4"
 image-extras = { git = "https://github.com/Safari77/image-extras", branch = "main" }
 image = { version = "0.25", features = ["avif-native"] }
@@ -60,7 +60,7 @@ transpose = "0.2"
 trash = "5.4"
 tzf-rs = "2"
 unicode-width = "0.2"
-walkdir = "2.5"
+walkdir = "3"
 zerocopy = "0.8"
 zeroize = "1.9"
 zune-jpeg = "0.5"
