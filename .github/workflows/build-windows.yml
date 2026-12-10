@@ -25,364 +25,462 @@ jobs:
       id-token: write
       attestations: write
     steps:
-    - name: Log Runner Image and System Details
-      shell: powershell
-      run: |
-        $osInfo = Get-CimInstance Win32_OperatingSystem
-        $releaseTag = if ($env:ImageOS -and $env:ImageVersion) {
-            "$($env:ImageOS)/" + ($env:ImageVersion -replace '\.0$', '')
-        } else {
-            $null
-        }
+      - name: Log Runner Image and System Details
+        shell: powershell
+        run: |
+          $osInfo = Get-CimInstance Win32_OperatingSystem
+          $releaseTag = if ($env:ImageOS -and $env:ImageVersion) {
+              "$($env:ImageOS)/" + ($env:ImageVersion -replace '\.0$', '')
+          } else {
+              $null
+          }
 
-        Write-Host "================ RUNNER IMAGE DETAILS ================" -ForegroundColor Cyan
-        Write-Host "Runner Image Version : $env:ImageVersion"
-        Write-Host "Runner Image OS      : $env:ImageOS"
-        Write-Host "Runner Name          : $env:RUNNER_NAME"
-        Write-Host "Runner Architecture  : $env:RUNNER_ARCH"
-        Write-Host "Windows Caption      : $($osInfo.Caption)"
-        Write-Host "Windows Version      : $($osInfo.Version) (Build $($osInfo.BuildNumber))"
-        if ($releaseTag) {
-            Write-Host "Runner Release Notes : https://github.com/actions/runner-images/releases/tag/$releaseTag"
-        }
-        Write-Host "======================================================" -ForegroundColor Cyan
+          Write-Host "================ RUNNER IMAGE DETAILS ================" -ForegroundColor Cyan
+          Write-Host "Runner Image Version : $env:ImageVersion"
+          Write-Host "Runner Image OS      : $env:ImageOS"
+          Write-Host "Runner Name          : $env:RUNNER_NAME"
+          Write-Host "Runner Architecture  : $env:RUNNER_ARCH"
+          Write-Host "Windows Caption      : $($osInfo.Caption)"
+          Write-Host "Windows Version      : $($osInfo.Version) (Build $($osInfo.BuildNumber))"
+          if ($releaseTag) {
+              Write-Host "Runner Release Notes : https://github.com/actions/runner-images/releases/tag/$releaseTag"
+          }
+          Write-Host "======================================================" -ForegroundColor Cyan
 
-        # Export ImageVersion to GITHUB_ENV for runner-specific cache keying
-        Add-Content -Path $env:GITHUB_ENV -Value "RUNNER_IMG_VER=$($env:ImageVersion)" -Encoding utf8
+          # Export ImageVersion to GITHUB_ENV for runner-specific cache keying
+          Add-Content -Path $env:GITHUB_ENV -Value "RUNNER_IMG_VER=$($env:ImageVersion)" -Encoding utf8
 
-    # v7.0.1
-    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      # v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
 
-    - name: Update vcpkg Portfiles with retry because github is unreliable
-      id: vcpkg-step
-      shell: powershell
-      run: |
-        cd $env:VCPKG_ROOT
-        git checkout master
-        git pull --ff-only origin master
+      - name: Install Rust stable
+        # git ls-remote --heads --tags -- https://github.com/dtolnay/rust-toolchain.git
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: "x86_64-pc-windows-msvc"
 
-        # Capture current vcpkg commit so local git history contains the builtin-baseline SHA from vcpkg.json
-        $VcpkgCommit = (git rev-parse HEAD).Trim()
-        Add-Content -Path $env:GITHUB_OUTPUT -Value "commit=${VcpkgCommit}" -Encoding utf8
-        Add-Content -Path $env:GITHUB_ENV -Value "VCPKG_COMMIT=${VcpkgCommit}" -Encoding utf8
+      - name: Check for Existing Windows Asset
+        shell: powershell
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          # 1. Extract Version via cargo metadata
+          $Version = (cargo metadata --no-deps --format-version 1 | ConvertFrom-Json).packages[0].version.Trim()
+          if ($LASTEXITCODE -ne 0 -or -not $Version) {
+              Write-Error "Failed to extract a valid version string"
+              exit 1
+          }
 
-        # Retry loop to handle 503 download errors
-        $MaxRetries = 5
-        for ($i = 1; $i -le $MaxRetries; $i++) {
-            cmd /c "bootstrap-vcpkg.bat"
-            if ($LASTEXITCODE -eq 0) { break }
-            Start-Sleep -Seconds 10
-        }
-        if ($LASTEXITCODE -ne 0) {
-            Write-Error "Failed to bootstrap vcpkg after ${MaxRetries} attempts."
-            exit 1
-        }
+          $TagName = "v${Version}"
+          $TargetAsset = "phdupes-v${Version}-windows-static.exe"
 
-    - name: Ensure vcpkg binary cache dir exists
-      shell: powershell
-      run: New-Item -ItemType Directory -Force -Path $env:VCPKG_DEFAULT_BINARY_CACHE | Out-Null
+          Write-Host "Checking for asset: ${TargetAsset} in release ${TagName}"
 
-    - name: Cache vcpkg Binary Artifacts
-      # v6.1.0
-      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
-      with:
-        path: C:/vcpkg-cache
-        key: vcpkg-bin-${{ runner.os }}-${{ env.RUNNER_IMG_VER }}-${{ hashFiles('vcpkg.json') }}
-        restore-keys: |
-          vcpkg-bin-${{ runner.os }}-${{ env.RUNNER_IMG_VER }}-
+          # 2. Check if release exists
+          $ErrorActionPreference = 'Continue'
+          $ExistingAssets = gh release view "${TagName}" --json assets --jq '.assets[].name' 2>$null
+          $GhExitCode = $LASTEXITCODE
+          $ErrorActionPreference = 'Stop'
 
-    - name: Print Cached vcpkg Packages
-      shell: powershell
-      run: |
-        $CacheDir = $env:VCPKG_DEFAULT_BINARY_CACHE
+          if ($GhExitCode -eq 0) {
+              # Release exists, check for asset collision
+              $EscapedAsset = [regex]::Escape($TargetAsset)
+              if ($ExistingAssets -match $EscapedAsset) {
+                  if ('${{ inputs.dry_run }}' -eq 'true') {
+                      Write-Host "Dry run enabled: Asset '${TargetAsset}' exists in release ${TagName}, but continuing build." -ForegroundColor Yellow
+                  } else {
+                      Write-Error "CRITICAL: Asset '${TargetAsset}' already exists in release ${TagName}. Aborting to prevent overwrite."
+                      exit 1
+                  }
+              } else {
+                  Write-Host "Release exists, but Windows asset is missing. Proceeding to build."
+              }
+          } else {
+              # Release not found (Exit code 1)
+              Write-Host "Release ${TagName} does not exist yet. Proceeding to build."
+              # Reset global exit code so the step finishes successfully
+              $global:LASTEXITCODE = 0
+          }
 
-        $ZipFiles = Get-ChildItem -Path $CacheDir -Filter *.zip -Recurse
-        if ($ZipFiles.Count -eq 0) {
-            Write-Host "No cached binary packages found in $CacheDir." -ForegroundColor Yellow
-            exit 0
-        }
+          # 3. Export version to ENV for later steps
+          Add-Content -Path $env:GITHUB_ENV -Value "VERSION=${Version}" -Encoding utf8
 
-        Write-Host "Found $($ZipFiles.Count) cached vcpkg package archive(s):" -ForegroundColor Cyan
-        Add-Type -AssemblyName System.IO.Compression.FileSystem
+      - name: Update vcpkg Portfiles with retry because github is unreliable
+        id: vcpkg-step
+        shell: powershell
+        run: |
+          # Prepend VCPKG_ROOT to PATH so vcpkg resolves here instead of Visual Studio's bundled copy
+          Add-Content -Path $env:GITHUB_PATH -Value $env:VCPKG_ROOT -Encoding utf8
 
-        $Entries = foreach ($zip in $ZipFiles) {
-            $pkgName = "Unknown"
-            $pkgVer = "Unknown"
-            try {
-                $archive = [System.IO.Compression.ZipFile]::OpenRead($zip.FullName)
-                # Read SPDX metadata embedded by modern vcpkg
-                $spdx = $archive.Entries | Where-Object { $_.Name -eq 'vcpkg.spdx.json' } | Select-Object -First 1
-                if ($spdx) {
-                    $stream = $spdx.Open()
-                    $reader = [System.IO.StreamReader]::new($stream)
-                    $json = $reader.ReadToEnd() | ConvertFrom-Json
-                    $reader.Close()
-                    $stream.Close()
-                    $pkgName = $json.name
-                    $pkgVer = $json.versionInfo
-                } else {
-                    $shareEntry = $archive.Entries | Where-Object { $_.FullName -match '^share/([^/]+)/' } | Select-Object -First 1
-                    if ($shareEntry) { $pkgName = ($shareEntry.FullName -split '/')[1] }
-                }
-                $archive.Dispose()
-            } catch {}
+          cd $env:VCPKG_ROOT
+          git checkout master
 
-            [PSCustomObject]@{
-                Package  = $pkgName
-                Version  = $pkgVer
-                Size_MB  = [math]::Round($zip.Length / 1MB, 2)
-                Archive  = $zip.Name
-            }
-        }
+          # Retry loop for git pull (and unshallow if needed so baseline/versioning commits exist locally)
+          $MaxRetries = 5
+          for ($i = 1; $i -le $MaxRetries; $i++) {
+              $IsShallow = (git rev-parse --is-shallow-repository).Trim()
+              if ($IsShallow -eq "true") {
+                  git fetch --unshallow origin master
+                  if ($LASTEXITCODE -eq 0) {
+                      git merge --ff-only origin/master
+                  }
+              } else {
+                  git pull --ff-only origin master
+              }
+              if ($LASTEXITCODE -eq 0) { break }
+              Write-Warning "vcpkg git update attempt $i of ${MaxRetries} failed (exit code: $LASTEXITCODE). Retrying in 10s..."
+              Start-Sleep -Seconds 10
+          }
+          if ($LASTEXITCODE -ne 0) {
+              Write-Error "Failed to update vcpkg git repository after ${MaxRetries} attempts."
+              exit 1
+          }
 
-        $Entries | Format-Table -AutoSize
+          # Capture current vcpkg commit so local git history contains the builtin-baseline SHA from vcpkg.json
+          $VcpkgCommit = (git rev-parse HEAD).Trim()
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "commit=${VcpkgCommit}" -Encoding utf8
+          Add-Content -Path $env:GITHUB_ENV -Value "VCPKG_COMMIT=${VcpkgCommit}" -Encoding utf8
 
-    - name: Setup pkg-config and NASM
-      shell: powershell
-      run: |
-        # Helper function to install Chocolatey packages with retries to handle transient 503 errors
-        function Install-ChocoPackageWithRetry {
-            param (
-                [string]$PackageName,
-                [string]$ExpectedPath = "",
-                [int]$MaxRetries = 5,
-                [int]$DelaySeconds = 10
-            )
-            for ($i = 1; $i -le $MaxRetries; $i++) {
-                Write-Host "Attempt $i of ${MaxRetries}: Installing $PackageName via Chocolatey..."
-                choco install $PackageName --yes --no-progress --fail-on-unfound
+          # Retry loop to handle 503 download errors
+          for ($i = 1; $i -le $MaxRetries; $i++) {
+              cmd /c "bootstrap-vcpkg.bat"
+              if ($LASTEXITCODE -eq 0) { break }
+              Start-Sleep -Seconds 10
+          }
+          if ($LASTEXITCODE -ne 0) {
+              Write-Error "Failed to bootstrap vcpkg after ${MaxRetries} attempts."
+              exit 1
+          }
 
-                # Chocolatey can exit with 0 on feed errors (0/0 packages installed), so verify on disk
-                $targetExists = if ($ExpectedPath) {
-                    Test-Path $ExpectedPath
-                } else {
-                    Test-Path "C:\ProgramData\chocolatey\lib\$PackageName"
-                }
+      - name: Ensure vcpkg binary cache dir exists
+        shell: powershell
+        run: New-Item -ItemType Directory -Force -Path $env:VCPKG_DEFAULT_BINARY_CACHE | Out-Null
 
-                if ($LASTEXITCODE -eq 0 -and $targetExists) {
-                    Write-Host "Successfully installed $PackageName." -ForegroundColor Green
-                    return $true
-                }
+      - name: Cache vcpkg Binary Artifacts
+        # v6.1.0
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: C:/vcpkg-cache
+          key: vcpkg-bin-${{ runner.os }}-${{ env.RUNNER_IMG_VER }}-${{ hashFiles('vcpkg.json') }}
+          restore-keys: |
+            vcpkg-bin-${{ runner.os }}-${{ env.RUNNER_IMG_VER }}-
 
-                if ($i -lt $MaxRetries) {
-                    Write-Warning "Installation of $PackageName failed (exit code: $LASTEXITCODE, found on disk: $targetExists). Retrying in $DelaySeconds seconds..."
-                    Start-Sleep -Seconds $DelaySeconds
-                }
-            }
-            return $false
-        }
+      - name: Print Cached vcpkg Packages
+        shell: powershell
+        run: |
+          $CacheDir = $env:VCPKG_DEFAULT_BINARY_CACHE
 
-        # 1. Ensure NASM is on PATH (pre-installed on Windows runners at C:\Program Files\NASM)
-        if (Test-Path "C:\Program Files\NASM\nasm.exe") {
-            Add-Content -Path $env:GITHUB_PATH -Value "C:\Program Files\NASM" -Encoding utf8
-        } elseif (Test-Path "C:\ProgramData\chocolatey\bin\nasm.exe") {
-            Add-Content -Path $env:GITHUB_PATH -Value "C:\ProgramData\chocolatey\bin" -Encoding utf8
-        } else {
-            $nasmInstalled = Install-ChocoPackageWithRetry -PackageName "nasm" -ExpectedPath "C:\ProgramData\chocolatey\bin\nasm.exe"
-            if ($nasmInstalled) {
-                Add-Content -Path $env:GITHUB_PATH -Value "C:\ProgramData\chocolatey\bin" -Encoding utf8
-            } else {
-                # Fallback: install nasm via MSYS2 pacman if Chocolatey feed remains unavailable
-                Write-Host "Attempting fallback for nasm via MSYS2 pacman..."
-                if (Test-Path "C:\msys64\usr\bin\pacman.exe") {
-                    & "C:\msys64\usr\bin\pacman.exe" -S --noconfirm --needed mingw-w64-x86_64-nasm
-                    if (Test-Path "C:\msys64\mingw64\bin\nasm.exe") {
-                        Add-Content -Path $env:GITHUB_PATH -Value "C:\msys64\mingw64\bin" -Encoding utf8
-                    }
-                }
-            }
-        }
+          $ZipFiles = Get-ChildItem -Path $CacheDir -Filter *.zip -Recurse
+          if ($ZipFiles.Count -eq 0) {
+              Write-Host "No cached binary packages found in $CacheDir." -ForegroundColor Yellow
+              exit 0
+          }
 
-        # 2. Locate or install pkg-config, then pin PKG_CONFIG env and directory to GITHUB_PATH
-        $PkgConfigPath = ""
-        $CandidatePaths = @(
-            "C:\msys64\mingw64\bin\pkg-config.exe",
-            "C:\msys64\ucrt64\bin\pkg-config.exe",
-            "C:\msys64\usr\bin\pkg-config.exe",
-            "C:\ProgramData\chocolatey\bin\pkg-config.exe"
-        )
+          Write-Host "Found $($ZipFiles.Count) cached vcpkg package archive(s):" -ForegroundColor Cyan
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
 
-        foreach ($Path in $CandidatePaths) {
-            if (Test-Path $Path) {
-                $PkgConfigPath = $Path
-                break
-            }
-        }
+          $Entries = foreach ($zip in $ZipFiles) {
+              $pkgName = "Unknown"
+              $pkgVer = "Unknown"
+              try {
+                  $archive = [System.IO.Compression.ZipFile]::OpenRead($zip.FullName)
+                  # Read SPDX metadata embedded by modern vcpkg
+                  $spdx = $archive.Entries | Where-Object { $_.Name -eq 'vcpkg.spdx.json' } | Select-Object -First 1
+                  if ($spdx) {
+                      $stream = $spdx.Open()
+                      $reader = [System.IO.StreamReader]::new($stream)
+                      $json = $reader.ReadToEnd() | ConvertFrom-Json
+                      $reader.Close()
+                      $stream.Close()
+                      $pkgName = $json.name
+                      $pkgVer = $json.versionInfo
+                  } else {
+                      $shareEntry = $archive.Entries | Where-Object { $_.FullName -match '^share/([^/]+)/' } | Select-Object -First 1
+                      if ($shareEntry) { $pkgName = ($shareEntry.FullName -split '/')[1] }
+                  }
+                  $archive.Dispose()
+              } catch {}
 
-        if (-not $PkgConfigPath) {
-            Write-Host "pkg-config not found in standard paths. Installing via Chocolatey..."
-            $pkgConfigInstalled = Install-ChocoPackageWithRetry -PackageName "pkgconfiglite" -ExpectedPath "C:\ProgramData\chocolatey\bin\pkg-config.exe"
-            if ($pkgConfigInstalled) {
-                $PkgConfigPath = "C:\ProgramData\chocolatey\bin\pkg-config.exe"
-            } else {
-                # Fallback: install pkgconf via MSYS2 pacman if Chocolatey feed remains unavailable
-                Write-Host "Attempting fallback for pkg-config via MSYS2 pacman..."
-                if (Test-Path "C:\msys64\usr\bin\pacman.exe") {
-                    & "C:\msys64\usr\bin\pacman.exe" -S --noconfirm --needed mingw-w64-x86_64-pkgconf
-                    if (Test-Path "C:\msys64\mingw64\bin\pkg-config.exe") {
-                        $PkgConfigPath = "C:\msys64\mingw64\bin\pkg-config.exe"
-                    }
-                }
-            }
-        }
+              [PSCustomObject]@{
+                  Package  = $pkgName
+                  Version  = $pkgVer
+                  Size_MB  = [math]::Round($zip.Length / 1MB, 2)
+                  Archive  = $zip.Name
+              }
+          }
 
-        if ($PkgConfigPath) {
-            $PkgConfigDir = Split-Path -Parent $PkgConfigPath
-            Write-Host "Using pkg-config from: $PkgConfigPath"
-            Add-Content -Path $env:GITHUB_PATH -Value $PkgConfigDir -Encoding utf8
-            Add-Content -Path $env:GITHUB_ENV -Value "PKG_CONFIG=$PkgConfigPath" -Encoding utf8
-        } else {
-            Write-Error "Failed to locate or install pkg-config"
-            exit 1
-        }
+          $Entries | Format-Table -AutoSize
 
-    - name: Check for Existing Windows Asset
-      shell: powershell
-      env:
-        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      run: |
-        # 1. Extract Version via cargo metadata
-        $Version = (cargo metadata --no-deps --format-version 1 | ConvertFrom-Json).packages[0].version.Trim()
-        if ($LASTEXITCODE -ne 0 -or -not $Version) {
-            Write-Error "Failed to extract a valid version string"
-            exit 1
-        }
+      - name: Setup pkg-config and NASM
+        shell: powershell
+        run: |
+          # Helper function to install Chocolatey packages with retries to handle transient 503 errors
+          function Install-ChocoPackageWithRetry {
+              param (
+                  [string]$PackageName,
+                  [string]$ExpectedPath = "",
+                  [int]$MaxRetries = 5,
+                  [int]$DelaySeconds = 10
+              )
+              for ($i = 1; $i -le $MaxRetries; $i++) {
+                  Write-Host "Attempt $i of ${MaxRetries}: Installing $PackageName via Chocolatey..."
+                  choco install $PackageName --yes --no-progress --fail-on-unfound
 
-        $TagName = "v${Version}"
-        $TargetAsset = "phdupes-v${Version}-windows-static.exe"
+                  # Chocolatey can exit with 0 on feed errors (0/0 packages installed), so verify on disk
+                  $targetExists = if ($ExpectedPath) {
+                      Test-Path $ExpectedPath
+                  } else {
+                      Test-Path "C:\ProgramData\chocolatey\lib\$PackageName"
+                  }
 
-        Write-Host "Checking for asset: ${TargetAsset} in release ${TagName}"
+                  if ($LASTEXITCODE -eq 0 -and $targetExists) {
+                      Write-Host "Successfully installed $PackageName." -ForegroundColor Green
+                      return $true
+                  }
 
-        # 2. Check if release exists
-        $ErrorActionPreference = 'Continue'
-        $ExistingAssets = gh release view "${TagName}" --json assets --jq '.assets[].name' 2>$null
-        $GhExitCode = $LASTEXITCODE
-        $ErrorActionPreference = 'Stop'
+                  if ($i -lt $MaxRetries) {
+                      Write-Warning "Installation of $PackageName failed (exit code: $LASTEXITCODE, found on disk: $targetExists). Retrying in $DelaySeconds seconds..."
+                      Start-Sleep -Seconds $DelaySeconds
+                  }
+              }
+              return $false
+          }
 
-        if ($GhExitCode -eq 0) {
-            # Release exists, check for asset collision
-            $EscapedAsset = [regex]::Escape($TargetAsset)
-            if ($ExistingAssets -match $EscapedAsset) {
-                if ('${{ inputs.dry_run }}' -eq 'true') {
-                    Write-Host "Dry run enabled: Asset '${TargetAsset}' exists in release ${TagName}, but continuing build." -ForegroundColor Yellow
-                } else {
-                    Write-Error "CRITICAL: Asset '${TargetAsset}' already exists in release ${TagName}. Aborting to prevent overwrite."
-                    exit 1
-                }
-            } else {
-                Write-Host "Release exists, but Windows asset is missing. Proceeding to build."
-            }
-        } else {
-            # Release not found (Exit code 1)
-            Write-Host "Release ${TagName} does not exist yet. Proceeding to build."
-            # Reset global exit code so the step finishes successfully
-            $global:LASTEXITCODE = 0
-        }
+          # 1. Ensure NASM is on PATH (pre-installed on Windows runners at C:\Program Files\NASM)
+          if (Test-Path "C:\Program Files\NASM\nasm.exe") {
+              Add-Content -Path $env:GITHUB_PATH -Value "C:\Program Files\NASM" -Encoding utf8
+          } elseif (Test-Path "C:\ProgramData\chocolatey\bin\nasm.exe") {
+              Add-Content -Path $env:GITHUB_PATH -Value "C:\ProgramData\chocolatey\bin" -Encoding utf8
+          } else {
+              $nasmInstalled = Install-ChocoPackageWithRetry -PackageName "nasm" -ExpectedPath "C:\ProgramData\chocolatey\bin\nasm.exe"
+              if ($nasmInstalled) {
+                  Add-Content -Path $env:GITHUB_PATH -Value "C:\ProgramData\chocolatey\bin" -Encoding utf8
+              } else {
+                  # Fallback: install nasm via MSYS2 pacman if Chocolatey feed remains unavailable
+                  Write-Host "Attempting fallback for nasm via MSYS2 pacman..."
+                  if (Test-Path "C:\msys64\usr\bin\pacman.exe") {
+                      & "C:\msys64\usr\bin\pacman.exe" -S --noconfirm --needed mingw-w64-x86_64-nasm
+                      if (Test-Path "C:\msys64\mingw64\bin\nasm.exe") {
+                          Add-Content -Path $env:GITHUB_PATH -Value "C:\msys64\mingw64\bin" -Encoding utf8
+                      }
+                  }
+              }
+          }
 
-        # 3. Export version to ENV for later steps
-        Add-Content -Path $env:GITHUB_ENV -Value "VERSION=${Version}" -Encoding utf8
+          # 2. Locate or install pkg-config, then pin PKG_CONFIG env and directory to GITHUB_PATH
+          $PkgConfigPath = ""
+          $CandidatePaths = @(
+              "C:\msys64\mingw64\bin\pkg-config.exe",
+              "C:\msys64\ucrt64\bin\pkg-config.exe",
+              "C:\msys64\usr\bin\pkg-config.exe",
+              "C:\ProgramData\chocolatey\bin\pkg-config.exe"
+          )
 
-    - name: Install Dependencies
-      run: |
-        New-Item -ItemType Directory -Force -Path $env:VCPKG_DEFAULT_BINARY_CACHE | Out-Null
-        vcpkg integrate install
-        vcpkg install --triplet x64-windows-static --x-install-root="C:/vcpkg/installed"
+          foreach ($Path in $CandidatePaths) {
+              if (Test-Path $Path) {
+                  $PkgConfigPath = $Path
+                  break
+              }
+          }
 
-    - name: Extract Versions for build.rs
-      shell: powershell
-      run: |
-        # 1. Get raw output from vcpkg
-        # Output looks like: "dav1d:x64-windows-static       1.5.1        AV1 decoder..."
-        $Dav1dInfo = vcpkg list --x-install-root="C:/vcpkg/installed" dav1d:x64-windows-static
-        $HeifInfo = vcpkg list --x-install-root="C:/vcpkg/installed" libheif:x64-windows-static
-        $AomInfo = vcpkg list --x-install-root="C:/vcpkg/installed" aom:x64-windows-static
+          if (-not $PkgConfigPath) {
+              Write-Host "pkg-config not found in standard paths. Installing via Chocolatey..."
+              $pkgConfigInstalled = Install-ChocoPackageWithRetry -PackageName "pkgconfiglite" -ExpectedPath "C:\ProgramData\chocolatey\bin\pkg-config.exe"
+              if ($pkgConfigInstalled) {
+                  $PkgConfigPath = "C:\ProgramData\chocolatey\bin\pkg-config.exe"
+              } else {
+                  # Fallback: install pkgconf via MSYS2 pacman if Chocolatey feed remains unavailable
+                  Write-Host "Attempting fallback for pkg-config via MSYS2 pacman..."
+                  if (Test-Path "C:\msys64\usr\bin\pacman.exe") {
+                      & "C:\msys64\usr\bin\pacman.exe" -S --noconfirm --needed mingw-w64-x86_64-pkgconf
+                      if (Test-Path "C:\msys64\mingw64\bin\pkg-config.exe") {
+                          $PkgConfigPath = "C:\msys64\mingw64\bin\pkg-config.exe"
+                      }
+                  }
+              }
+          }
 
-        # 2. Parse the version using Regex
-        # We look for the first non-whitespace string after the package name
-        if ($Dav1dInfo -match "dav1d:x64-windows-static\s+([^\s]+)") {
-            $Dav1dVer = $matches[1]
-        } else {
-            $Dav1dVer = "Unknown"
-        }
+          if ($PkgConfigPath) {
+              $PkgConfigDir = Split-Path -Parent $PkgConfigPath
+              Write-Host "Using pkg-config from: $PkgConfigPath"
+              Add-Content -Path $env:GITHUB_PATH -Value $PkgConfigDir -Encoding utf8
+              Add-Content -Path $env:GITHUB_ENV -Value "PKG_CONFIG=$PkgConfigPath" -Encoding utf8
+          } else {
+              Write-Error "Failed to locate or install pkg-config"
+              exit 1
+          }
 
-        if ($HeifInfo -match "libheif:x64-windows-static\s+([^\s]+)") {
-            $HeifVer = $matches[1]
-        } else {
-            $HeifVer = "Unknown"
-        }
+      - name: Install Dependencies
+        id: vcpkg-install
+        shell: powershell
+        run: |
+          $VcpkgExe = Join-Path $env:VCPKG_ROOT "vcpkg.exe"
+          New-Item -ItemType Directory -Force -Path $env:VCPKG_DEFAULT_BINARY_CACHE | Out-Null
+          & $VcpkgExe integrate install
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $VcpkgExe install --triplet x64-windows-static "--x-install-root=C:/vcpkg/installed"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-        if ($AomInfo -match "aom:x64-windows-static\s+([^\s]+)") {
-            $AomVer = $matches[1]
-        } else {
-            $AomVer = "Unknown"
-        }
+      - name: Print vcpkg Ninja and Build Logs
+        if: always()
+        shell: powershell
+        env:
+          INSTALL_OUTCOME: ${{ steps.vcpkg-install.outcome }}
+        run: |
+          $BuildTrees = Join-Path $env:VCPKG_ROOT "buildtrees"
+          if (-not (Test-Path $BuildTrees)) {
+              Write-Host "No vcpkg buildtrees directory found at $BuildTrees (packages restored from binary cache or step skipped)." -ForegroundColor Yellow
+              exit 0
+          }
 
-        $Dav1dVer = $Dav1dVer.Trim()
-        $HeifVer = $HeifVer.Trim()
-        $AomVer = $AomVer.Trim()
+          $IsFailure = ($env:INSTALL_OUTCOME -eq "failure")
 
-        Write-Host "Detected dav1d: ${Dav1dVer}"
-        Write-Host "Detected libheif: ${HeifVer}"
-        Write-Host "Detected aom: ${AomVer}"
+          # 1. Collect vcpkg Ninja execution logs (package-*.log, install-*.log, build-*.log) plus config/Meson/CMake logs on failure
+          $StepLogs = @(
+              Get-ChildItem -Path $BuildTrees -Recurse -File -ErrorAction SilentlyContinue |
+                  Where-Object {
+                      $_.Length -gt 0 -and (
+                          $_.Name -like "package-*.log" -or
+                          $_.Name -like "install-*.log" -or
+                          $_.Name -like "build-*.log" -or
+                          ($IsFailure -and (
+                              $_.Name -like "config-*.log" -or
+                              $_.Name -eq "meson-log.txt" -or
+                              $_.Name -eq "CMakeError.log"
+                          ))
+                      )
+                  } |
+                  Sort-Object LastWriteTime
+          )
 
-        Add-Content -Path $env:GITHUB_ENV -Value "EXT_DAV1D_VER=${Dav1dVer}" -Encoding utf8
-        Add-Content -Path $env:GITHUB_ENV -Value "EXT_HEIF_VER=${HeifVer}" -Encoding utf8
-        Add-Content -Path $env:GITHUB_ENV -Value "EXT_AOM_VER=${AomVer}" -Encoding utf8
-        Add-Content -Path $env:GITHUB_ENV -Value "EXT_DAV1D_HASH=Managed by vcpkg.json (x64-windows-static)" -Encoding utf8
-        Add-Content -Path $env:GITHUB_ENV -Value "EXT_HEIF_HASH=Managed by vcpkg.json (x64-windows-static)" -Encoding utf8
-        Add-Content -Path $env:GITHUB_ENV -Value "EXT_AOM_HASH=Managed by vcpkg.json (x64-windows-static)" -Encoding utf8
+          # 2. Collect Ninja internal target/timing logs (.ninja_log)
+          $NinjaStateLogs = @(
+              Get-ChildItem -Path $BuildTrees -Filter ".ninja_log" -Recurse -File -Force -ErrorAction SilentlyContinue |
+                  Where-Object { $_.Length -gt 0 } |
+                  Sort-Object LastWriteTime
+          )
 
-    - name: Install Rust stable
-      # git ls-remote --heads --tags -- https://github.com/dtolnay/rust-toolchain.git
-      uses: dtolnay/rust-toolchain@stable
-      with:
-        targets: "x86_64-pc-windows-msvc"
+          if ($StepLogs.Count -eq 0 -and $NinjaStateLogs.Count -eq 0) {
+              Write-Host "No Ninja or buildtree logs were generated (ports restored from binary cache)." -ForegroundColor Yellow
+              exit 0
+          }
 
-    - name: Build Binary
-      shell: powershell
-      env:
-        DAV1D_STATIC: "1"
-        LIBHEIF_STATIC: "1"
-        LIBAOM_STATIC: "1"
-        PKG_CONFIG_PATH: "C:/vcpkg/installed/x64-windows-static/lib/pkgconfig"
-        PKG_CONFIG_ALL_STATIC: "1"
-        RUSTFLAGS: "-C target-feature=+crt-static"
-        VCPKGRS_TRIPLET: x64-windows-static
-      run: |
-        # Verify pkg-config executes properly
-        & $env:PKG_CONFIG --version
-        if (Test-Path "${env:PKG_CONFIG_PATH}/dav1d.pc") {
-            Write-Host "Found static dav1d.pc" -ForegroundColor Green
-        } else {
-            Write-Error "Could not find dav1d.pc in static path!"
-            exit 1
-        }
-        cargo build --release --verbose --features staticbuild --target x86_64-pc-windows-msvc --bin phdupes
+          foreach ($Log in $StepLogs) {
+              $RelPath = $Log.FullName.Substring($BuildTrees.Length).TrimStart('\', '/')
+              if ($IsFailure) {
+                  Write-Host "==================== NINJA / BUILD LOG: $RelPath ====================" -ForegroundColor Red
+                  Get-Content -LiteralPath $Log.FullName -Tail 300
+                  Write-Host "=====================================================================" -ForegroundColor Red
+              } else {
+                  Write-Host "::group::Ninja build output: $RelPath ($([math]::Round($Log.Length / 1KB, 1)) KB)"
+                  Get-Content -LiteralPath $Log.FullName -Tail 200
+                  Write-Host "::endgroup::"
+              }
+          }
 
-    - name: Stage Artifacts
-      shell: powershell
-      run: |
-        # VERSION is already in env from previous step
-        New-Item -ItemType Directory -Force -Path "staging"
-        $Src = "target/x86_64-pc-windows-msvc/release/phdupes.exe"
-        $Dest = "staging/phdupes-v${env:VERSION}-windows-static.exe"
-        Copy-Item -Path $Src -Destination $Dest
-        Write-Host "Bundled Static Exe: ${Dest}"
-        Get-ChildItem "staging/"
+          foreach ($NLog in $NinjaStateLogs) {
+              $RelPath = $NLog.FullName.Substring($BuildTrees.Length).TrimStart('\', '/')
+              if ($IsFailure) {
+                  Write-Host "==================== .ninja_log: $RelPath ====================" -ForegroundColor Yellow
+                  Get-Content -LiteralPath $NLog.FullName -Tail 150
+                  Write-Host "==============================================================" -ForegroundColor Yellow
+              } else {
+                  Write-Host "::group::Ninja target log (.ninja_log): $RelPath"
+                  Get-Content -LiteralPath $NLog.FullName -Tail 150
+                  Write-Host "::endgroup::"
+              }
+          }
 
-    - name: Attest Build Provenance
-      if: ${{ !inputs.dry_run }}
-      # v4.2.2
-      uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6
-      with:
-        subject-path: "staging/phdupes-v${{ env.VERSION }}-windows-static.exe"
+      - name: Extract Versions for build.rs
+        shell: powershell
+        run: |
+          # 1. Get raw output from vcpkg (Out-String ensures -match populates $matches on multi-line feature output)
+          # Output looks like: "dav1d:x64-windows-static       1.5.5        AV1 decoder..."
+          $VcpkgExe = Join-Path $env:VCPKG_ROOT "vcpkg.exe"
+          $Dav1dInfo = (& $VcpkgExe list "--x-install-root=C:/vcpkg/installed" dav1d:x64-windows-static) | Out-String
+          $HeifInfo = (& $VcpkgExe list "--x-install-root=C:/vcpkg/installed" libheif:x64-windows-static) | Out-String
+          $AomInfo = (& $VcpkgExe list "--x-install-root=C:/vcpkg/installed" aom:x64-windows-static) | Out-String
 
-    - name: Publish Release
-      if: ${{ !inputs.dry_run }}
-      # v3.0.3
-      uses: softprops/action-gh-release@efb35369e0ad2afab669f228072c1b0d510eae64
-      with:
-        tag_name: v${{ env.VERSION }}
-        files: staging/*
-        draft: true
-        prerelease: false
+          # 2. Parse the version using Regex
+          # We look for the first non-whitespace string after the package name
+          if ($Dav1dInfo -match "dav1d:x64-windows-static\s+([^\s]+)") {
+              $Dav1dVer = $matches[1]
+          } else {
+              $Dav1dVer = "Unknown"
+          }
+
+          if ($HeifInfo -match "libheif:x64-windows-static\s+([^\s]+)") {
+              $HeifVer = $matches[1]
+          } else {
+              $HeifVer = "Unknown"
+          }
+
+          if ($AomInfo -match "aom:x64-windows-static\s+([^\s]+)") {
+              $AomVer = $matches[1]
+          } else {
+              $AomVer = "Unknown"
+          }
+
+          $Dav1dVer = $Dav1dVer.Trim()
+          $HeifVer = $HeifVer.Trim()
+          $AomVer = $AomVer.Trim()
+
+          Write-Host "Detected dav1d: ${Dav1dVer}"
+          Write-Host "Detected libheif: ${HeifVer}"
+          Write-Host "Detected aom: ${AomVer}"
+
+          Add-Content -Path $env:GITHUB_ENV -Value "EXT_DAV1D_VER=${Dav1dVer}" -Encoding utf8
+          Add-Content -Path $env:GITHUB_ENV -Value "EXT_HEIF_VER=${HeifVer}" -Encoding utf8
+          Add-Content -Path $env:GITHUB_ENV -Value "EXT_AOM_VER=${AomVer}" -Encoding utf8
+          Add-Content -Path $env:GITHUB_ENV -Value "EXT_DAV1D_HASH=Managed by vcpkg.json (x64-windows-static)" -Encoding utf8
+          Add-Content -Path $env:GITHUB_ENV -Value "EXT_HEIF_HASH=Managed by vcpkg.json (x64-windows-static)" -Encoding utf8
+          Add-Content -Path $env:GITHUB_ENV -Value "EXT_AOM_HASH=Managed by vcpkg.json (x64-windows-static)" -Encoding utf8
+
+      - name: Build Binary
+        shell: powershell
+        env:
+          DAV1D_STATIC: "1"
+          LIBHEIF_STATIC: "1"
+          LIBAOM_STATIC: "1"
+          PKG_CONFIG_PATH: "C:/vcpkg/installed/x64-windows-static/lib/pkgconfig"
+          PKG_CONFIG_ALL_STATIC: "1"
+          RUSTFLAGS: "-C target-feature=+crt-static"
+          VCPKGRS_TRIPLET: x64-windows-static
+        run: |
+          # Verify pkg-config executes properly
+          & $env:PKG_CONFIG --version
+          if (Test-Path "${env:PKG_CONFIG_PATH}/dav1d.pc") {
+              Write-Host "Found static dav1d.pc" -ForegroundColor Green
+          } else {
+              Write-Error "Could not find dav1d.pc in static path!"
+              exit 1
+          }
+          cargo build --release --verbose --features staticbuild --target x86_64-pc-windows-msvc --bin phdupes
+
+      - name: Stage Artifacts
+        shell: powershell
+        run: |
+          # VERSION is already in env from previous step
+          New-Item -ItemType Directory -Force -Path "staging"
+          $Src = "target/x86_64-pc-windows-msvc/release/phdupes.exe"
+          $Dest = "staging/phdupes-v${env:VERSION}-windows-static.exe"
+          Copy-Item -Path $Src -Destination $Dest
+          Write-Host "Bundled Static Exe: ${Dest}"
+          Get-ChildItem "staging/"
+
+      - name: Attest Build Provenance
+        if: ${{ !inputs.dry_run }}
+        # v4.2.2
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6
+        with:
+          subject-path: "staging/phdupes-v${{ env.VERSION }}-windows-static.exe"
+
+      - name: Publish Release
+        if: ${{ !inputs.dry_run }}
+        # v3.0.3
+        uses: softprops/action-gh-release@efb35369e0ad2afab669f228072c1b0d510eae64
+        with:
+          tag_name: v${{ env.VERSION }}
+          files: staging/*
+          draft: true
+          prerelease: false

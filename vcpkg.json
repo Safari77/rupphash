@@ -2,9 +2,12 @@
   "$schema": "https://raw.githubusercontent.com/microsoft/vcpkg-tool/main/docs/vcpkg.schema.json",
   "name": "phdupes",
   "version-string": "0.1.0",
-  "builtin-baseline": "664933b8d385dfc01f4e0cdff4c7c74e71f6a740",
+  "builtin-baseline": "c36b16e186507d561b18f6034d98639ec123cfda",
   "dependencies": [
-    "dav1d",
+    {
+      "name": "dav1d",
+      "version>=": "1.5.5"
+    },
     "aom",
     "libde265",
     "x265",
