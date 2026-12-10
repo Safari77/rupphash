@@ -1,6 +1,6 @@
 [package]
 name = "rupphash"
-version = "0.9.6"
+version = "0.9.7"
 publish = false
 edition = "2024"
 license = "GPL-3.0-only AND Apache-2.0"
