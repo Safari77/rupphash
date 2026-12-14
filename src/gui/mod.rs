@@ -1,4 +1,5 @@
 mod app;
+mod batch_rename;
 mod compare;
 mod dialogs;
 mod fonts;

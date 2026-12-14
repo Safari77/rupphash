@@ -341,6 +341,8 @@ pub struct GuiApp {
     pub(super) forensics: super::forensics::ForensicsState,
     // Interactive Wavelet Shadow / HDR enhancement state (key '8')
     pub(super) shadow_enhance: super::shadow_enhance::ShadowEnhanceState,
+    // Session-scoped category-tagged batch rename state (Alt+1..5, R / Shift+R)
+    pub(super) batch_rename: super::batch_rename::BatchRenameState,
     // Last frame's top-right HUD rect, used so right-clicking the HUD doesn't trigger Peek A
     last_hud_rect: Option<egui::Rect>,
 
@@ -636,6 +638,7 @@ impl GuiApp {
             compare: super::compare::CompareState::default(),
             forensics: super::forensics::ForensicsState::new(),
             shadow_enhance: super::shadow_enhance::ShadowEnhanceState::new(),
+            batch_rename: super::batch_rename::BatchRenameState::new(),
             last_hud_rect: None,
         }
     }
@@ -1236,6 +1239,8 @@ impl GuiApp {
             self.stack_state.clear_files();
             self.timeline.mark_dirty();
             self.compare.clear_paths();
+            self.batch_rename.clear_tags();
+            self.batch_rename.clear_preview_cache();
 
             // Background directory scanning with batch database lookups
             let sort_order = self.view_mode_sort.clone().unwrap_or_else(|| "name".to_string());
@@ -1551,6 +1556,7 @@ impl GuiApp {
         self.compare.sync_renamed_path(old_path, new_path);
         self.forensics.rename_path(old_path, new_path);
         self.shadow_enhance.rename_path(old_path, new_path);
+        self.batch_rename.migrate_path(old_path, new_path);
         self.clear_retry_state_for_path(old_path);
     }
 
@@ -3018,12 +3024,16 @@ impl GuiApp {
             self.stack_state.clear_files();
             self.timeline.mark_dirty();
             self.compare.clear_paths();
+            self.batch_rename.clear_tags();
+            self.batch_rename.clear_preview_cache();
             self.state.is_loading = count > 0;
             self.cache_dirty = true;
             self.last_preload_pos = None;
         } else {
             // Duplicate mode: trigger full rescan
             self.state.marked_for_deletion.clear();
+            self.batch_rename.clear_tags();
+            self.batch_rename.clear_preview_cache();
             self.state.is_loading = true;
         }
     }
@@ -3633,6 +3643,7 @@ impl GuiApp {
             filter.sync_removed_paths(removed);
         }
         self.compare.sync_removed_paths(removed);
+        self.batch_rename.remove_paths(removed);
         if self.stack_state.enabled {
             self.stack_state.sync_removed_paths(removed);
             if let Some(ref mut filter) = self.similar_filter {
@@ -3743,6 +3754,383 @@ impl GuiApp {
         self.cache_dirty = true;
         let trimmed = new_stem.trim();
         self.set_status(format!("Renamed stack ({} files) to '{trimmed}'", completed.len()), false);
+    }
+
+    /// Toggle rename category tag `1..=5` on `path` (or all members of its RAW stack).
+    pub(super) fn toggle_rename_tag_path(&mut self, path: &std::path::Path, tag: u8) {
+        let paths: Vec<PathBuf> = self
+            .stack_state
+            .stack_for_path(path)
+            .map_or_else(|| vec![path.to_path_buf()], |s| s.all_paths());
+        let tagged = self.batch_rename.toggle_tag_paths(&paths, tag);
+        let counts = self.batch_rename.tag_counts();
+        let bucket_count =
+            tag.checked_sub(1).and_then(|i| counts.get(usize::from(i)).copied()).unwrap_or(0);
+        let prefix = self.batch_rename.prefix_for_tag(tag).trim();
+        let prefix_hint =
+            if prefix.is_empty() { String::new() } else { format!(" (\"{prefix}\")") };
+        if tagged {
+            let suffix = if paths.len() > 1 {
+                format!(" (stack: {} files)", paths.len())
+            } else {
+                String::new()
+            };
+            self.set_status(
+                format!("Tagged [{tag}]{prefix_hint}{suffix} — {bucket_count} file(s) in [{tag}]"),
+                false,
+            );
+        } else {
+            self.set_status(
+                format!("Cleared tag [{tag}] — {bucket_count} file(s) remaining in [{tag}]"),
+                false,
+            );
+        }
+    }
+
+    /// Assign rename category tag `1..=5` unconditionally on `path` (or all members of its RAW
+    /// stack). Used by inline `[1..5]` buttons inside the Batch Rename preview rows.
+    pub(super) fn assign_rename_tag_path(&mut self, path: &std::path::Path, tag: u8) {
+        let paths: Vec<PathBuf> = self
+            .stack_state
+            .stack_for_path(path)
+            .map_or_else(|| vec![path.to_path_buf()], |s| s.all_paths());
+        self.batch_rename.assign_tag_paths(&paths, tag);
+    }
+
+    /// Toggle rename category tag `1..=5` on the currently selected file or stack.
+    pub(super) fn toggle_rename_tag_current(&mut self, tag: u8) {
+        if let Some(cur_path) = self.state.get_current_image_path().cloned() {
+            self.toggle_rename_tag_path(&cur_path, tag);
+        }
+    }
+
+    /// Clear any rename category tag on `path` (or all members of its RAW stack).
+    pub(super) fn clear_rename_tag_path(&mut self, path: &std::path::Path) {
+        let paths: Vec<PathBuf> = self
+            .stack_state
+            .stack_for_path(path)
+            .map_or_else(|| vec![path.to_path_buf()], |s| s.all_paths());
+        if self.batch_rename.clear_tag_paths(&paths) {
+            self.set_status("Cleared rename tag.".to_string(), false);
+        }
+    }
+
+    /// Clear any rename category tag on the currently selected file or stack.
+    pub(super) fn clear_rename_tag_current(&mut self) {
+        if let Some(cur_path) = self.state.get_current_image_path().cloned() {
+            self.clear_rename_tag_path(&cur_path);
+        }
+    }
+
+    /// Synchronize GUI state, caches, active groups, and RAW stacks after a batch of filesystem
+    /// renames `(old_path, new_path)` completes.
+    fn apply_completed_renames(&mut self, completed: &[(PathBuf, PathBuf)], log_tag: &str) {
+        if completed.is_empty() {
+            return;
+        }
+        let current_path = self.state.get_current_image_path().cloned();
+        let rename_map: HashMap<PathBuf, PathBuf> = completed.iter().cloned().collect();
+        for (old_path, new_path) in completed {
+            eprintln!("[{log_tag}] OK {} -> {}", old_path.display(), new_path.display());
+            self.migrate_renamed_path(old_path, new_path);
+        }
+
+        for group in &mut self.state.groups {
+            for file in group {
+                if let Some(new_path) = rename_map.get(&file.path) {
+                    file.path = new_path.clone();
+                }
+            }
+        }
+
+        let new_active_path =
+            current_path.as_ref().map(|p| rename_map.get(p).cloned().unwrap_or_else(|| p.clone()));
+
+        if self.stack_state.enabled {
+            self.stack_state.sync_renamed_paths(completed);
+            let collapsed = self.stack_state.rebuild_from_full();
+            if let Some(ref mut filter) = self.similar_filter {
+                let filtered = filter.rebuild_filtered();
+                let target_idx = new_active_path
+                    .as_deref()
+                    .and_then(|p| filtered.iter().position(|f| f.path == p))
+                    .unwrap_or(self.state.current_file_idx)
+                    .min(filtered.len().saturating_sub(1));
+                self.file_index =
+                    filtered.iter().enumerate().map(|(idx, f)| (f.unique_file_id, idx)).collect();
+                self.state.groups = vec![filtered];
+                self.state.current_file_idx = target_idx;
+            } else {
+                let target_idx = new_active_path
+                    .as_deref()
+                    .and_then(|p| collapsed.iter().position(|f| f.path == p))
+                    .unwrap_or(self.state.current_file_idx)
+                    .min(collapsed.len().saturating_sub(1));
+                self.file_index =
+                    collapsed.iter().enumerate().map(|(idx, f)| (f.unique_file_id, idx)).collect();
+                self.state.groups = vec![collapsed];
+                self.state.current_file_idx = target_idx;
+            }
+        }
+
+        self.search_index_dirty = true;
+        self.timeline.mark_dirty();
+        self.state.selection_changed = true;
+        self.last_preload_pos = None;
+        self.cache_dirty = true;
+    }
+
+    /// Execute a validated batch rename plan, keep the dialog open with a full outcome report,
+    /// and synchronize all GUI state, caches, and stacks.
+    pub(super) fn perform_batch_rename(&mut self, plan: &super::batch_rename::BatchRenamePlan) {
+        let marked_bucket_sources: HashSet<PathBuf> = plan
+            .items
+            .iter()
+            .filter(|it| {
+                it.bucket == super::batch_rename::RenameBucket::Marked && it.old_path != it.new_path
+            })
+            .map(|it| it.old_path.clone())
+            .collect();
+        let separator_used = self.batch_rename.rules.separator.clone();
+
+        let completed = match super::batch_rename::execute_batch_rename(plan) {
+            Ok(done) => done,
+            Err(msg) => {
+                let entries: Vec<super::batch_rename::RenameOutcomeEntry> = plan
+                    .items
+                    .iter()
+                    .filter(|it| it.old_path != it.new_path)
+                    .map(|it| super::batch_rename::RenameOutcomeEntry {
+                        old_path: it.old_path.clone(),
+                        new_path: it.new_path.clone(),
+                        error: Some(msg.clone()),
+                    })
+                    .collect();
+                self.batch_rename.last_report = Some(super::batch_rename::LastRenameReport {
+                    title: "Batch Rename Failed (Changes Rolled Back)".to_string(),
+                    entries,
+                    succeeded: Vec::new(),
+                    separator_used,
+                    is_undoable: false,
+                });
+                self.batch_rename.show_result_view = true;
+                self.batch_rename.invalidate_dir_cache();
+                self.set_status("Batch rename failed (rolled back).".to_string(), true);
+                return;
+            },
+        };
+
+        if completed.is_empty() {
+            self.set_status("Batch rename: no filenames changed.".to_string(), false);
+            return;
+        }
+
+        let rename_map: HashMap<PathBuf, PathBuf> = completed.iter().cloned().collect();
+        self.apply_completed_renames(&completed, "BATCH-RENAME");
+
+        if self.batch_rename.rules.clear_tags_after_rename {
+            let renamed_new_paths: HashSet<PathBuf> =
+                completed.iter().map(|(_, new_p)| new_p.clone()).collect();
+            self.batch_rename.remove_paths(&renamed_new_paths);
+            for old_marked in &marked_bucket_sources {
+                if let Some(new_p) = rename_map.get(old_marked) {
+                    self.state.marked_for_deletion.remove(new_p);
+                }
+            }
+        }
+        self.batch_rename.manual_order_overrides.clear();
+        self.batch_rename.invalidate_dir_cache();
+
+        let entries: Vec<super::batch_rename::RenameOutcomeEntry> = completed
+            .iter()
+            .map(|(old_p, new_p)| super::batch_rename::RenameOutcomeEntry {
+                old_path: old_p.clone(),
+                new_path: new_p.clone(),
+                error: None,
+            })
+            .collect();
+        let count = completed.len();
+        self.batch_rename.last_report = Some(super::batch_rename::LastRenameReport {
+            title: format!("Batch Rename Complete ({count} file(s))"),
+            entries,
+            succeeded: completed,
+            separator_used,
+            is_undoable: true,
+        });
+        // Keep the dialog open to show all renamed/errored files + Undo + Auto-fix Zero-Pad.
+        self.batch_rename.dialog_open = true;
+        self.batch_rename.show_result_view = true;
+        self.set_status(format!("Batch renamed {count} file(s)."), false);
+    }
+
+    /// Best-effort undo of the most recent batch rename (and any zero-pad fix applied to it).
+    pub(super) fn perform_undo_batch_rename(&mut self) {
+        let Some((pairs, separator_used)) = self
+            .batch_rename
+            .last_report
+            .as_ref()
+            .filter(|r| r.is_undoable && !r.succeeded.is_empty())
+            .map(|r| (r.succeeded.clone(), r.separator_used.clone()))
+        else {
+            self.set_status("Nothing to undo.".to_string(), true);
+            return;
+        };
+
+        let outcome = super::batch_rename::execute_undo_best_effort(&pairs);
+        self.apply_completed_renames(&outcome.restored, "BATCH-UNDO");
+        self.batch_rename.invalidate_dir_cache();
+
+        let restored_count = outcome.restored.len();
+        let failed_count = outcome.failed.len();
+
+        let mut entries: Vec<super::batch_rename::RenameOutcomeEntry> =
+            Vec::with_capacity(restored_count.saturating_add(failed_count));
+        for (cur, orig) in &outcome.restored {
+            entries.push(super::batch_rename::RenameOutcomeEntry {
+                old_path: cur.clone(),
+                new_path: orig.clone(),
+                error: None,
+            });
+        }
+        for (cur, orig, err) in &outcome.failed {
+            eprintln!("[BATCH-UNDO] FAIL {} -> {}: {err}", cur.display(), orig.display());
+            entries.push(super::batch_rename::RenameOutcomeEntry {
+                old_path: cur.clone(),
+                new_path: orig.clone(),
+                error: Some(err.clone()),
+            });
+        }
+
+        let title = if failed_count == 0 {
+            format!("Undo Complete ({restored_count} file(s) restored)")
+        } else {
+            format!("Undo Partial ({restored_count} restored, {failed_count} failed)")
+        };
+
+        self.batch_rename.last_report = Some(super::batch_rename::LastRenameReport {
+            title,
+            entries,
+            succeeded: Vec::new(),
+            separator_used,
+            is_undoable: false,
+        });
+
+        if failed_count > 0 || self.batch_rename.dialog_open {
+            self.batch_rename.dialog_open = true;
+            self.batch_rename.show_result_view = true;
+        }
+
+        if failed_count == 0 {
+            self.set_status(format!("Undid rename for {restored_count} file(s)."), false);
+        } else {
+            self.set_status(
+                format!("Undo restored {restored_count} file(s), {failed_count} failed."),
+                true,
+            );
+        }
+    }
+
+    /// Execute the post-rename Auto-Fix Zero-Pad plan and fold its moves into the Undo history.
+    pub(super) fn perform_autofix_zeropad(
+        &mut self,
+        pad_plan: &super::batch_rename::AutoFixPadPlan,
+    ) {
+        let completed = match super::batch_rename::execute_autofix_zeropad(pad_plan) {
+            Ok(done) => done,
+            Err(msg) => {
+                self.state.error_popup =
+                    Some(format!("Auto-fix zero-pad failed (rolled back):\n\n{msg}"));
+                return;
+            },
+        };
+        if completed.is_empty() {
+            return;
+        }
+
+        self.apply_completed_renames(&completed, "BATCH-ZEROPAD");
+        self.batch_rename.invalidate_dir_cache();
+
+        let count = completed.len();
+        let pad_map: HashMap<PathBuf, PathBuf> = completed.iter().cloned().collect();
+        let mut updated_succeeded: Vec<(PathBuf, PathBuf)> =
+            self.batch_rename.last_report.as_ref().map(|r| r.succeeded.clone()).unwrap_or_default();
+        let mut tracked_sources: HashSet<PathBuf> = HashSet::new();
+        for (_, cur) in &mut updated_succeeded {
+            if let Some(new_p) = pad_map.get(cur) {
+                tracked_sources.insert(cur.clone());
+                *cur = new_p.clone();
+            }
+        }
+        for (old_p, new_p) in &completed {
+            if !tracked_sources.contains(old_p) {
+                updated_succeeded.push((old_p.clone(), new_p.clone()));
+            }
+        }
+
+        let sep = self.batch_rename.last_report.as_ref().map_or_else(
+            || self.batch_rename.rules.separator.clone(),
+            |r| r.separator_used.clone(),
+        );
+        let entries: Vec<super::batch_rename::RenameOutcomeEntry> = completed
+            .iter()
+            .map(|(old_p, new_p)| super::batch_rename::RenameOutcomeEntry {
+                old_path: old_p.clone(),
+                new_path: new_p.clone(),
+                error: None,
+            })
+            .collect();
+
+        self.batch_rename.last_report = Some(super::batch_rename::LastRenameReport {
+            title: format!("Zero-Pad Fix Applied ({count} file(s))"),
+            entries,
+            succeeded: updated_succeeded,
+            separator_used: sep,
+            is_undoable: true,
+        });
+        self.batch_rename.show_result_view = true;
+        self.set_status(format!("Zero-padded {count} file(s)."), false);
+    }
+
+    /// Apply the `Ctrl+A` Bulk Tag action across `matched_paths` (expanding RAW stacks atomically).
+    pub(super) fn apply_bulk_tag(
+        &mut self,
+        matched_paths: &[PathBuf],
+        target: super::batch_rename::BulkTagTarget,
+    ) {
+        let mut expanded: Vec<PathBuf> = Vec::with_capacity(matched_paths.len());
+        let mut seen: HashSet<PathBuf> = HashSet::with_capacity(matched_paths.len());
+        for p in matched_paths {
+            if let Some(stack) = self.stack_state.stack_for_path(p) {
+                for sp in stack.all_paths() {
+                    if seen.insert(sp.clone()) {
+                        expanded.push(sp);
+                    }
+                }
+            } else if seen.insert(p.clone()) {
+                expanded.push(p.clone());
+            }
+        }
+
+        let count = expanded.len();
+        match target {
+            super::batch_rename::BulkTagTarget::Tag(tag) => {
+                for p in &expanded {
+                    self.batch_rename.assign_tag_paths(std::slice::from_ref(p), tag);
+                }
+                self.set_status(format!("Bulk tagged {count} file(s) with [{tag}]."), false);
+            },
+            super::batch_rename::BulkTagTarget::ClearTags => {
+                self.batch_rename.clear_tag_paths(&expanded);
+                self.set_status(format!("Cleared tags on {count} file(s)."), false);
+            },
+            super::batch_rename::BulkTagTarget::SpaceMark => {
+                for p in expanded {
+                    self.state.marked_for_deletion.insert(p);
+                }
+                self.set_status(format!("Marked {count} file(s) with [M]."), false);
+            },
+        }
+        self.batch_rename.bulk_tag.open = false;
     }
 
     /// Jump to the next (`forward = true`) or previous (`forward = false`) sort-aware section
@@ -4174,9 +4562,22 @@ impl GuiApp {
                         (None, false) => String::new(),
                     };
 
+                let tags_status = if self.batch_rename.has_any_tags() {
+                    let counts = self.batch_rename.tag_counts();
+                    let parts: Vec<String> = counts
+                        .iter()
+                        .enumerate()
+                        .filter(|&(_, &c)| c > 0)
+                        .map(|(i, c)| format!("[{}]:{c}", i.saturating_add(1)))
+                        .collect();
+                    format!(" | Tags: {} [R: rename]", parts.join(" "))
+                } else {
+                    String::new()
+                };
+
                 ui.horizontal(|ui| {
                     ui.label(format!(
-                        "W: {}{} | Z: Zoom{}{}{}{}{}{}{}{}{}{}{}{}{}{}",
+                        "W: {}{} | Z: Zoom{}{}{}{}{}{}{}{}{}{}{}{}{}{}{}",
                         mode_str,
                         extra,
                         rel_tag,
@@ -4192,7 +4593,8 @@ impl GuiApp {
                         inspect_status,
                         eye_status,
                         stack_status,
-                        compare_status
+                        compare_status,
+                        tags_status
                     ));
                     ui.separator();
                     ui.label(pos_str);
@@ -4532,6 +4934,17 @@ impl GuiApp {
             }
         ));
 
+        // Rename category tag info
+        if let Some(tag) = self.batch_rename.tag_for(&file.path) {
+            let prefix = self.batch_rename.prefix_for_tag(tag).trim();
+            let text = if prefix.is_empty() {
+                format!("rename tag: [{tag}]")
+            } else {
+                format!("rename tag: [{tag}] (prefix: \"{prefix}\")")
+            };
+            ui.colored_label(super::batch_rename::tag_color(tag), text);
+        }
+
         // Stack companions info when RAW stacking is active
         if let Some(stack) = self.stack_state.stack_for_path(&file.path) {
             let names: Vec<String> = stack
@@ -4782,10 +5195,14 @@ impl GuiApp {
         };
 
         let mut action_rename = false;
+        let mut action_batch_rename = false;
         let mut action_delete = false;
         let mut copy_path_target: Option<String> = None;
         let mut copy_extended_target: Option<String> = None;
         let mut pin_compare_target: Option<PathBuf> = None;
+        let mut tag_action_target: Option<(PathBuf, Option<u8>)> = None;
+        let tag_prefixes_snapshot = self.batch_rename.tag_prefixes.clone();
+        let has_any_rename_tags = self.batch_rename.has_any_tags();
 
         // --- 6. RENDER LOOP ---
         // Base absolute Y uses our safe captured coordinate
@@ -4926,6 +5343,8 @@ impl GuiApp {
                     // Fixed width so the filename column stays aligned
                     // whether or not the flag is present.
                     let quality_flag = if is_low_quality { "! " } else { "  " };
+                    let rename_tag = self.batch_rename.tag_for(&file.path);
+                    let tag_badge = rename_tag.map(|t| format!("[{t}] ")).unwrap_or_default();
                     let is_pinned_a = self.compare.is_pinned_a(&file.path);
                     let pin_badge = if is_pinned_a { "[A] " } else { "" };
 
@@ -4960,7 +5379,7 @@ impl GuiApp {
                     // Calculate available width for filename (header_rect minus marker width minus padding)
                     let font_id = egui::TextStyle::Monospace.resolve(ui.style());
                     let marker_galley = ui.painter().layout_no_wrap(
-                        format!("{}{}{}", marker_text, quality_flag, pin_badge),
+                        format!("{}{}{}{}", marker_text, quality_flag, tag_badge, pin_badge),
                         font_id.clone(),
                         egui::Color32::WHITE,
                     );
@@ -5029,6 +5448,14 @@ impl GuiApp {
                             ui.spacing_mut().item_spacing.x = 0.0;
                             ui.label(marker_rich);
                             ui.label(quality_rich);
+                            if let Some(tag) = rename_tag {
+                                ui.label(
+                                    egui::RichText::new(&tag_badge)
+                                        .family(egui::FontFamily::Monospace)
+                                        .strong()
+                                        .color(super::batch_rename::tag_color(tag)),
+                                );
+                            }
                             if is_pinned_a {
                                 ui.label(
                                     egui::RichText::new("[A] ")
@@ -5114,11 +5541,14 @@ impl GuiApp {
                     let context_menu_logic =
                         |ui: &mut egui::Ui,
                          action_rename: &mut bool,
+                         action_batch_rename: &mut bool,
                          action_delete: &mut bool,
                          copy_target: &mut Option<String>,
                          copy_extended: &mut Option<String>,
                          pin_target: &mut Option<PathBuf>,
+                         tag_target: &mut Option<(PathBuf, Option<u8>)>,
                          is_pinned: bool,
+                         current_tag: Option<u8>,
                          path: &std::path::Path,
                          content_hash: &[u8; 32],
                          pdqhash: Option<[u8; 32]>| {
@@ -5135,6 +5565,44 @@ impl GuiApp {
                                 ui.close();
                                 *action_rename = true;
                             }
+                            if has_any_rename_tags
+                                && ui.button("Batch Rename... (Shift+R)").clicked()
+                            {
+                                ui.close();
+                                *action_batch_rename = true;
+                            }
+                            ui.menu_button("Rename Tag (Alt+1..5)", |ui| {
+                                for tag_idx in 1..=super::batch_rename::TAG_COUNT as u8 {
+                                    let prefix = tag_prefixes_snapshot
+                                        .get(usize::from(tag_idx.saturating_sub(1)))
+                                        .map_or("", String::as_str)
+                                        .trim();
+                                    let check =
+                                        if current_tag == Some(tag_idx) { "✓ " } else { "  " };
+                                    let label = if prefix.is_empty() {
+                                        format!("{check}[{tag_idx}] (Alt+{tag_idx})")
+                                    } else {
+                                        format!("{check}[{tag_idx}] {prefix} (Alt+{tag_idx})")
+                                    };
+                                    if ui
+                                        .button(
+                                            egui::RichText::new(label)
+                                                .color(super::batch_rename::tag_color(tag_idx)),
+                                        )
+                                        .clicked()
+                                    {
+                                        ui.close();
+                                        *tag_target = Some((path.to_path_buf(), Some(tag_idx)));
+                                    }
+                                }
+                                if current_tag.is_some() {
+                                    ui.separator();
+                                    if ui.button("Clear Tag (Alt+0)").clicked() {
+                                        ui.close();
+                                        *tag_target = Some((path.to_path_buf(), None));
+                                    }
+                                }
+                            });
                             if ui.button("Copy full path").clicked() {
                                 ui.close();
                                 *copy_target = Some(path.to_string_lossy().into_owned());
@@ -5173,11 +5641,14 @@ impl GuiApp {
                         context_menu_logic(
                             ui,
                             &mut action_rename,
+                            &mut action_batch_rename,
                             &mut action_delete,
                             &mut copy_path_target,
                             &mut copy_extended_target,
                             &mut pin_compare_target,
+                            &mut tag_action_target,
                             is_pinned_a,
+                            rename_tag,
                             &file.path,
                             &file.content_hash,
                             file.pdqhash,
@@ -5188,11 +5659,14 @@ impl GuiApp {
                         context_menu_logic(
                             ui,
                             &mut action_rename,
+                            &mut action_batch_rename,
                             &mut action_delete,
                             &mut copy_path_target,
                             &mut copy_extended_target,
                             &mut pin_compare_target,
+                            &mut tag_action_target,
                             is_pinned_a,
+                            rename_tag,
                             &file.path,
                             &file.content_hash,
                             file.pdqhash,
@@ -5228,6 +5702,17 @@ impl GuiApp {
             self.completion_index = 0;
             self.rename_focus_requested = false;
             self.state.handle_input(InputIntent::StartRename);
+        }
+        if action_batch_rename {
+            let has_marked = !self.state.marked_for_deletion.is_empty();
+            self.batch_rename.open_dialog(false, has_marked);
+        }
+        if let Some((target_path, tag_opt)) = tag_action_target {
+            if let Some(tag) = tag_opt {
+                self.toggle_rename_tag_path(&target_path, tag);
+            } else {
+                self.clear_rename_tag_path(&target_path);
+            }
         }
         if action_delete {
             self.state.handle_input(InputIntent::DeleteImmediate);
@@ -5391,6 +5876,8 @@ impl GuiApp {
 
         central_panel.show(ui, |ui| {
             let available_rect = ui.available_rect_before_wrap();
+            let legend_current_path = current_image_path.clone();
+            let mut gpu_hud_rect: Option<egui::Rect> = None;
 
             if let Some(path) = current_image_path {
                 // 0a. Check Slideshow Shader Transitions (Ken Burns / Swirl Out)
@@ -5479,6 +5966,8 @@ impl GuiApp {
                         let can_peek = !self.state.is_any_dialog_open()
                             && !self.show_dir_picker
                             && !self.show_move_input
+                            && !self.batch_rename.dialog_open
+                            && !self.batch_rename.bulk_tag.open
                             && ref_path.is_some();
                         self.compare.peek_a_held = in_canvas && secondary_down && can_peek;
 
@@ -5807,6 +6296,7 @@ impl GuiApp {
                     lut_name,
                     lut_count,
                 );
+                gpu_hud_rect = hud_actions.hud_rect;
                 self.last_hud_rect = hud_actions.hud_rect;
                 if hud_actions.cycle_lut && !self.state.lut_names.is_empty() {
                     self.state.handle_input(InputIntent::CycleLut);
@@ -5877,7 +6367,34 @@ impl GuiApp {
                     self.set_status(status, false);
                 }
             } else {
+                self.last_hud_rect = None;
                 ui.centered_and_justified(|ui| ui.label("No image selected"));
+            }
+
+            // Optional top-right Rename Tag Legend HUD (shown when prefixes are defined or files
+            // are tagged and the Batch Rename dialog is closed).
+            let legend_actions = super::batch_rename::render_tag_legend_hud(
+                ui,
+                available_rect,
+                gpu_hud_rect,
+                &mut self.batch_rename,
+                legend_current_path.as_deref(),
+            );
+            if let Some(lr) = legend_actions.hud_rect {
+                self.last_hud_rect = Some(match self.last_hud_rect {
+                    Some(existing) => existing.union(lr),
+                    None => lr,
+                });
+            }
+            if let Some(tag) = legend_actions.toggle_tag {
+                self.toggle_rename_tag_current(tag);
+            }
+            if let Some(force_all) = legend_actions.open_dialog_force_all {
+                let has_marked = !self.state.marked_for_deletion.is_empty();
+                self.batch_rename.open_dialog(force_all, has_marked);
+            }
+            if legend_actions.undo_clicked {
+                self.perform_undo_batch_rename();
             }
         });
     }
@@ -6797,6 +7314,103 @@ mod tests {
             app.state.get_current_image_path().map(PathBuf::as_path),
             Some(z_canon.as_path())
         );
+        Ok(())
+    }
+
+    #[test]
+    fn batch_rename_updates_groups_marks_and_tags() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let p_old = dir.path().join("img_old.jpg");
+        let p_new = dir.path().join("img_new.jpg");
+        let p_cat2 = dir.path().join("other.png");
+        std::fs::write(&p_old, b"old-bytes")?;
+        std::fs::write(&p_new, b"new-bytes")?;
+        std::fs::write(&p_cat2, b"cat2-bytes")?;
+
+        let (mut app, _rx) =
+            make_test_app(dir.path(), false, vec![p_new.clone(), p_old.clone(), p_cat2.clone()])?;
+        if let Some(group) = app.state.groups.first_mut() {
+            if let Some(f0) = group.get_mut(0) {
+                f0.modified = Timestamp::from_second(2000)?;
+                f0.exif_timestamp = Some(2000);
+            }
+            if let Some(f1) = group.get_mut(1) {
+                f1.modified = Timestamp::from_second(1000)?;
+                f1.exif_timestamp = Some(1000);
+            }
+            if let Some(f2) = group.get_mut(2) {
+                f2.modified = Timestamp::from_second(3000)?;
+            }
+        }
+
+        // Tag p_new and p_old as category [1], and p_cat2 as category [2].
+        // Also Space-mark p_old to verify marked_for_deletion migrates cleanly without being cleared.
+        app.state.marked_for_deletion.insert(p_old.clone());
+        app.toggle_rename_tag_path(&p_new, 1);
+        app.toggle_rename_tag_path(&p_old, 1);
+        app.toggle_rename_tag_path(&p_cat2, 2);
+
+        if let Some(p) =
+            app.batch_rename.prefix_for_bucket_mut(super::super::batch_rename::RenameBucket::Tag(1))
+        {
+            *p = "holiday".to_string();
+        }
+        if let Some(p) =
+            app.batch_rename.prefix_for_bucket_mut(super::super::batch_rename::RenameBucket::Tag(2))
+        {
+            *p = "cover".to_string();
+        }
+
+        let plan = super::super::batch_rename::plan_batch_rename(
+            &mut app.batch_rename,
+            &app.state.groups,
+            &app.state.marked_for_deletion,
+            &app.stack_state,
+        );
+        assert!(plan.can_execute());
+        app.perform_batch_rename(&plan);
+
+        // Dialog stays open in result view after executing, with undo enabled.
+        assert!(app.batch_rename.dialog_open);
+        assert!(app.batch_rename.show_result_view);
+        assert!(app.batch_rename.can_undo());
+
+        let expected_1 = dir.path().join("holiday_1.jpg");
+        let expected_2 = dir.path().join("holiday_2.jpg");
+        let expected_3 = dir.path().join("cover_1.png");
+        assert_eq!(std::fs::read(&expected_1)?, b"old-bytes");
+        assert_eq!(std::fs::read(&expected_2)?, b"new-bytes");
+        assert_eq!(std::fs::read(&expected_3)?, b"cat2-bytes");
+
+        // Groups updated in place, tags cleared (default clear_tags_after_rename = true),
+        // and Space-mark migrated to the new path.
+        assert!(!app.batch_rename.has_any_tags());
+        assert!(app.state.marked_for_deletion.contains(&expected_1));
+        assert!(!app.state.marked_for_deletion.contains(&p_old));
+        let group_paths: Vec<PathBuf> = app
+            .state
+            .groups
+            .first()
+            .map(|g| g.iter().map(|f| f.path.clone()).collect())
+            .unwrap_or_default();
+        assert_eq!(group_paths, vec![expected_2.clone(), expected_1.clone(), expected_3]);
+
+        // Apply Auto-Fix Zero-Pad (2 digits) on top of the rename, then Undo all in one step!
+        app.batch_rename.autofix_pad_mode = super::super::batch_rename::ZeroPadMode::Fixed(2);
+        app.batch_rename.autofix_include_siblings = false;
+        let pad_plan = super::super::batch_rename::plan_autofix_zeropad(&mut app.batch_rename);
+        assert!(pad_plan.can_execute());
+        app.perform_autofix_zeropad(&pad_plan);
+        assert!(dir.path().join("holiday_01.jpg").exists());
+        assert!(dir.path().join("holiday_02.jpg").exists());
+        assert!(dir.path().join("cover_01.png").exists());
+
+        // Undo reverses BOTH the zero-pad fix AND the original rename back to original filenames!
+        app.perform_undo_batch_rename();
+        assert_eq!(std::fs::read(&p_old)?, b"old-bytes");
+        assert_eq!(std::fs::read(&p_new)?, b"new-bytes");
+        assert_eq!(std::fs::read(&p_cat2)?, b"cat2-bytes");
+        assert!(app.state.marked_for_deletion.contains(&p_old));
         Ok(())
     }
 }

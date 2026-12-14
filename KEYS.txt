@@ -25,9 +25,21 @@ M                    : Move ALL marked files to target dir (with confirm)
                        when prompted.
 Shift-M              : Force re-enter Move target directory even if already set
 Delete               : Delete the currently selected file immediately
-R                    : Rename the currently selected file
+Alt + 1..5           : Toggle rename category tag [1]..[5] on current file/stack
+                       (independent of Space mark; session-only)
+Alt + 0              : Clear rename category tag on current file/stack
+Ctrl + A             : Open Bulk Tag dialog (assign tag [1]..[5], clear tags, or
+                       mark [M] across all visible files, group, or search results,
+                       with optional case-insensitive filename regex)
+Ctrl + Z             : Undo the most recent batch rename (best-effort; reports any
+                       files that could not be restored)
+R                    : Rename currently selected file/stack, OR open Batch Rename
+                       dialog when files are tagged (Alt+1..5) or >=2 files are marked
+Shift + R            : Open Batch Rename / Session Tag Rules dialog anytime
+                       (pre-define tag prefixes & suffix rules for the session)
 Ctrl + L             : Reload/Rescan the file list
-Right-Click (List)   : Open context menu (Pin Compare [A], Rename, Copy full path, Delete)
+Right-Click (List)   : Open context menu (Pin Compare [A], Rename, Rename Tag,
+                       Batch Rename, Copy full path, Delete)
 
 SEARCH
 ------------------------------------------------------------------------------

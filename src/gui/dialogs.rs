@@ -28,6 +28,14 @@ pub(super) fn handle_input(
 
     // Input handling
     if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        if app.batch_rename.bulk_tag.open {
+            app.batch_rename.bulk_tag.open = false;
+            return;
+        }
+        if app.batch_rename.dialog_open {
+            app.batch_rename.close_dialog();
+            return;
+        }
         if app.show_move_input {
             app.show_move_input = false;
             // Completion state is per-dialog-session; leaving it behind makes
@@ -67,7 +75,7 @@ pub(super) fn handle_input(
             *intent.borrow_mut() = Some(InputIntent::Quit);
         }
     }
-    if app.show_move_input {
+    if app.show_move_input || app.batch_rename.dialog_open || app.batch_rename.bulk_tag.open {
         return;
     }
 
@@ -355,7 +363,66 @@ pub(super) fn handle_input(
             *intent.borrow_mut() = Some(InputIntent::CycleZoom);
         }
         if plain && ctx.input(|i| i.key_pressed(egui::Key::R)) {
-            *intent.borrow_mut() = Some(InputIntent::StartRename);
+            if ctx.input(|i| i.modifiers.shift) {
+                *intent.borrow_mut() = Some(InputIntent::OpenBatchRename { force_all_tags: true });
+            } else if app.batch_rename.has_any_tags() || app.state.marked_for_deletion.len() >= 2 {
+                *intent.borrow_mut() = Some(InputIntent::OpenBatchRename { force_all_tags: false });
+            } else {
+                *intent.borrow_mut() = Some(InputIntent::StartRename);
+            }
+        }
+        // Alt+1..5: toggle rename category tags 1..5; Alt+0: clear tag on current file/stack
+        if ctx.input(|i| {
+            i.modifiers.alt && !i.modifiers.ctrl && !i.modifiers.command && !i.modifiers.shift
+        }) && !app.state.is_any_dialog_open()
+            && !app.show_move_input
+            && !app.show_dir_picker
+        {
+            let tag_key = ctx.input(|i| {
+                if i.key_pressed(egui::Key::Num1) {
+                    Some(Some(1))
+                } else if i.key_pressed(egui::Key::Num2) {
+                    Some(Some(2))
+                } else if i.key_pressed(egui::Key::Num3) {
+                    Some(Some(3))
+                } else if i.key_pressed(egui::Key::Num4) {
+                    Some(Some(4))
+                } else if i.key_pressed(egui::Key::Num5) {
+                    Some(Some(5))
+                } else if i.key_pressed(egui::Key::Num0) {
+                    Some(None)
+                } else {
+                    None
+                }
+            });
+            if let Some(opt_tag) = tag_key {
+                *intent.borrow_mut() = Some(match opt_tag {
+                    Some(t) => InputIntent::ToggleRenameTag(t),
+                    None => InputIntent::ClearRenameTag,
+                });
+            }
+        }
+        if ctx.input(|i| {
+            (i.modifiers.ctrl || i.modifiers.command)
+                && !i.modifiers.alt
+                && !i.modifiers.shift
+                && i.key_pressed(egui::Key::Z)
+        }) && !app.state.is_any_dialog_open()
+            && !app.show_move_input
+            && !app.show_dir_picker
+        {
+            *intent.borrow_mut() = Some(InputIntent::UndoLastBatchRename);
+        }
+        if ctx.input(|i| {
+            (i.modifiers.ctrl || i.modifiers.command)
+                && !i.modifiers.alt
+                && !i.modifiers.shift
+                && i.key_pressed(egui::Key::A)
+        }) && !app.state.is_any_dialog_open()
+            && !app.show_move_input
+            && !app.show_dir_picker
+        {
+            *intent.borrow_mut() = Some(InputIntent::OpenBulkTag);
         }
         if ctx.input(|i| (i.modifiers.ctrl || i.modifiers.command) && i.key_pressed(egui::Key::L)) {
             *intent.borrow_mut() = Some(InputIntent::RefreshDirCache);
@@ -797,6 +864,16 @@ pub(super) fn handle_dialogs(
             }
             app.sync_stack_after_removals(&removed);
         }
+        // Keep rename category tags pruned of any deleted or moved files in all modes.
+        if app.batch_rename.has_any_tags() {
+            let live_paths: std::collections::HashSet<&std::path::Path> = if app.stack_state.enabled
+            {
+                app.stack_state.full_files.iter().map(|f| f.path.as_path()).collect()
+            } else {
+                app.state.groups.iter().flat_map(|g| g.iter().map(|f| f.path.as_path())).collect()
+            };
+            app.batch_rename.tags.retain(|p, _| live_paths.contains(p.as_path()));
+        }
         rebuild_view_index(app);
     };
 
@@ -1069,6 +1146,23 @@ pub(super) fn handle_dialogs(
             },
             InputIntent::CycleDiffMode => {
                 app.cycle_diff_mode();
+            },
+            InputIntent::ToggleRenameTag(tag) => {
+                app.toggle_rename_tag_current(tag);
+            },
+            InputIntent::ClearRenameTag => {
+                app.clear_rename_tag_current();
+            },
+            InputIntent::OpenBatchRename { force_all_tags } => {
+                let has_marked = !app.state.marked_for_deletion.is_empty();
+                app.batch_rename.open_dialog(force_all_tags, has_marked);
+            },
+            InputIntent::UndoLastBatchRename => {
+                app.perform_undo_batch_rename();
+            },
+            InputIntent::OpenBulkTag => {
+                app.batch_rename.bulk_tag.open = true;
+                app.batch_rename.bulk_tag.focus_requested = false;
             },
             InputIntent::ConfirmDelete
             | InputIntent::ConfirmDeleteImmediate
@@ -1756,6 +1850,7 @@ pub(super) fn handle_dialogs(
                             app.stack_state
                                 .sync_renamed_paths(&[(old_path.clone(), new_path.clone())]);
                         }
+                        app.batch_rename.migrate_path(old_path, &new_path);
                     }
                     if let Some(pos) = gps_pos {
                         app.gps_map.add_marker(new_path, pos.y(), pos.x(), exif_ts);
@@ -1770,6 +1865,16 @@ pub(super) fn handle_dialogs(
             app.state.handle_input(InputIntent::Cancel);
             app.completion_candidates.clear();
         }
+    }
+
+    // Session Batch Rename Dialog (R with tags/marks, or Shift+R anytime)
+    if app.batch_rename.dialog_open {
+        render_batch_rename_dialog(app, ctx);
+    }
+
+    // Bulk Tag Dialog (Ctrl+A outside dialogs)
+    if app.batch_rename.bulk_tag.open {
+        render_bulk_tag_dialog(app, ctx);
     }
 
     // Sort Selection Dialog
@@ -2843,4 +2948,1539 @@ fn check_exif_criteria_fallback(
     }
 
     !match_any
+}
+
+/// Render the session-scoped Batch Rename dialog (`R` with tags/marks, or `Shift+R` anytime).
+fn render_batch_rename_dialog(app: &mut GuiApp, ctx: &egui::Context) {
+    if app.batch_rename.show_result_view && app.batch_rename.last_report.is_some() {
+        render_batch_rename_result_view(app, ctx);
+        return;
+    }
+
+    use super::batch_rename::{
+        BatchRenameSort, ExtCaseMode, NumberingScope, RenameBucket, StemMode, TAG_COUNT,
+        ZeroPadMode, plan_batch_rename, tag_color,
+    };
+
+    // Drain any completed background thumbnail decodes before drawing.
+    app.batch_rename.poll_thumbs(ctx);
+
+    let mut execute_now = false;
+    let mut save_rules_only = false;
+    let mut clear_all_tags = false;
+    let mut clear_single_tag: Option<u8> = None;
+    let mut switch_to_single_rename = false;
+    let mut undo_last_clicked = false;
+    let mut open_last_report = false;
+    let mut reset_manual_order = false;
+    let mut reassign_row_tag: Option<(std::path::PathBuf, u8)> = None;
+    let mut untag_row_path: Option<std::path::PathBuf> = None;
+    let mut nudge_row_order: Option<(
+        RenameBucket,
+        std::path::PathBuf,
+        isize,
+        Vec<std::path::PathBuf>,
+    )> = None;
+    let mut thumb_to_request: Option<std::path::PathBuf> = None;
+
+    let tag_counts = app.batch_rename.tag_counts();
+    let marked_only_count = app
+        .state
+        .marked_for_deletion
+        .iter()
+        .filter(|p| !app.batch_rename.tags.contains_key(*p))
+        .count();
+
+    // Determine which tag input should receive initial focus when opening the dialog.
+    let focus_target_tag: Option<u8> = (1..=TAG_COUNT as u8)
+        .find(|&t| {
+            let count =
+                t.checked_sub(1).and_then(|i| tag_counts.get(usize::from(i)).copied()).unwrap_or(0);
+            count > 0 && app.batch_rename.prefix_for_tag(t).trim().is_empty()
+        })
+        .or_else(|| {
+            (1..=TAG_COUNT as u8).find(|&t| {
+                let count = t
+                    .checked_sub(1)
+                    .and_then(|i| tag_counts.get(usize::from(i)).copied())
+                    .unwrap_or(0);
+                count > 0
+            })
+        })
+        .or(Some(1));
+
+    let mut executed_plan = None;
+
+    egui::Window::new("Batch Rename (Session Rules)")
+        .collapsible(false)
+        .resizable(true)
+        .default_width(1020.0)
+        .min_width(740.0)
+        .show(ctx, |ui| {
+            ui.label(
+                egui::RichText::new(
+                    "Session-only rules (not saved to phdupes.conf). Tag files with Alt+1..5 (Alt+0 clears) or Ctrl+A for bulk tag.",
+                )
+                .small()
+                .weak(),
+            );
+            ui.separator();
+
+            // --- 1. Formatting & Numbering Rules ---
+            egui::Grid::new("batch_rename_rules_grid")
+                .num_columns(2)
+                .spacing([12.0, 6.0])
+                .show(ui, |ui| {
+                    ui.label("Stem mode:");
+                    ui.horizontal_wrapped(|ui| {
+                        ui.radio_value(
+                            &mut app.batch_rename.rules.stem_mode,
+                            StemMode::ReplaceStem,
+                            "Replace (<prefix>_1.ext)",
+                        );
+                        ui.radio_value(
+                            &mut app.batch_rename.rules.stem_mode,
+                            StemMode::KeepStem,
+                            "Keep (<prefix>_<orig>_1.ext)",
+                        );
+                        ui.radio_value(
+                            &mut app.batch_rename.rules.stem_mode,
+                            StemMode::KeepStemBeforePrefix,
+                            "Keep (<orig>_<prefix>_1.ext)",
+                        );
+                    });
+                    ui.end_row();
+
+                    ui.label("Numbering order:");
+                    ui.horizontal(|ui| {
+                        let prev_sort = app.batch_rename.rules.sort_order;
+                        egui::ComboBox::from_id_salt("batch_rename_sort_combo")
+                            .selected_text(app.batch_rename.rules.sort_order.label())
+                            .width(340.0)
+                            .show_ui(ui, |ui| {
+                                for sort_opt in BatchRenameSort::ALL {
+                                    ui.selectable_value(
+                                        &mut app.batch_rename.rules.sort_order,
+                                        sort_opt,
+                                        sort_opt.label(),
+                                    );
+                                }
+                            });
+                        if app.batch_rename.rules.sort_order != prev_sort {
+                            app.batch_rename.manual_order_overrides.clear();
+                        }
+                        if !app.batch_rename.manual_order_overrides.is_empty()
+                            && ui
+                                .small_button("Reset manual order")
+                                .on_hover_text("Discard manual up/down row overrides")
+                                .clicked()
+                        {
+                            reset_manual_order = true;
+                        }
+                    });
+                    ui.end_row();
+
+                    ui.label("Suffix & ext:");
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label("Separator:");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut app.batch_rename.rules.separator)
+                                .desired_width(40.0),
+                        );
+                        ui.add_space(6.0);
+                        ui.label("Start #:");
+                        ui.add(
+                            egui::DragValue::new(&mut app.batch_rename.rules.start_number)
+                                .range(0..=999_999),
+                        );
+                        ui.add_space(6.0);
+                        ui.label("Zero-pad:");
+                        egui::ComboBox::from_id_salt("batch_rename_pad_combo")
+                            .selected_text(app.batch_rename.rules.zero_pad.label())
+                            .width(165.0)
+                            .show_ui(ui, |ui| {
+                                for choice in ZeroPadMode::CHOICES {
+                                    ui.selectable_value(
+                                        &mut app.batch_rename.rules.zero_pad,
+                                        choice,
+                                        choice.label(),
+                                    );
+                                }
+                            });
+                        ui.add_space(6.0);
+                        ui.label("Ext:");
+                        egui::ComboBox::from_id_salt("batch_rename_ext_combo")
+                            .selected_text(app.batch_rename.rules.ext_case.label())
+                            .width(92.0)
+                            .show_ui(ui, |ui| {
+                                for choice in ExtCaseMode::ALL {
+                                    ui.selectable_value(
+                                        &mut app.batch_rename.rules.ext_case,
+                                        choice,
+                                        choice.label(),
+                                    );
+                                }
+                            });
+                    });
+                    ui.end_row();
+
+                    if app.batch_rename.rules.stem_mode != StemMode::ReplaceStem {
+                        ui.label("Stem cleanup:");
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label("Find:");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut app.batch_rename.rules.stem_find)
+                                    .hint_text("e.g. IMG_")
+                                    .desired_width(110.0),
+                            );
+                            ui.label("Replace:");
+                            ui.add(
+                                egui::TextEdit::singleline(
+                                    &mut app.batch_rename.rules.stem_replace,
+                                )
+                                .hint_text("(empty = strip)")
+                                .desired_width(110.0),
+                            );
+                            ui.checkbox(
+                                &mut app.batch_rename.rules.replace_spaces_with_sep,
+                                "Spaces -> separator",
+                            );
+                        });
+                        ui.end_row();
+                    }
+
+                    ui.label("Options:");
+                    ui.horizontal_wrapped(|ui| {
+                        ui.checkbox(
+                            &mut app.batch_rename.rules.suffix_single_file,
+                            "Suffix when 1 file",
+                        );
+                        ui.checkbox(
+                            &mut app.batch_rename.rules.clear_tags_after_rename,
+                            "Clear tags after rename",
+                        );
+                        ui.checkbox(
+                            &mut app.batch_rename.rules.auto_continue_numbering,
+                            "Auto-continue numbering",
+                        )
+                        .on_hover_text(
+                            "Start numbering after the highest existing matching suffix in the folder",
+                        );
+                        ui.checkbox(
+                            &mut app.batch_rename.show_tag_legend_hud,
+                            "Show tag legend HUD",
+                        )
+                        .on_hover_text(
+                            "Show defined tag prefixes in a compact top-right HUD after closing this dialog",
+                        );
+                    });
+                    ui.end_row();
+                });
+
+            ui.separator();
+
+            // --- 2. Category Tag Prefixes ([1]..[5] + optional [M]) ---
+            // Full-width horizontal rows so each prefix TextEdit spans the entire remaining row width.
+            ui.horizontal_wrapped(|ui| {
+                ui.strong("Category Prefixes");
+                ui.add_space(8.0);
+                ui.checkbox(&mut app.batch_rename.show_unused_tags, "Show all tags [1..5]");
+                ui.add_space(10.0);
+                ui.label(
+                    egui::RichText::new("Tokens: {date}  {year}  {ym}  {dir}  {camera}")
+                        .small()
+                        .weak(),
+                );
+            });
+            ui.add_space(4.0);
+
+            let clear_col_w = 56.0;
+            for tag in 1..=TAG_COUNT as u8 {
+                let count = tag
+                    .checked_sub(1)
+                    .and_then(|i| tag_counts.get(usize::from(i)).copied())
+                    .unwrap_or(0);
+                if count == 0 && !app.batch_rename.show_unused_tags {
+                    continue;
+                }
+
+                ui.horizontal(|ui| {
+                    ui.add_sized(
+                        [28.0, 20.0],
+                        egui::Label::new(
+                            egui::RichText::new(format!("[{tag}]"))
+                                .family(egui::FontFamily::Monospace)
+                                .strong()
+                                .color(tag_color(tag)),
+                        ),
+                    );
+                    ui.add_sized(
+                        [74.0, 20.0],
+                        egui::Label::new(
+                            egui::RichText::new(format!("{count} file(s)")).small().weak(),
+                        ),
+                    );
+
+                    let spacing = ui.spacing().item_spacing.x;
+                    let edit_w = (ui.available_width() - clear_col_w - spacing).max(160.0);
+                    if let Some(prefix_buf) =
+                        app.batch_rename.prefix_for_bucket_mut(RenameBucket::Tag(tag))
+                    {
+                        let resp = ui.add(
+                            egui::TextEdit::singleline(prefix_buf)
+                                .hint_text(format!("prefix for tag {tag}..."))
+                                .desired_width(edit_w),
+                        );
+                        if !app.batch_rename.focus_requested && focus_target_tag == Some(tag) {
+                            resp.request_focus();
+                            app.batch_rename.focus_requested = true;
+                        }
+                    }
+
+                    let clear_btn = ui.add_enabled(
+                        count > 0,
+                        egui::Button::new("Clear").min_size(egui::vec2(clear_col_w, 20.0)),
+                    );
+                    if clear_btn.on_hover_text(format!("Untag all files in [{tag}]")).clicked() {
+                        clear_single_tag = Some(tag);
+                    }
+                });
+            }
+
+            if marked_only_count > 0 {
+                ui.horizontal(|ui| {
+                    ui.checkbox(&mut app.batch_rename.include_space_marked, "");
+                    ui.add_sized(
+                        [82.0, 20.0],
+                        egui::Label::new(
+                            egui::RichText::new(format!("[M] {marked_only_count} marked"))
+                                .color(egui::Color32::MAGENTA),
+                        ),
+                    );
+                    let marked_enabled = app.batch_rename.include_space_marked;
+                    let spacing = ui.spacing().item_spacing.x;
+                    let edit_w = (ui.available_width() - clear_col_w - spacing).max(160.0);
+                    ui.add_enabled(
+                        marked_enabled,
+                        egui::TextEdit::singleline(&mut app.batch_rename.marked_prefix)
+                            .hint_text("prefix for [M] marked...")
+                            .desired_width(edit_w),
+                    );
+                    ui.add_space(clear_col_w);
+                });
+            }
+
+            // Recompute live plan after any rule or prefix edit above.
+            let mut plan = plan_batch_rename(
+                &mut app.batch_rename,
+                &app.state.groups,
+                &app.state.marked_for_deletion,
+                &app.stack_state,
+            );
+
+            if plan.spans_multiple_dirs
+                || app.batch_rename.rules.scope == NumberingScope::PerTagAndDir
+            {
+                let mut per_dir = app.batch_rename.rules.scope == NumberingScope::PerTagAndDir;
+                if ui
+                    .checkbox(&mut per_dir, "Reset numbering per folder (files span multiple dirs)")
+                    .changed()
+                {
+                    app.batch_rename.rules.scope = if per_dir {
+                        NumberingScope::PerTagAndDir
+                    } else {
+                        NumberingScope::PerTag
+                    };
+                    plan = plan_batch_rename(
+                        &mut app.batch_rename,
+                        &app.state.groups,
+                        &app.state.marked_for_deletion,
+                        &app.stack_state,
+                    );
+                }
+            }
+
+            if let Some(ref err) = plan.global_error {
+                ui.add_space(4.0);
+                ui.colored_label(egui::Color32::RED, err);
+            }
+            for (_, msg) in &plan.bucket_errors {
+                ui.colored_label(egui::Color32::from_rgb(255, 165, 60), msg);
+            }
+
+            ui.separator();
+
+            // --- 3. Live Preview Table + Dedicated Right-Hand Image Preview Pane ---
+            ui.horizontal(|ui| {
+                ui.strong(format!(
+                    "Preview ({} file(s), {} change(s))",
+                    plan.items.len(),
+                    plan.total_changes
+                ));
+                if plan.conflict_count > 0 {
+                    ui.colored_label(
+                        egui::Color32::RED,
+                        format!("— {} conflict(s)!", plan.conflict_count),
+                    );
+                }
+                if !plan.items.is_empty() {
+                    ui.label(
+                        egui::RichText::new("  (hover a row to preview; click 1..5 to switch tag)")
+                            .small()
+                            .weak(),
+                    );
+                }
+            });
+            ui.add_space(4.0);
+
+            if plan.items.is_empty() {
+                ui.label(
+                    egui::RichText::new(
+                        "No files tagged yet. Define prefixes above, click 'Save Rules Only' (Esc), and tag files with Alt+1..5 (or mark with Space).",
+                    )
+                    .weak(),
+                );
+            } else {
+                // Keep sticky preview valid: default to first planned item if unset or removed.
+                let current_preview_valid = app
+                    .batch_rename
+                    .preview_path
+                    .as_deref()
+                    .is_some_and(|p| plan.items.iter().any(|it| it.old_path.as_path() == p));
+                if !current_preview_valid {
+                    app.batch_rename.preview_path =
+                        plan.items.first().map(|it| it.old_path.clone());
+                }
+
+                let total_w = ui.available_width();
+                let preview_pane_w = 300.0f32.min((total_w * 0.34).max(240.0));
+                let table_w = (total_w - preview_pane_w - 12.0).max(420.0);
+                let hover_pos = ctx.input(|i| i.pointer.hover_pos());
+                let mut hovered_path: Option<std::path::PathBuf> = None;
+
+                // Fixed 3-column layout inside the rename table so `Original` and right-justified
+                // `New Name` start at the exact same horizontal positions on every row and never
+                // overlap even with very long filenames.
+                let inner_row_w = (table_w - 22.0).max(380.0);
+                let controls_col_w = 166.0f32;
+                let arrow_col_w = 18.0f32;
+                let col_gaps = 18.0f32;
+                let names_budget = (inner_row_w - controls_col_w - arrow_col_w - col_gaps).max(160.0);
+                let orig_col_w = (names_budget * 0.48).max(80.0);
+                let new_col_w = (names_budget - orig_col_w).max(80.0);
+
+                ui.horizontal_top(|ui| {
+                    // Left: aligned 3-column rename rows with inline [1..5][x] + up/down controls.
+                    ui.vertical(|ui| {
+                        ui.set_width(table_w);
+
+                        // Fixed column header matching row column widths.
+                        egui::Frame::new()
+                            .inner_margin(egui::Margin::symmetric(4, 1))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                    ui.allocate_ui_with_layout(
+                                        egui::vec2(controls_col_w, 16.0),
+                                        egui::Layout::left_to_right(egui::Align::Center),
+                                        |ui| {
+                                            ui.label(
+                                                egui::RichText::new("Tag / Order").small().strong(),
+                                            );
+                                        },
+                                    );
+                                    ui.allocate_ui_with_layout(
+                                        egui::vec2(orig_col_w, 16.0),
+                                        egui::Layout::left_to_right(egui::Align::Center),
+                                        |ui| {
+                                            ui.label(
+                                                egui::RichText::new("Original").small().strong(),
+                                            );
+                                        },
+                                    );
+                                    ui.allocate_ui_with_layout(
+                                        egui::vec2(arrow_col_w, 16.0),
+                                        egui::Layout::centered_and_justified(
+                                            egui::Direction::LeftToRight,
+                                        ),
+                                        |ui| {
+                                            ui.label(egui::RichText::new("->").small().weak());
+                                        },
+                                    );
+                                    ui.allocate_ui_with_layout(
+                                        egui::vec2(new_col_w, 16.0),
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            ui.label(
+                                                egui::RichText::new("New Name").small().strong(),
+                                            );
+                                        },
+                                    );
+                                });
+                            });
+
+                        egui::ScrollArea::vertical()
+                            .id_salt("batch_rename_preview_scroll")
+                            .max_height(315.0)
+                            .auto_shrink([false, true])
+                            .show(ui, |ui| {
+                                ui.set_width(table_w - 14.0);
+                                ui.spacing_mut().item_spacing.y = 2.0;
+
+                                for (row_idx, item) in plan.items.iter().enumerate() {
+                                    let is_previewed = app.batch_rename.preview_path.as_deref()
+                                        == Some(item.old_path.as_path());
+                                    let row_bg = if is_previewed {
+                                        egui::Color32::from_rgba_unmultiplied(45, 95, 135, 90)
+                                    } else if row_idx % 2 == 1 {
+                                        egui::Color32::from_white_alpha(7)
+                                    } else {
+                                        egui::Color32::TRANSPARENT
+                                    };
+
+                                    let row_resp = egui::Frame::new()
+                                        .fill(row_bg)
+                                        .corner_radius(3.0)
+                                        .inner_margin(egui::Margin::symmetric(4, 2))
+                                        .show(ui, |ui| {
+                                            ui.horizontal(|ui| {
+                                                ui.spacing_mut().item_spacing.x = 6.0;
+
+                                                // Column 1: fixed-width inline [1..5][x] + up/down
+                                                ui.allocate_ui_with_layout(
+                                                    egui::vec2(controls_col_w, 20.0),
+                                                    egui::Layout::left_to_right(
+                                                        egui::Align::Center,
+                                                    ),
+                                                    |ui| {
+                                                        ui.spacing_mut().item_spacing.x = 2.0;
+                                                        for t in 1..=TAG_COUNT as u8 {
+                                                            let active =
+                                                                item.bucket == RenameBucket::Tag(t);
+                                                            let col = tag_color(t);
+                                                            let fill = if active {
+                                                                col.gamma_multiply(0.35)
+                                                            } else {
+                                                                egui::Color32::TRANSPARENT
+                                                            };
+                                                            let stroke = if active {
+                                                                egui::Stroke::new(1.0, col)
+                                                            } else {
+                                                                egui::Stroke::new(
+                                                                    0.5,
+                                                                    egui::Color32::from_white_alpha(
+                                                                        30,
+                                                                    ),
+                                                                )
+                                                            };
+                                                            let text_col = if active {
+                                                                egui::Color32::WHITE
+                                                            } else {
+                                                                col.gamma_multiply(0.75)
+                                                            };
+                                                            let btn = egui::Button::new(
+                                                                egui::RichText::new(format!("{t}"))
+                                                                    .size(10.0)
+                                                                    .family(
+                                                                        egui::FontFamily::Monospace,
+                                                                    )
+                                                                    .strong()
+                                                                    .color(text_col),
+                                                            )
+                                                            .fill(fill)
+                                                            .stroke(stroke)
+                                                            .min_size(egui::vec2(17.0, 17.0));
+                                                            let pref = app
+                                                                .batch_rename
+                                                                .prefix_for_tag(t)
+                                                                .trim();
+                                                            let tip = if pref.is_empty() {
+                                                                format!("Switch to tag [{t}]")
+                                                            } else {
+                                                                format!(
+                                                                    "Switch to tag [{t}] ({pref})"
+                                                                )
+                                                            };
+                                                            if ui
+                                                                .add(btn)
+                                                                .on_hover_text(tip)
+                                                                .clicked()
+                                                            {
+                                                                reassign_row_tag = Some((
+                                                                    item.old_path.clone(),
+                                                                    t,
+                                                                ));
+                                                            }
+                                                        }
+
+                                                        if matches!(
+                                                            item.bucket,
+                                                            RenameBucket::Tag(_)
+                                                        ) {
+                                                            let x_btn = egui::Button::new(
+                                                                egui::RichText::new("×")
+                                                                    .size(10.0)
+                                                                    .color(
+                                                                        egui::Color32::from_rgb(
+                                                                            220, 120, 120,
+                                                                        ),
+                                                                    ),
+                                                            )
+                                                            .fill(egui::Color32::TRANSPARENT)
+                                                            .stroke(egui::Stroke::new(
+                                                                0.5,
+                                                                egui::Color32::from_white_alpha(25),
+                                                            ))
+                                                            .min_size(egui::vec2(17.0, 17.0));
+                                                            if ui
+                                                                .add(x_btn)
+                                                                .on_hover_text("Untag file")
+                                                                .clicked()
+                                                            {
+                                                                untag_row_path =
+                                                                    Some(item.old_path.clone());
+                                                            }
+                                                        } else {
+                                                            ui.add_sized(
+                                                                [17.0, 17.0],
+                                                                egui::Label::new(
+                                                                    egui::RichText::new("M")
+                                                                        .size(10.0)
+                                                                        .family(
+                                                                            egui::FontFamily::Monospace,
+                                                                        )
+                                                                        .strong()
+                                                                        .color(
+                                                                            egui::Color32::MAGENTA,
+                                                                        ),
+                                                                ),
+                                                            );
+                                                        }
+
+                                                        ui.add_space(4.0);
+                                                        let can_up = item.unit_index > 0;
+                                                        let can_down = item
+                                                            .unit_index
+                                                            .saturating_add(1)
+                                                            < item.unit_count;
+                                                        let up_btn = ui
+                                                            .add_enabled(
+                                                                can_up,
+                                                                egui::Button::new(
+                                                                    egui::RichText::new("^")
+                                                                        .size(10.0)
+                                                                        .family(
+                                                                            egui::FontFamily::Monospace,
+                                                                        ),
+                                                                )
+                                                                .min_size(egui::vec2(16.0, 17.0)),
+                                                            )
+                                                            .on_hover_text(
+                                                                "Move earlier in numbering order",
+                                                            );
+                                                        let dn_btn = ui
+                                                            .add_enabled(
+                                                                can_down,
+                                                                egui::Button::new(
+                                                                    egui::RichText::new("v")
+                                                                        .size(10.0)
+                                                                        .family(
+                                                                            egui::FontFamily::Monospace,
+                                                                        ),
+                                                                )
+                                                                .min_size(egui::vec2(16.0, 17.0)),
+                                                            )
+                                                            .on_hover_text(
+                                                                "Move later in numbering order",
+                                                            );
+
+                                                        if up_btn.clicked() || dn_btn.clicked() {
+                                                            let delta = if up_btn.clicked() {
+                                                                -1
+                                                            } else {
+                                                                1
+                                                            };
+                                                            let mut cur_order: Vec<
+                                                                std::path::PathBuf,
+                                                            > = Vec::new();
+                                                            for it in &plan.items {
+                                                                if it.bucket == item.bucket
+                                                                    && !cur_order.contains(
+                                                                        &it.unit_rep_path,
+                                                                    )
+                                                                {
+                                                                    cur_order.push(
+                                                                        it.unit_rep_path.clone(),
+                                                                    );
+                                                                }
+                                                            }
+                                                            nudge_row_order = Some((
+                                                                item.bucket,
+                                                                item.unit_rep_path.clone(),
+                                                                delta,
+                                                                cur_order,
+                                                            ));
+                                                        }
+                                                    },
+                                                );
+
+                                                let old_name = item
+                                                    .old_path
+                                                    .file_name()
+                                                    .unwrap_or_default()
+                                                    .to_string_lossy();
+                                                let new_name = item
+                                                    .new_path
+                                                    .file_name()
+                                                    .unwrap_or_default()
+                                                    .to_string_lossy();
+
+                                                // Column 2: Original filename (fixed width, ellipsized)
+                                                ui.allocate_ui_with_layout(
+                                                    egui::vec2(orig_col_w, 20.0),
+                                                    egui::Layout::left_to_right(
+                                                        egui::Align::Center,
+                                                    ),
+                                                    |ui| {
+                                                        ui.add(
+                                                            egui::Label::new(
+                                                                egui::RichText::new(
+                                                                    old_name.as_ref(),
+                                                                )
+                                                                .family(
+                                                                    egui::FontFamily::Monospace,
+                                                                ),
+                                                            )
+                                                            .truncate(),
+                                                        );
+                                                    },
+                                                );
+
+                                                // Column 3a: Fixed-X arrow
+                                                ui.allocate_ui_with_layout(
+                                                    egui::vec2(arrow_col_w, 20.0),
+                                                    egui::Layout::centered_and_justified(
+                                                        egui::Direction::LeftToRight,
+                                                    ),
+                                                    |ui| {
+                                                        ui.label(egui::RichText::new("->").weak());
+                                                    },
+                                                );
+
+                                                let new_color = if item.error.is_some() {
+                                                    egui::Color32::RED
+                                                } else if item.old_path == item.new_path {
+                                                    ui.visuals().weak_text_color()
+                                                } else {
+                                                    egui::Color32::from_rgb(120, 230, 140)
+                                                };
+
+                                                // Column 3b: Right-justified New Name inside exact
+                                                // aligned column bounds (truncated cleanly, never
+                                                // overlaps Original).
+                                                ui.allocate_ui_with_layout(
+                                                    egui::vec2(new_col_w, 20.0),
+                                                    egui::Layout::right_to_left(
+                                                        egui::Align::Center,
+                                                    ),
+                                                    |ui| {
+                                                        if let Some(ref err) = item.error {
+                                                            ui.label(
+                                                                egui::RichText::new("!")
+                                                                    .strong()
+                                                                    .color(egui::Color32::RED),
+                                                            )
+                                                            .on_hover_text(err.message());
+                                                        }
+                                                        ui.add(
+                                                            egui::Label::new(
+                                                                egui::RichText::new(
+                                                                    new_name.as_ref(),
+                                                                )
+                                                                .family(
+                                                                    egui::FontFamily::Monospace,
+                                                                )
+                                                                .color(new_color),
+                                                            )
+                                                            .truncate(),
+                                                        );
+                                                    },
+                                                );
+                                            });
+                                        });
+
+                                    if let Some(pos) = hover_pos
+                                        && row_resp.response.rect.contains(pos)
+                                    {
+                                        hovered_path = Some(item.old_path.clone());
+                                    }
+                                }
+                            });
+                    });
+
+                    if let Some(hp) = hovered_path {
+                        app.batch_rename.preview_path = Some(hp);
+                    }
+
+                    // Right: dedicated sticky ~300px thumbnail + metadata preview pane.
+                    ui.vertical(|ui| {
+                        ui.set_width(preview_pane_w);
+                        egui::Frame::group(ui.style())
+                            .inner_margin(egui::Margin::same(8))
+                            .show(ui, |ui| {
+                                ui.set_width(preview_pane_w - 18.0);
+                                let preview_item = app
+                                    .batch_rename
+                                    .preview_path
+                                    .as_deref()
+                                    .and_then(|p| {
+                                        plan.items.iter().find(|it| it.old_path.as_path() == p)
+                                    })
+                                    .or_else(|| plan.items.first());
+
+                                let Some(item) = preview_item else {
+                                    ui.centered_and_justified(|ui| {
+                                        ui.label(egui::RichText::new("No preview").weak());
+                                    });
+                                    return;
+                                };
+
+                                // Prefer existing orientation-1 main caches for instant display;
+                                // otherwise use the async EXIF-oriented thumbnail cache.
+                                let tex_handle: Option<&egui::TextureHandle> =
+                                    if item.orientation <= 1 {
+                                        app.raw_cache
+                                            .get(&item.old_path)
+                                            .or_else(|| {
+                                                app.animation_cache
+                                                    .get(&item.old_path)
+                                                    .and_then(|a| a.frames.first())
+                                            })
+                                            .or_else(|| {
+                                                app.batch_rename.cached_thumb(&item.old_path)
+                                            })
+                                    } else {
+                                        app.batch_rename.cached_thumb(&item.old_path)
+                                    };
+
+                                let img_box_w = (preview_pane_w - 20.0).max(160.0);
+                                let img_box_h = 205.0f32;
+
+                                ui.allocate_ui_with_layout(
+                                    egui::vec2(img_box_w, img_box_h),
+                                    egui::Layout::centered_and_justified(
+                                        egui::Direction::TopDown,
+                                    ),
+                                    |ui| {
+                                        if let Some(tex) = tex_handle {
+                                            let tex_size = tex.resolution_vec2();
+                                            if tex_size.x > 0.0 && tex_size.y > 0.0 {
+                                                let scale = (img_box_w / tex_size.x)
+                                                    .min(img_box_h / tex_size.y)
+                                                    .min(1.0);
+                                                let draw_size = tex_size * scale;
+                                                ui.add(egui::Image::from_texture((
+                                                    tex.id(),
+                                                    draw_size,
+                                                )));
+                                            }
+                                        } else if let Some(err_msg) =
+                                            app.batch_rename.thumb_error(&item.old_path)
+                                        {
+                                            ui.colored_label(
+                                                egui::Color32::from_rgb(230, 110, 110),
+                                                format!("Preview unavailable:\n{err_msg}"),
+                                            );
+                                        } else {
+                                            thumb_to_request = Some(item.old_path.clone());
+                                            ui.horizontal(|ui| {
+                                                ui.spinner();
+                                                ui.label(
+                                                    egui::RichText::new("Loading preview...")
+                                                        .small()
+                                                        .weak(),
+                                                );
+                                            });
+                                        }
+                                    },
+                                );
+
+                                ui.separator();
+
+                                // Compact metadata caption
+                                let old_name = item
+                                    .old_path
+                                    .file_name()
+                                    .unwrap_or_default()
+                                    .to_string_lossy();
+                                let new_name = item
+                                    .new_path
+                                    .file_name()
+                                    .unwrap_or_default()
+                                    .to_string_lossy();
+
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(
+                                        egui::RichText::new(item.bucket.label())
+                                            .size(11.0)
+                                            .family(egui::FontFamily::Monospace)
+                                            .strong()
+                                            .color(item.bucket.color()),
+                                    );
+                                    ui.label(
+                                        egui::RichText::new(old_name.as_ref())
+                                            .size(11.0)
+                                            .family(egui::FontFamily::Monospace),
+                                    );
+                                });
+
+                                let new_col = if item.error.is_some() {
+                                    egui::Color32::RED
+                                } else if item.old_path == item.new_path {
+                                    ui.visuals().weak_text_color()
+                                } else {
+                                    egui::Color32::from_rgb(120, 230, 140)
+                                };
+                                ui.label(
+                                    egui::RichText::new(format!("-> {new_name}"))
+                                        .size(11.0)
+                                        .family(egui::FontFamily::Monospace)
+                                        .color(new_col),
+                                );
+
+                                let res_str = item
+                                    .resolution
+                                    .map_or_else(|| "?x?".to_string(), |(w, h)| format!("{w}x{h}"));
+                                let size_str = if item.size < 1024 {
+                                    format!("{} B", item.size)
+                                } else if item.size < 1_048_576 {
+                                    format!("{:.1} KiB", item.size as f64 / 1024.0)
+                                } else {
+                                    format!("{:.2} MiB", item.size as f64 / 1_048_576.0)
+                                };
+                                ui.label(
+                                    egui::RichText::new(format!("{res_str}  •  {size_str}"))
+                                        .small()
+                                        .weak(),
+                                );
+                                ui.label(
+                                    egui::RichText::new(&item.timestamp_label).small().weak(),
+                                );
+                                if !item.sort_hint.is_empty()
+                                    && item.sort_hint != item.timestamp_label
+                                {
+                                    ui.label(
+                                        egui::RichText::new(format!("Sort key: {}", item.sort_hint))
+                                            .small()
+                                            .weak(),
+                                    );
+                                }
+                                if plan.spans_multiple_dirs
+                                    && let Some(dir_name) =
+                                        item.old_path.parent().and_then(|p| p.file_name())
+                                {
+                                    ui.label(
+                                        egui::RichText::new(format!(
+                                            "Folder: {}",
+                                            dir_name.to_string_lossy()
+                                        ))
+                                        .small()
+                                        .weak(),
+                                    );
+                                }
+
+                                if let Some(ref err) = item.error {
+                                    ui.colored_label(
+                                        egui::Color32::RED,
+                                        egui::RichText::new(err.message()).small(),
+                                    );
+                                }
+                            });
+                    });
+                });
+            }
+
+            ui.separator();
+
+            // --- 4. Footer Actions ---
+            let can_exec = plan.can_execute();
+            if can_exec
+                && ctx.input(|i| {
+                    (i.modifiers.ctrl || i.modifiers.command) && i.key_pressed(egui::Key::Enter)
+                })
+            {
+                execute_now = true;
+            }
+
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .add_enabled(
+                        can_exec,
+                        egui::Button::new(format!(
+                            "Rename {} file(s) (Ctrl+Enter)",
+                            plan.total_changes
+                        )),
+                    )
+                    .clicked()
+                {
+                    execute_now = true;
+                }
+                if ui.button("Save Rules Only (Esc)").clicked() {
+                    save_rules_only = true;
+                }
+                if app.batch_rename.has_any_tags() && ui.button("Clear All Tags").clicked() {
+                    clear_all_tags = true;
+                }
+                if app.batch_rename.can_undo() {
+                    let n = app.batch_rename.undo_count();
+                    if ui
+                        .button(
+                            egui::RichText::new(format!("Undo Last ({n})"))
+                                .color(egui::Color32::from_rgb(255, 200, 110)),
+                        )
+                        .clicked()
+                    {
+                        undo_last_clicked = true;
+                    }
+                }
+                if app.batch_rename.last_report.is_some()
+                    && ui.button("Last Report / Zero-Pad...").clicked()
+                {
+                    open_last_report = true;
+                }
+                if app.state.get_current_image_path().is_some()
+                    && ui
+                        .button("Single File Rename...")
+                        .on_hover_text(
+                            "Close batch rename and rename only the currently selected file",
+                        )
+                        .clicked()
+                {
+                    switch_to_single_rename = true;
+                }
+            });
+
+            if execute_now && can_exec {
+                executed_plan = Some(plan);
+            }
+        });
+
+    if reset_manual_order {
+        app.batch_rename.manual_order_overrides.clear();
+    }
+    if let Some((bucket, rep_path, delta, cur_order)) = nudge_row_order {
+        app.batch_rename.nudge_unit_order(bucket, &rep_path, delta, &cur_order);
+        app.batch_rename.preview_path = Some(rep_path);
+    }
+    if let Some(path) = thumb_to_request {
+        app.batch_rename.request_thumb(&path, ctx);
+    }
+    if let Some((path, tag)) = reassign_row_tag {
+        app.assign_rename_tag_path(&path, tag);
+        app.batch_rename.preview_path = Some(path);
+    }
+    if let Some(path) = untag_row_path {
+        app.clear_rename_tag_path(&path);
+    }
+    if let Some(tag) = clear_single_tag {
+        app.batch_rename.clear_tag_bucket(tag);
+    }
+    if clear_all_tags {
+        app.batch_rename.clear_tags();
+        app.set_status("Cleared all rename tags.".to_string(), false);
+    }
+    if undo_last_clicked {
+        app.perform_undo_batch_rename();
+    } else if open_last_report {
+        app.batch_rename.show_result_view = true;
+    } else if let Some(plan) = executed_plan {
+        app.perform_batch_rename(&plan);
+    } else if save_rules_only {
+        app.batch_rename.close_dialog();
+        app.set_status("Session rename rules saved (valid until exit).".to_string(), false);
+    } else if switch_to_single_rename {
+        app.batch_rename.close_dialog();
+        if let Some(path) = app.state.get_current_image_path() {
+            if app.stack_state.stack_for_path(path).is_some() {
+                app.rename_input =
+                    path.file_stem().unwrap_or_default().to_string_lossy().to_string();
+            } else {
+                app.rename_input =
+                    path.file_name().unwrap_or_default().to_string_lossy().to_string();
+            }
+            app.completion_candidates.clear();
+            app.completion_index = 0;
+            app.rename_focus_requested = false;
+            app.state.handle_input(InputIntent::StartRename);
+        }
+    }
+}
+
+/// Post-rename / post-undo result panel inside the Batch Rename window.
+///
+/// Displays every succeeded and errored file, provides one-click Undo for the latest batch, and
+/// includes the live Auto-Fix Zero-Pad tool (e.g. `foo_8.jpg -> foo_08.jpg`).
+fn render_batch_rename_result_view(app: &mut GuiApp, ctx: &egui::Context) {
+    use super::batch_rename::{ZeroPadMode, plan_autofix_zeropad};
+
+    let Some(report) = app.batch_rename.last_report.clone() else {
+        app.batch_rename.show_result_view = false;
+        return;
+    };
+
+    let mut do_undo = false;
+    let mut do_back = false;
+    let mut do_close = false;
+    let mut apply_pad_plan = None;
+
+    egui::Window::new("Batch Rename — Results")
+        .collapsible(false)
+        .resizable(true)
+        .default_width(860.0)
+        .min_width(600.0)
+        .show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                ui.strong(&report.title);
+                ui.add_space(10.0);
+                ui.colored_label(
+                    egui::Color32::from_rgb(120, 230, 140),
+                    format!("OK: {}", report.success_count()),
+                );
+                let errs = report.error_count();
+                if errs > 0 {
+                    ui.colored_label(egui::Color32::RED, format!("Failed: {errs}"));
+                }
+            });
+            ui.separator();
+
+            // Outcome table showing every renamed and failed file.
+            let row_w = (ui.available_width() - 18.0).max(460.0);
+            let badge_w = 34.0f32;
+            let arrow_w = 18.0f32;
+            let name_budget = (row_w - badge_w - arrow_w - 24.0).max(200.0);
+            let left_name_w = (name_budget * 0.48).max(90.0);
+            let right_name_w = (name_budget - left_name_w).max(90.0);
+
+            egui::ScrollArea::vertical()
+                .id_salt("batch_rename_result_scroll")
+                .max_height(260.0)
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    ui.set_width(row_w);
+                    ui.spacing_mut().item_spacing.y = 3.0;
+                    for (idx, entry) in report.entries.iter().enumerate() {
+                        let bg = if entry.error.is_some() {
+                            egui::Color32::from_rgba_unmultiplied(150, 35, 35, 55)
+                        } else if idx % 2 == 1 {
+                            egui::Color32::from_white_alpha(7)
+                        } else {
+                            egui::Color32::TRANSPARENT
+                        };
+                        egui::Frame::new()
+                            .fill(bg)
+                            .corner_radius(3.0)
+                            .inner_margin(egui::Margin::symmetric(4, 2))
+                            .show(ui, |ui| {
+                                let old_name = entry
+                                    .old_path
+                                    .file_name()
+                                    .unwrap_or_default()
+                                    .to_string_lossy();
+                                let new_name = entry
+                                    .new_path
+                                    .file_name()
+                                    .unwrap_or_default()
+                                    .to_string_lossy();
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                    ui.allocate_ui_with_layout(
+                                        egui::vec2(badge_w, 18.0),
+                                        egui::Layout::left_to_right(egui::Align::Center),
+                                        |ui| {
+                                            if entry.error.is_some() {
+                                                ui.colored_label(
+                                                    egui::Color32::RED,
+                                                    egui::RichText::new("ERR")
+                                                        .small()
+                                                        .strong()
+                                                        .family(egui::FontFamily::Monospace),
+                                                );
+                                            } else {
+                                                ui.colored_label(
+                                                    egui::Color32::from_rgb(120, 230, 140),
+                                                    egui::RichText::new("OK")
+                                                        .small()
+                                                        .strong()
+                                                        .family(egui::FontFamily::Monospace),
+                                                );
+                                            }
+                                        },
+                                    );
+                                    ui.allocate_ui_with_layout(
+                                        egui::vec2(left_name_w, 18.0),
+                                        egui::Layout::left_to_right(egui::Align::Center),
+                                        |ui| {
+                                            ui.add(
+                                                egui::Label::new(
+                                                    egui::RichText::new(old_name.as_ref())
+                                                        .family(egui::FontFamily::Monospace),
+                                                )
+                                                .truncate(),
+                                            );
+                                        },
+                                    );
+                                    ui.allocate_ui_with_layout(
+                                        egui::vec2(arrow_w, 18.0),
+                                        egui::Layout::centered_and_justified(
+                                            egui::Direction::LeftToRight,
+                                        ),
+                                        |ui| {
+                                            ui.label(egui::RichText::new("->").weak());
+                                        },
+                                    );
+                                    ui.allocate_ui_with_layout(
+                                        egui::vec2(right_name_w, 18.0),
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            let col = if entry.error.is_some() {
+                                                egui::Color32::from_rgb(240, 130, 130)
+                                            } else {
+                                                egui::Color32::from_rgb(120, 230, 140)
+                                            };
+                                            ui.add(
+                                                egui::Label::new(
+                                                    egui::RichText::new(new_name.as_ref())
+                                                        .family(egui::FontFamily::Monospace)
+                                                        .color(col),
+                                                )
+                                                .truncate(),
+                                            );
+                                        },
+                                    );
+                                });
+                                if let Some(ref err) = entry.error {
+                                    ui.colored_label(
+                                        egui::Color32::from_rgb(255, 130, 130),
+                                        egui::RichText::new(format!("    {err}")).small(),
+                                    );
+                                }
+                            });
+                    }
+                });
+
+            // --- Auto-Fix Zero-Pad Section ---
+            if report.is_undoable && !report.succeeded.is_empty() {
+                ui.separator();
+                ui.strong("Auto-Fix Zero-Pad (e.g. foo_8.jpg -> foo_08.jpg)");
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("Target zero-pad:");
+                    egui::ComboBox::from_id_salt("batch_rename_autofix_pad_combo")
+                        .selected_text(app.batch_rename.autofix_pad_mode.label())
+                        .width(180.0)
+                        .show_ui(ui, |ui| {
+                            for choice in ZeroPadMode::FIX_CHOICES {
+                                ui.selectable_value(
+                                    &mut app.batch_rename.autofix_pad_mode,
+                                    choice,
+                                    choice.label(),
+                                );
+                            }
+                        });
+                    ui.checkbox(
+                        &mut app.batch_rename.autofix_include_siblings,
+                        "Also pad matching sibling files in same folder",
+                    );
+                });
+
+                let pad_plan = plan_autofix_zeropad(&mut app.batch_rename);
+                if pad_plan.items.is_empty() {
+                    ui.label(
+                        egui::RichText::new("All files already match the target zero-pad width.")
+                            .small()
+                            .weak(),
+                    );
+                } else {
+                    if pad_plan.conflict_count > 0 {
+                        ui.colored_label(
+                            egui::Color32::RED,
+                            format!(
+                                "{} conflict(s) detected in zero-pad fix plan.",
+                                pad_plan.conflict_count
+                            ),
+                        );
+                    }
+                    egui::ScrollArea::vertical()
+                        .id_salt("batch_rename_autofix_scroll")
+                        .max_height(130.0)
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            for item in &pad_plan.items {
+                                let old_n =
+                                    item.old_path.file_name().unwrap_or_default().to_string_lossy();
+                                let new_n =
+                                    item.new_path.file_name().unwrap_or_default().to_string_lossy();
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        egui::RichText::new(old_n.as_ref())
+                                            .small()
+                                            .family(egui::FontFamily::Monospace),
+                                    );
+                                    ui.label(egui::RichText::new("->").small().weak());
+                                    let col = if item.error.is_some() {
+                                        egui::Color32::RED
+                                    } else {
+                                        egui::Color32::from_rgb(120, 215, 255)
+                                    };
+                                    ui.label(
+                                        egui::RichText::new(new_n.as_ref())
+                                            .small()
+                                            .family(egui::FontFamily::Monospace)
+                                            .color(col),
+                                    );
+                                    if item.is_sibling {
+                                        ui.label(
+                                            egui::RichText::new("[sibling]")
+                                                .small()
+                                                .color(egui::Color32::from_rgb(240, 190, 90)),
+                                        );
+                                    }
+                                    if let Some(ref err) = item.error {
+                                        ui.colored_label(
+                                            egui::Color32::RED,
+                                            egui::RichText::new(err.message()).small(),
+                                        );
+                                    }
+                                });
+                            }
+                        });
+                    if ui
+                        .add_enabled(
+                            pad_plan.can_execute(),
+                            egui::Button::new(format!(
+                                "Apply Zero-Pad Fix ({} file(s))",
+                                pad_plan.items.len()
+                            )),
+                        )
+                        .clicked()
+                    {
+                        apply_pad_plan = Some(pad_plan);
+                    }
+                }
+            }
+
+            ui.separator();
+            ui.horizontal(|ui| {
+                if report.is_undoable
+                    && !report.succeeded.is_empty()
+                    && ui
+                        .button(
+                            egui::RichText::new(format!(
+                                "Undo Last Rename ({}) [Ctrl+Z]",
+                                report.succeeded.len()
+                            ))
+                            .color(egui::Color32::from_rgb(255, 200, 110)),
+                        )
+                        .clicked()
+                {
+                    do_undo = true;
+                }
+                if ui.button("Back to Batch Setup").clicked() {
+                    do_back = true;
+                }
+                if ui.button("Close (Esc)").clicked() {
+                    do_close = true;
+                }
+            });
+        });
+
+    if let Some(pad_plan) = apply_pad_plan {
+        app.perform_autofix_zeropad(&pad_plan);
+    } else if do_undo {
+        app.perform_undo_batch_rename();
+    } else if do_back {
+        app.batch_rename.show_result_view = false;
+    } else if do_close {
+        app.batch_rename.close_dialog();
+    }
+}
+
+/// Render the `Ctrl+A` Bulk Tag popup (scope + optional case-insensitive regex -> tag/clear/mark).
+fn render_bulk_tag_dialog(app: &mut GuiApp, ctx: &egui::Context) {
+    use super::batch_rename::{
+        BulkTagScope, BulkTagTarget, TAG_COUNT, collect_bulk_tag_matches, tag_color,
+    };
+
+    let mut apply_paths: Option<(Vec<std::path::PathBuf>, BulkTagTarget)> = None;
+    let mut cancel = false;
+
+    let has_search = !app.state.search_results.is_empty();
+    if app.batch_rename.bulk_tag.scope == BulkTagScope::SearchResults && !has_search {
+        app.batch_rename.bulk_tag.scope = BulkTagScope::AllVisible;
+    }
+    if app.batch_rename.bulk_tag.scope == BulkTagScope::CurrentGroup && app.state.view_mode {
+        app.batch_rename.bulk_tag.scope = BulkTagScope::AllVisible;
+    }
+
+    egui::Window::new("Bulk Tag Files (Ctrl+A)")
+        .collapsible(false)
+        .resizable(false)
+        .default_width(480.0)
+        .show(ctx, |ui| {
+            // 1. Scope
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Scope:");
+                ui.radio_value(
+                    &mut app.batch_rename.bulk_tag.scope,
+                    BulkTagScope::AllVisible,
+                    BulkTagScope::AllVisible.label(),
+                );
+                if !app.state.view_mode {
+                    ui.radio_value(
+                        &mut app.batch_rename.bulk_tag.scope,
+                        BulkTagScope::CurrentGroup,
+                        BulkTagScope::CurrentGroup.label(),
+                    );
+                }
+                ui.add_enabled_ui(has_search, |ui| {
+                    ui.radio_value(
+                        &mut app.batch_rename.bulk_tag.scope,
+                        BulkTagScope::SearchResults,
+                        format!("Search results ({})", app.state.search_results.len()),
+                    );
+                });
+            });
+
+            ui.add_space(4.0);
+
+            // 2. Optional filename regex
+            ui.horizontal(|ui| {
+                ui.label("Filename regex:");
+                let resp = ui.add(
+                    egui::TextEdit::singleline(&mut app.batch_rename.bulk_tag.regex_input)
+                        .hint_text("empty = all in scope (case-insensitive regex)")
+                        .desired_width(ui.available_width().max(220.0)),
+                );
+                if !app.batch_rename.bulk_tag.focus_requested {
+                    resp.request_focus();
+                    app.batch_rename.bulk_tag.focus_requested = true;
+                }
+            });
+
+            ui.add_space(6.0);
+
+            // 3. Target tag / action
+            ui.label("Assign to:");
+            ui.horizontal_wrapped(|ui| {
+                for t in 1..=TAG_COUNT as u8 {
+                    let selected = app.batch_rename.bulk_tag.target == BulkTagTarget::Tag(t);
+                    let col = tag_color(t);
+                    let pref = app.batch_rename.prefix_for_tag(t).trim();
+                    let label =
+                        if pref.is_empty() { format!("[{t}]") } else { format!("[{t}] {pref}") };
+                    let fill = if selected {
+                        col.gamma_multiply(0.35)
+                    } else {
+                        egui::Color32::TRANSPARENT
+                    };
+                    let stroke = if selected {
+                        egui::Stroke::new(1.2, col)
+                    } else {
+                        egui::Stroke::new(0.5, egui::Color32::from_white_alpha(35))
+                    };
+                    if ui
+                        .add(
+                            egui::Button::new(egui::RichText::new(label).color(if selected {
+                                egui::Color32::WHITE
+                            } else {
+                                col
+                            }))
+                            .fill(fill)
+                            .stroke(stroke),
+                        )
+                        .clicked()
+                    {
+                        app.batch_rename.bulk_tag.target = BulkTagTarget::Tag(t);
+                    }
+                }
+
+                let clear_sel = app.batch_rename.bulk_tag.target == BulkTagTarget::ClearTags;
+                if ui.selectable_label(clear_sel, "Clear Tags").clicked() {
+                    app.batch_rename.bulk_tag.target = BulkTagTarget::ClearTags;
+                }
+                let mark_sel = app.batch_rename.bulk_tag.target == BulkTagTarget::SpaceMark;
+                if ui
+                    .selectable_label(
+                        mark_sel,
+                        egui::RichText::new("Mark [M]").color(egui::Color32::MAGENTA),
+                    )
+                    .clicked()
+                {
+                    app.batch_rename.bulk_tag.target = BulkTagTarget::SpaceMark;
+                }
+            });
+
+            if matches!(app.batch_rename.bulk_tag.target, BulkTagTarget::Tag(_)) {
+                ui.checkbox(
+                    &mut app.batch_rename.bulk_tag.skip_already_tagged,
+                    "Skip files that already have a tag",
+                );
+            }
+
+            ui.separator();
+
+            // 4. Live match count & validation
+            let match_res = collect_bulk_tag_matches(
+                &app.batch_rename.bulk_tag,
+                &app.batch_rename.tags,
+                &app.state.groups,
+                app.state.current_group_idx,
+                &app.state.search_results,
+            );
+
+            let (can_apply, matched_vec) = match match_res {
+                Ok(paths) => {
+                    let n = paths.len();
+                    ui.colored_label(
+                        if n > 0 {
+                            egui::Color32::from_rgb(120, 230, 140)
+                        } else {
+                            ui.visuals().weak_text_color()
+                        },
+                        format!("Matches {n} file(s)"),
+                    );
+                    (n > 0, paths)
+                },
+                Err(err) => {
+                    ui.colored_label(egui::Color32::RED, err);
+                    (false, Vec::new())
+                },
+            };
+
+            let enter_pressed = can_apply && ctx.input(|i| i.key_pressed(egui::Key::Enter));
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                let apply_clicked = ui
+                    .add_enabled(
+                        can_apply,
+                        egui::Button::new(format!(
+                            "Apply to {} file(s) (Enter)",
+                            matched_vec.len()
+                        )),
+                    )
+                    .clicked();
+                if (apply_clicked || enter_pressed) && can_apply {
+                    apply_paths = Some((matched_vec, app.batch_rename.bulk_tag.target));
+                }
+                if ui.button("Cancel (Esc)").clicked() {
+                    cancel = true;
+                }
+            });
+        });
+
+    if let Some((paths, target)) = apply_paths {
+        app.apply_bulk_tag(&paths, target);
+    } else if cancel {
+        app.batch_rename.bulk_tag.open = false;
+    }
 }

@@ -2464,6 +2464,78 @@ fn extract_best_thumbnail(raw: &mut rsraw::RawImage) -> Option<(egui::ColorImage
     Some((egui::ColorImage::from_rgb([width as usize, height as usize], rgb.as_raw()), orientation))
 }
 
+/// Apply EXIF orientation `1..=8` to a [`image::DynamicImage`].
+fn apply_exif_orientation(img: image::DynamicImage, orientation: u8) -> image::DynamicImage {
+    match orientation {
+        2 => img.fliph(),
+        3 => img.rotate180(),
+        4 => img.flipv(),
+        5 => img.rotate90().fliph(),
+        6 => img.rotate90(),
+        7 => img.rotate270().fliph(),
+        8 => img.rotate270(),
+        _ => img,
+    }
+}
+
+/// Fast thumbnail decoder for dialog previews (respects EXIF orientation and extracts embedded
+/// RAW previews before falling back to full decode).
+pub(super) fn load_preview_thumbnail(
+    path: &Path,
+    max_side: u32,
+) -> Result<egui::ColorImage, String> {
+    let bytes = std::fs::read(path).map_err(|e| format!("Failed to read file: {e}"))?;
+    let max_side = max_side.max(32);
+
+    let is_raw = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| crate::scanner::RAW_EXTS.iter().any(|&r| ext.eq_ignore_ascii_case(r)));
+
+    let (dyn_img, orientation) = if is_raw {
+        // Prefer fast embedded JPEG thumbnail for RAW files.
+        let embedded = rsraw::RawImage::open(&bytes).ok().and_then(|mut raw| {
+            let thumbs = raw.extract_thumbs().ok()?;
+            let best = thumbs
+                .into_iter()
+                .filter(|t| matches!(t.format, rsraw::ThumbFormat::Jpeg))
+                .max_by_key(|t| (t.width as u64).saturating_mul(t.height as u64))?;
+            let orient = crate::exif_extract::get_orientation(Path::new(""), Some(&best.data));
+            let decoded = image::load_from_memory(&best.data).ok()?;
+            Some((decoded, orient))
+        });
+
+        if let Some(pair) = embedded {
+            pair
+        } else {
+            let decoded = crate::scanner::load_image_fast(path, &bytes)?;
+            let orient = if crate::scanner::orientation_baked_into_pixels(path) {
+                1
+            } else {
+                crate::exif_extract::get_orientation(path, Some(&bytes))
+            };
+            (decoded, orient)
+        }
+    } else {
+        let decoded = crate::scanner::load_image_fast(path, &bytes)?;
+        let orient = if crate::scanner::orientation_baked_into_pixels(path) {
+            1
+        } else {
+            crate::exif_extract::get_orientation(path, Some(&bytes))
+        };
+        (decoded, orient)
+    };
+
+    let oriented = apply_exif_orientation(dyn_img, orientation);
+    let (w, h) = (oriented.width(), oriented.height());
+    let resized = if w > max_side || h > max_side {
+        oriented.thumbnail(max_side, max_side)
+    } else {
+        oriented
+    };
+    Ok(dynamic_image_to_egui(resized))
+}
+
 /// Quad-space -> texture-UV transform for the deep-colour blit: rotation and
 /// flips only.
 ///
@@ -4384,6 +4456,19 @@ mod tests {
             },
         }
 
+        Ok(())
+    }
+
+    #[test]
+    fn load_preview_thumbnail_downscales_and_preserves_aspect()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let img_path = dir.path().join("wide.png");
+        let img = image::RgbImage::from_pixel(400, 200, image::Rgb([40, 120, 200]));
+        img.save(&img_path)?;
+
+        let thumb = load_preview_thumbnail(&img_path, 100).map_err(std::io::Error::other)?;
+        assert_eq!(thumb.resolution(), [100, 50]);
         Ok(())
     }
 }

@@ -8,7 +8,7 @@ use std::{
 use file_id::FileId;
 
 // Standard filename limit for most filesystems
-const MAX_FILENAME_BYTES: usize = 255;
+pub(crate) const MAX_FILENAME_BYTES: usize = 255;
 
 /// Holds an open handle to the destination directory plus cached metadata.
 ///
@@ -237,6 +237,44 @@ fn copy_windows_contents(
     restore_timestamps(&writer, &metadata, dst_path);
     writer.sync_all()?;
     Ok(())
+}
+
+/// Rename `src` to `dst` without overwriting an existing destination.
+///
+/// Uses Linux `renameat2(..., RENAME_NOREPLACE)` where supported, falling back
+/// to a non-existence check plus `std::fs::rename` on filesystems/platforms
+/// without `RENAME_NOREPLACE`.
+///
+/// # Errors
+/// Returns [`std::io::Error`] with [`std::io::ErrorKind::AlreadyExists`] if `dst`
+/// already exists, or the underlying filesystem error.
+pub fn rename_noreplace(src: &Path, dst: &Path) -> std::io::Result<()> {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        use rustix::fs::{CWD, RenameFlags, renameat_with};
+
+        match renameat_with(CWD, src, CWD, dst, RenameFlags::NOREPLACE) {
+            Ok(()) => return Ok(()),
+            Err(err) => {
+                let io_err: std::io::Error = err.into();
+                let unsupported = matches!(
+                    io_err.raw_os_error(),
+                    Some(libc::ENOSYS | libc::EINVAL | libc::EOPNOTSUPP)
+                );
+                if !unsupported {
+                    return Err(io_err);
+                }
+            },
+        }
+    }
+
+    if dst.try_exists()? {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            format!("destination already exists: {}", dst.display()),
+        ));
+    }
+    std::fs::rename(src, dst)
 }
 
 /// Atomic-no-replace rename using rustix's `renameat_with` (Linux/Android).
@@ -556,5 +594,28 @@ mod tests {
         );
         assert_eq!(std::fs::read(&src_file2).unwrap(), b"new-bytes");
         assert_eq!(std::fs::read(dst_dir.path().join("photo.jpg")).unwrap(), b"image-bytes");
+    }
+
+    #[test]
+    fn rename_noreplace_renames_and_refuses_overwrite() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let src = dir.path().join("a.jpg");
+        let dst = dir.path().join("b.jpg");
+        std::fs::write(&src, b"first")?;
+
+        rename_noreplace(&src, &dst)?;
+        assert!(!src.exists());
+        assert_eq!(std::fs::read(&dst)?, b"first");
+
+        let src2 = dir.path().join("c.jpg");
+        std::fs::write(&src2, b"second")?;
+        let err = rename_noreplace(&src2, &dst);
+        assert!(
+            matches!(&err, Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists),
+            "expected AlreadyExists, got {err:?}"
+        );
+        assert_eq!(std::fs::read(&src2)?, b"second");
+        assert_eq!(std::fs::read(&dst)?, b"first");
+        Ok(())
     }
 }
