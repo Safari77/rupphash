@@ -76,6 +76,7 @@ eframe = { version = "0.38", default-features = false, features = [
   "wgpu",
   "wayland",
   "x11",
+  "clipboard",
 ] }
 egui = { version = "0.38", default-features = false, features = [
   "monochrome_emoji_fonts",
