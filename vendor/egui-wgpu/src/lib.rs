@@ -454,11 +454,12 @@ impl Default for WgpuConfiguration {
 pub fn preferred_framebuffer_format(
     formats: &[wgpu::TextureFormat],
 ) -> Result<wgpu::TextureFormat, WgpuError> {
+    // Prefer 10-bit output when the surface offers it.
+    if formats.contains(&wgpu::TextureFormat::Rgb10a2Unorm) {
+        return Ok(wgpu::TextureFormat::Rgb10a2Unorm);
+    }
+
     for &format in formats {
-         // Prefer 10-bit output when the surface offers it.
-         if formats.contains(&wgpu::TextureFormat::Rgb10a2Unorm) {
-            return Ok(wgpu::TextureFormat::Rgb10a2Unorm);
-        }
         if matches!(
             format,
             wgpu::TextureFormat::Rgba8Unorm | wgpu::TextureFormat::Bgra8Unorm

@@ -145,7 +145,8 @@ impl ScreenDescriptor {
 #[repr(C)]
 struct UniformBuffer {
     screen_size_in_points: [f32; 2],
-    dithering: u32,
+    /// Quantization levels for dithering (`0.0` disables dithering, `256.0` for 8-bit, `1024.0` for 10-bit).
+    dither_levels: f32,
 
     /// 1 to do manual filtering for more predictable kittest snapshot images.
     ///
@@ -263,6 +264,7 @@ pub struct Renderer {
     samplers: HashMap<epaint::textures::TextureOptions, wgpu::Sampler>,
 
     options: RendererOptions,
+    dither_levels: f32,
 
     /// Storage for resources shared with all invocations of [`CallbackTrait`]'s methods.
     ///
@@ -291,11 +293,13 @@ impl Renderer {
             device.create_shader_module(shader)
         };
 
+        let dither_levels = dither_levels_for_format(output_color_format, options.dithering);
+
         let uniform_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("egui_uniform_buffer"),
             contents: bytemuck::cast_slice(&[UniformBuffer {
                 screen_size_in_points: [0.0, 0.0],
-                dithering: u32::from(options.dithering),
+                dither_levels,
                 predictable_texture_filtering: u32::from(options.predictable_texture_filtering),
             }]),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
@@ -545,6 +549,7 @@ impl Renderer {
             next_user_texture_id: 0,
             samplers: HashMap::default(),
             options,
+            dither_levels,
             callback_resources: CallbackResources::default(),
         }
     }
@@ -1036,7 +1041,7 @@ impl Renderer {
 
         let uniform_buffer_content = UniformBuffer {
             screen_size_in_points,
-            dithering: u32::from(self.options.dithering),
+            dither_levels: self.dither_levels,
             predictable_texture_filtering: u32::from(self.options.predictable_texture_filtering),
         };
         if uniform_buffer_content != self.previous_uniform_buffer_content {
@@ -1188,6 +1193,18 @@ impl Renderer {
         }
 
         user_cmd_bufs
+    }
+}
+
+/// Returns the quantization level count for interleaved gradient noise dithering,
+/// or `0.0` when dithering is disabled.
+fn dither_levels_for_format(output_color_format: wgpu::TextureFormat, dithering: bool) -> f32 {
+    if !dithering {
+        return 0.0;
+    }
+    match output_color_format {
+        wgpu::TextureFormat::Rgb10a2Unorm => 1024.0,
+        _ => 256.0,
     }
 }
 

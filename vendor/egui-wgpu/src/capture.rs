@@ -198,12 +198,13 @@ impl CaptureState {
         let format = self.texture.format();
         let tex_extent = self.texture.size();
         let padding = self.padding;
-        let to_rgba = match format {
-            wgpu::TextureFormat::Rgba8Unorm => [0, 1, 2, 3],
-            wgpu::TextureFormat::Bgra8Unorm => [2, 1, 0, 3],
+        let pixel_format = match format {
+            wgpu::TextureFormat::Rgba8Unorm => CapturePixelFormat::Swizzle8([0, 1, 2, 3]),
+            wgpu::TextureFormat::Bgra8Unorm => CapturePixelFormat::Swizzle8([2, 1, 0, 3]),
+            wgpu::TextureFormat::Rgb10a2Unorm => CapturePixelFormat::Rgb10a2Unorm,
             _ => {
                 log::error!(
-                    "Screen can't be captured unless the surface format is Rgba8Unorm or Bgra8Unorm. Current surface format is {format:?}"
+                    "Screen can't be captured unless the surface format is Rgba8Unorm, Bgra8Unorm, or Rgb10a2Unorm. Current surface format is {format:?}"
                 );
                 return;
             }
@@ -228,13 +229,28 @@ impl CaptureState {
             let mut row = vec![0; padding.unpadded_bytes_per_row as usize];
             for padded_row in mapped_range.chunks(padding.padded_bytes_per_row as usize) {
                 row.copy_from_slice(&padded_row[..padding.unpadded_bytes_per_row as usize]);
-                for color in row.chunks_exact(4) {
-                    pixels.push(epaint::Color32::from_rgba_premultiplied(
-                        color[to_rgba[0]],
-                        color[to_rgba[1]],
-                        color[to_rgba[2]],
-                        color[to_rgba[3]],
-                    ));
+                let (chunks, _) = row.as_chunks::<4>();
+                match pixel_format {
+                    CapturePixelFormat::Swizzle8(to_rgba) => {
+                        for color in chunks {
+                            pixels.push(epaint::Color32::from_rgba_premultiplied(
+                                color[to_rgba[0]],
+                                color[to_rgba[1]],
+                                color[to_rgba[2]],
+                                color[to_rgba[3]],
+                            ));
+                        }
+                    }
+                    CapturePixelFormat::Rgb10a2Unorm => {
+                        for &color in chunks {
+                            let packed = u32::from_le_bytes(color);
+                            let r = (((packed & 0x3FF) * 255 + 511) / 1023) as u8;
+                            let g = ((((packed >> 10) & 0x3FF) * 255 + 511) / 1023) as u8;
+                            let b = ((((packed >> 20) & 0x3FF) * 255 + 511) / 1023) as u8;
+                            let a = (((packed >> 30) & 0x3) * 85) as u8;
+                            pixels.push(epaint::Color32::from_rgba_premultiplied(r, g, b, a));
+                        }
+                    }
                 }
             }
             drop(mapped_range);
@@ -249,6 +265,12 @@ impl CaptureState {
             }
         });
     }
+}
+
+#[derive(Copy, Clone)]
+enum CapturePixelFormat {
+    Swizzle8([usize; 4]),
+    Rgb10a2Unorm,
 }
 
 #[derive(Copy, Clone)]

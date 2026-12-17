@@ -9,8 +9,8 @@ struct VertexOutput {
 struct Locals {
     screen_size: vec2<f32>,
 
-    /// 1 if dithering is enabled, 0 otherwise
-    dithering: u32,
+    /// Quantization levels for dithering (0.0 disables dithering; 256.0 for 8-bit, 1024.0 for 10-bit)
+    dither_levels: f32,
 
     /// 1 to do manual filtering for more predictable kittest snapshot images.
     /// See also https://github.com/emilk/egui/issues/5295
@@ -175,12 +175,13 @@ fn fs_main_linear_framebuffer(in: VertexOutput) -> @location(0) vec4<f32> {
     // We expect "normal" textures that are NOT sRGB-aware.
     let tex_gamma = sample_texture(in);
     var out_color_gamma = in.color * tex_gamma;
-    // Dither the float color down to eight bits to reduce banding.
+    // Dither the float color down to the framebuffer bit depth to reduce banding.
     // This step is optional for egui backends.
     // Note that dithering is performed on the gamma encoded values,
     // because this function is used together with a srgb converting target.
-    if r_locals.dithering == 1 {
-        let out_color_gamma_rgb = dither_interleaved(out_color_gamma.rgb, 256.0, in.position);
+    if r_locals.dither_levels > 1.0 {
+        let out_color_gamma_rgb =
+            dither_interleaved(out_color_gamma.rgb, r_locals.dither_levels, in.position);
         out_color_gamma = vec4<f32>(out_color_gamma_rgb, out_color_gamma.a);
     }
     let out_color_linear = linear_from_gamma_rgb(out_color_gamma.rgb);
@@ -192,10 +193,11 @@ fn fs_main_gamma_framebuffer(in: VertexOutput) -> @location(0) vec4<f32> {
     // We expect "normal" textures that are NOT sRGB-aware.
     let tex_gamma = sample_texture(in);
     var out_color_gamma = in.color * tex_gamma;
-    // Dither the float color down to eight bits to reduce banding.
+    // Dither the float color down to the framebuffer bit depth to reduce banding.
     // This step is optional for egui backends.
-    if r_locals.dithering == 1 {
-        let out_color_gamma_rgb = dither_interleaved(out_color_gamma.rgb, 256.0, in.position);
+    if r_locals.dither_levels > 1.0 {
+        let out_color_gamma_rgb =
+            dither_interleaved(out_color_gamma.rgb, r_locals.dither_levels, in.position);
         out_color_gamma = vec4<f32>(out_color_gamma_rgb, out_color_gamma.a);
     }
     return out_color_gamma;
