@@ -1479,6 +1479,8 @@ impl GuiApp {
 
         central_panel.show(ui, |ui| {
             if self.thumb_grid.enabled {
+                let panel_rect = ui.available_rect_before_wrap();
+                let shift_held = ctx.input(|i| i.modifiers.shift);
                 let active_g = self.state.current_group_idx;
                 let active_f = self.state.current_file_idx;
                 let view_mode = self.state.view_mode;
@@ -1512,12 +1514,65 @@ impl GuiApp {
                     view_mode,
                     active_g,
                 );
+                drop(items);
+
+                if shift_held
+                    && let Some((hg, hf)) = actions.hovered
+                    && let Some(hover_file) =
+                        self.state.groups.get(hg).and_then(|g| g.get(hf)).cloned()
+                {
+                    let hover_path = hover_file.path.clone();
+                    let changed =
+                        self.thumb_grid.hover_preview_path.as_deref() != Some(hover_path.as_path());
+                    if changed {
+                        self.thumb_grid.hover_preview_path = Some(hover_path.clone());
+                        if let Ok(mut w) = self.active_window.write() {
+                            w.insert(hover_path.clone());
+                        }
+                        self.enqueue_image_load(&hover_path, hg, hf);
+                        self.last_preload_pos = None;
+                    }
+
+                    let (orientation, transform) = self.file_orientation_and_transform(&hover_path);
+                    let rating = self.rating_for_hash(&hover_file.content_hash);
+                    let resolved = if let Some(tex) = self.raw_cache.get(&hover_path) {
+                        Some((tex.id(), tex.resolution(), true, true))
+                    } else if let Some(buf) = self.pixel_cache.get(&hover_path).cloned() {
+                        let tex =
+                            self.thumb_grid.resolve_deep_hover_texture(ctx, &hover_path, &buf);
+                        Some((tex.id(), tex.resolution(), true, true))
+                    } else {
+                        self.thumb_grid
+                            .cached_thumb(&hover_path)
+                            .map(|tex| (tex.id(), tex.resolution(), false, false))
+                    };
+                    if let Some((tex_id, tex_size, is_full_res, apply_orientation)) = resolved {
+                        crate::gui::thumb_grid::render_hover_preview_overlay(
+                            ctx,
+                            panel_rect,
+                            crate::gui::thumb_grid::HoverPreviewMeta {
+                                file: &hover_file,
+                                rating,
+                                tex_id,
+                                tex_size,
+                                is_full_res,
+                                orientation,
+                                transform,
+                                apply_orientation,
+                            },
+                        );
+                    }
+                } else if self.thumb_grid.hover_preview_path.is_some() {
+                    self.thumb_grid.clear_hover_preview();
+                }
+
                 if let Some((g_idx, f_idx)) = actions.open_full {
                     self.dir_selection_idx = None;
                     self.state.current_group_idx = g_idx;
                     self.state.current_file_idx = f_idx;
                     self.state.selection_changed = true;
                     self.thumb_grid.enabled = false;
+                    self.thumb_grid.clear_hover_preview();
                 } else if let Some((g_idx, f_idx)) = actions.select {
                     self.dir_selection_idx = None;
                     self.state.current_group_idx = g_idx;
@@ -1536,6 +1591,7 @@ impl GuiApp {
                 }
                 if actions.close_grid {
                     self.thumb_grid.enabled = false;
+                    self.thumb_grid.clear_hover_preview();
                 }
                 return;
             }

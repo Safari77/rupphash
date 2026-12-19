@@ -1138,6 +1138,7 @@ pub const KEYBINDINGS: &[Keybinding] = &[
         description: "Toggle full right-panel Thumbnail Grid / Contact Sheet view",
         notes: &[
             "Click selects, double-click or Enter opens full image, middle-click toggles Mark.",
+            "Hold Shift over a tile for full-res fit-to-panel preview.",
         ],
         palette_visible: true,
     },

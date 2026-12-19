@@ -21,6 +21,8 @@ pub(super) struct ThumbGridState {
     pub tile_size: f32,
     pub current_group_only: bool,
     pub scroll_to_selected: bool,
+    pub hover_preview_path: Option<PathBuf>,
+    hover_preview_tex: Option<(PathBuf, egui::TextureHandle)>,
     textures: HashMap<PathBuf, egui::TextureHandle>,
     lru: VecDeque<PathBuf>,
     failed: HashSet<PathBuf>,
@@ -36,6 +38,8 @@ impl Default for ThumbGridState {
             tile_size: 180.0,
             current_group_only: false,
             scroll_to_selected: false,
+            hover_preview_path: None,
+            hover_preview_tex: None,
             textures: HashMap::new(),
             lru: VecDeque::new(),
             failed: HashSet::new(),
@@ -51,14 +55,55 @@ impl ThumbGridState {
         self.enabled = !self.enabled;
         if self.enabled {
             self.scroll_to_selected = true;
+        } else {
+            self.clear_hover_preview();
         }
         self.enabled
+    }
+
+    pub fn clear_hover_preview(&mut self) {
+        self.hover_preview_path = None;
+        self.hover_preview_tex = None;
+    }
+
+    pub fn cached_thumb(&self, path: &Path) -> Option<&egui::TextureHandle> {
+        self.textures.get(path)
+    }
+
+    pub fn resolve_deep_hover_texture(
+        &mut self,
+        ctx: &egui::Context,
+        path: &Path,
+        buf: &crate::gui::gpu_tools::DecodedPixelBuffer,
+    ) -> &egui::TextureHandle {
+        let needs_upload = self.hover_preview_tex.as_ref().is_none_or(|(p, _)| p != path);
+        if needs_upload {
+            let color_img = buf.to_color_image();
+            let handle = ctx.load_texture(
+                format!("grid_hover_full:{}", path.display()),
+                color_img,
+                egui::TextureOptions::LINEAR,
+            );
+            self.hover_preview_tex = Some((path.to_path_buf(), handle));
+        }
+        // Unreachable only if the line above didn't set Some.
+        if let Some((_, ref tex)) = self.hover_preview_tex {
+            tex
+        } else {
+            let color_img = buf.to_color_image();
+            let handle =
+                ctx.load_texture("grid_hover_fallback", color_img, egui::TextureOptions::LINEAR);
+            &self.hover_preview_tex.insert((path.to_path_buf(), handle)).1
+        }
     }
 
     pub fn invalidate_path(&mut self, path: &Path) {
         self.textures.remove(path);
         self.failed.remove(path);
         self.lru.retain(|p| p != path);
+        if self.hover_preview_tex.as_ref().is_some_and(|(p, _)| p == path) {
+            self.hover_preview_tex = None;
+        }
     }
 
     pub fn rename_path(&mut self, old_path: &Path, new_path: &Path) {
@@ -175,6 +220,7 @@ pub(super) struct ThumbGridActions {
     pub select: Option<(usize, usize)>,
     pub open_full: Option<(usize, usize)>,
     pub toggle_mark: Option<(usize, usize)>,
+    pub hovered: Option<(usize, usize)>,
     pub close_grid: bool,
 }
 
@@ -254,7 +300,10 @@ pub(super) fn render_thumbnail_grid(
         grid.scroll_to_selected = false;
     }
 
+    let pointer_pos = ctx.input(|i| i.pointer.hover_pos());
+
     scroll.show_rows(ui, row_h, total_rows, |ui, row_range| {
+        let viewport_rect = ui.clip_rect();
         for row_idx in row_range {
             let start = row_idx.saturating_mul(cols);
             let end = start.saturating_add(cols).min(items.len());
@@ -415,6 +464,12 @@ pub(super) fn render_thumbnail_grid(
                     } else if resp.middle_clicked() {
                         actions.toggle_mark = Some((item.g_idx, item.f_idx));
                     }
+                    if let Some(pos) = pointer_pos
+                        && viewport_rect.contains(pos)
+                        && rect.contains(pos)
+                    {
+                        actions.hovered = Some((item.g_idx, item.f_idx));
+                    }
                 }
             });
             ui.add_space(spacing);
@@ -422,6 +477,157 @@ pub(super) fn render_thumbnail_grid(
     });
 
     actions
+}
+
+/// Compute the 4 transformed UV coordinates for `(steps CW, flip_h, flip_v)`.
+#[must_use]
+fn oriented_uv_corners(steps: u8, flip_h: bool, flip_v: bool) -> [egui::Pos2; 4] {
+    let corners = [
+        egui::pos2(0.0, 0.0), // TL
+        egui::pos2(1.0, 0.0), // TR
+        egui::pos2(1.0, 1.0), // BR
+        egui::pos2(0.0, 1.0), // BL
+    ];
+    corners.map(|p| {
+        // Flip in output space first (inverse of render.rs forward flip-after-rotate).
+        let x = if flip_h { 1.0 - p.x } else { p.x };
+        let y = if flip_v { 1.0 - p.y } else { p.y };
+        // Map output corner back to unrotated texture UV for clockwise steps.
+        let (u, v) = match steps % 4 {
+            1 => (y, 1.0 - x),
+            2 => (1.0 - x, 1.0 - y),
+            3 => (1.0 - y, x),
+            _ => (x, y),
+        };
+        egui::pos2(u, v)
+    })
+}
+
+pub(super) struct HoverPreviewMeta<'a> {
+    pub file: &'a FileMetadata,
+    pub rating: u8,
+    pub tex_id: egui::TextureId,
+    pub tex_size: [usize; 2],
+    pub is_full_res: bool,
+    pub orientation: u8,
+    pub transform: crate::state::FileTransform,
+    pub apply_orientation: bool,
+}
+
+/// Paint a non-blocking fit-to-panel preview overlay on the foreground layer so moving
+/// the mouse across grid tiles while holding `Shift` swaps previews continuously.
+pub(super) fn render_hover_preview_overlay(
+    ctx: &egui::Context,
+    panel_rect: egui::Rect,
+    meta: HoverPreviewMeta<'_>,
+) {
+    let painter = ctx
+        .layer_painter(egui::LayerId::new(
+            egui::Order::Foreground,
+            egui::Id::unique("thumb_grid_hover_preview"),
+        ))
+        .with_clip_rect(panel_rect);
+
+    painter.rect_filled(panel_rect, 0.0, egui::Color32::from_black_alpha(232));
+
+    let caption_h = 30.0;
+    let margin = 12.0;
+    let img_area = egui::Rect::from_min_max(
+        panel_rect.min + egui::vec2(margin, margin),
+        panel_rect.max - egui::vec2(margin, margin + caption_h),
+    );
+    if img_area.width() <= 4.0 || img_area.height() <= 4.0 {
+        return;
+    }
+
+    let (steps, flip_h, flip_v) = if meta.apply_orientation {
+        let manual = meta.transform.rotation.rem_euclid(4);
+        let (exif_steps, efh, efv): (u8, bool, bool) = match meta.orientation {
+            2 => (0, true, false),
+            3 => (2, false, false),
+            4 => (0, false, true),
+            5 => (3, true, false),
+            6 => (1, false, false),
+            7 => (1, true, false),
+            8 => (3, false, false),
+            _ => (0, false, false),
+        };
+        (
+            exif_steps.wrapping_add(manual).rem_euclid(4),
+            efh ^ meta.transform.flip_horizontal,
+            efv ^ meta.transform.flip_vertical,
+        )
+    } else {
+        (0, false, false)
+    };
+
+    let [tw, th] = meta.tex_size;
+    let (vis_w, vis_h) = if steps == 1 || steps == 3 { (th, tw) } else { (tw, th) };
+    let aspect = if vis_h > 0 { vis_w as f32 / vis_h as f32 } else { 1.0 };
+    let box_aspect = img_area.width() / img_area.height().max(1.0);
+    let fit_size = if aspect > box_aspect {
+        egui::vec2(img_area.width(), img_area.width() / aspect.max(0.01))
+    } else {
+        egui::vec2(img_area.height() * aspect, img_area.height())
+    };
+    let fit_rect = egui::Rect::from_center_size(img_area.center(), fit_size);
+
+    let [uv0, uv1, uv2, uv3] = oriented_uv_corners(steps, flip_h, flip_v);
+    let mut mesh = egui::Mesh::with_texture(meta.tex_id);
+    let c = egui::Color32::WHITE;
+    mesh.vertices.push(egui::epaint::Vertex { pos: fit_rect.left_top(), uv: uv0, color: c });
+    mesh.vertices.push(egui::epaint::Vertex { pos: fit_rect.right_top(), uv: uv1, color: c });
+    mesh.vertices.push(egui::epaint::Vertex { pos: fit_rect.right_bottom(), uv: uv2, color: c });
+    mesh.vertices.push(egui::epaint::Vertex { pos: fit_rect.left_bottom(), uv: uv3, color: c });
+    mesh.add_triangle(0, 1, 2);
+    mesh.add_triangle(0, 2, 3);
+    painter.add(egui::Shape::mesh(mesh));
+
+    // Compact bottom caption bar (filename, resolution, size, rating, load state)
+    let bar_rect = egui::Rect::from_min_max(
+        egui::pos2(panel_rect.min.x, panel_rect.max.y - caption_h),
+        panel_rect.max,
+    );
+    painter.rect_filled(bar_rect, 0.0, egui::Color32::from_black_alpha(220));
+
+    let fname = meta.file.path.file_name().unwrap_or_default().to_string_lossy();
+    let res = meta
+        .file
+        .resolution
+        .map(|(w, h)| format!("{w}x{h}"))
+        .unwrap_or_else(|| format!("{tw}x{th}"));
+    let size_mb = if meta.file.size < 1_048_576 {
+        format!("{:.1} KiB", meta.file.size as f32 / 1024.0)
+    } else {
+        format!("{:.2} MiB", meta.file.size as f32 / 1_048_576.0)
+    };
+    let stars = if meta.rating > 0 {
+        format!("  {}", crate::gui::alt_modes::rating_stars_text(meta.rating).trim_end())
+    } else {
+        String::new()
+    };
+    let left_text = format!("{fname}   {res}   {size_mb}{stars}");
+    painter.text(
+        egui::pos2(bar_rect.min.x + 12.0, bar_rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        left_text,
+        egui::FontId::monospace(12.0),
+        egui::Color32::WHITE,
+    );
+
+    let state_text = if meta.is_full_res { "Full-res" } else { "Loading full-res..." };
+    let state_col = if meta.is_full_res {
+        egui::Color32::from_rgb(130, 225, 160)
+    } else {
+        egui::Color32::from_rgb(255, 205, 110)
+    };
+    painter.text(
+        egui::pos2(bar_rect.max.x - 12.0, bar_rect.center().y),
+        egui::Align2::RIGHT_CENTER,
+        state_text,
+        egui::FontId::monospace(11.0),
+        state_col,
+    );
 }
 
 #[cfg(test)]

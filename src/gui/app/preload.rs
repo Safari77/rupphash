@@ -322,6 +322,11 @@ impl GuiApp {
         for path in &compare_protected {
             active_window_paths.insert(path.clone());
         }
+        if self.thumb_grid.enabled
+            && let Some(ref hover_path) = self.thumb_grid.hover_preview_path
+        {
+            active_window_paths.insert(hover_path.clone());
+        }
 
         // Update shared active window
         if let Ok(mut w) = self.active_window.write() {
@@ -351,6 +356,14 @@ impl GuiApp {
                     self.find_file_location(path).unwrap_or((current_g, current_f));
                 self.enqueue_image_load(path, g_idx, f_idx);
             }
+        }
+        if self.thumb_grid.enabled
+            && let Some(hover_path) = self.thumb_grid.hover_preview_path.clone()
+            && !self.is_cached(&hover_path)
+        {
+            let (g_idx, f_idx) =
+                self.find_file_location(&hover_path).unwrap_or((current_g, current_f));
+            self.enqueue_image_load(&hover_path, g_idx, f_idx);
         }
 
         // Active worker tasks should still be cancelled strictly based on the active window
