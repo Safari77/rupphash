@@ -1427,8 +1427,7 @@ pub(super) fn spawn_image_loader_pool(
         thread::spawn(move || {
             while let Ok((path, g_idx, f_idx)) = rx_clone.recv() {
                 // Load & Process (Resize + Orientation)
-                // Note: We removed the "active window" check here because it caused race conditions
-                // where images would fail to load. The cache eviction handles cleanup instead.
+                // Cache eviction handles cleanup for images outside the active window.
 
                 // Check for animated WebP/GIF before standard loading
                 let ext_lower = path
@@ -1439,10 +1438,8 @@ pub(super) fn spawn_image_loader_pool(
                 let is_webp = ext_lower == "webp";
                 let is_gif = ext_lower == "gif";
 
-                // Read once: the animation probe below and the still-image
-                // path underneath it both need the bytes, and a still GIF or
-                // WebP used to be read from disk twice — once here to look for
-                // an ANIM/second frame, then again to hash and decode it.
+                // Read once so the animation probe and the still-image hash/decode path
+                // share the same buffer.
                 let prefetched: Option<Vec<u8>> = if is_webp || is_gif {
                     match std::fs::read(&path) {
                         Ok(bytes) => Some(bytes),
@@ -1928,9 +1925,7 @@ fn is_animated_gif(bytes: &[u8]) -> bool {
         return false;
     };
     // `into_frames()` is a lazy iterator: pull the first frame, then probe for a
-    // second; a present second frame means the GIF is animated. Counting raw
-    // 0x2C bytes was wrong because that value also occurs in color tables and
-    // LZW data, so most single-frame GIFs were misclassified as animated.
+    // second; a present second frame means the GIF is animated.
     let mut frames = decoder.into_frames();
     frames.next(); // first frame (None only for an empty/invalid GIF)
     frames.next().is_some()
@@ -2539,10 +2534,9 @@ pub(super) fn load_preview_thumbnail(
 /// Quad-space -> texture-UV transform for the deep-colour blit: rotation and
 /// flips only.
 ///
-/// The quad is placed directly over the image rect in clip space, so unlike an
-/// earlier version of this there is no scale or pan term to get wrong — `q` and
-/// `uv` are the same square, just possibly turned over. Cropping is left to
-/// egui's scissor rect, exactly as it is for egui's own meshes.
+/// The quad is placed directly over the image rect in clip space, so `q` and `uv`
+/// are the same square, possibly rotated or flipped. Cropping is left to
+/// egui's scissor rect.
 ///
 /// Returned as a row-major 2x2 `[m00, m01, m10, m11]` plus an offset.
 fn image_uv_transform(steps: u32, flip_h: bool, flip_v: bool) -> ([f32; 4], [f32; 2]) {
@@ -4032,9 +4026,8 @@ fn draw_histogram(
     let hist_height = hist_rect.height();
 
     // 1. Draw Histogram Background
-    // Lighter than it was: there is a blurred backdrop under this now, and at
-    // alpha 180 the frost was invisible. This is only what keeps the bars and
-    // the channel label legible over a bright image.
+    // Semi-transparent scrim over the blurred backdrop so the bars and channel
+    // label stay legible over bright images without obscuring the frost effect.
     ui.painter().rect_filled(hist_rect, 0.0, egui::Color32::from_black_alpha(110));
 
     // 2. Draw Histogram Bars

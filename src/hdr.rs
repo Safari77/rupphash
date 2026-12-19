@@ -332,10 +332,8 @@ fn pq_eotf(e: f32) -> f32 {
 /// from ITU-R BT.2100.
 #[inline]
 fn hlg_eotf(e: f32, peak_nits: f32) -> f32 {
-    // This is only called componentwise; the full per-pixel version below
-    // applies the system gamma using the scene luma. For channel-wise use
-    // we fall back to treating each channel independently (acceptable near
-    // grayscale but not ideal for saturated colors). Kept for completeness.
+    // Applied independently per channel (accurate near grayscale; shifts
+    // saturated colors because system gamma is not weighted by scene luma).
     const A: f32 = 0.17883277;
     const B: f32 = 1.0 - 4.0 * A; // 0.28466892
     const C: f32 = 0.559_910_7; // 0.5 - A * ln(4.0 * A)
@@ -1162,12 +1160,8 @@ mod tests {
 
     #[test]
     fn cicp_icc_profile_parse() {
-        // Build a minimal ICC profile containing only a cicp tag, and feed
-        // it directly to the ICC parser. (The previous version of this test
-        // wrapped the profile in a handcrafted APP2-only JPEG, but now that
-        // we rely on the image crate's `icc_profile()`, the JPEG has to be
-        // a real decodable image — which is cumbersome to synthesize. The
-        // ICC parser itself is format-agnostic, so test it directly.)
+        // Build a minimal ICC profile containing only a cicp tag and feed it
+        // directly to the format-agnostic ICC parser.
         let mut icc = vec![0u8; 128]; // empty header
         let tag_count: u32 = 1;
         icc.extend_from_slice(&tag_count.to_be_bytes());

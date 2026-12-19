@@ -57,7 +57,7 @@ pub struct FileMetadata {
     pub resolution: Option<(u32, u32)>,
     pub content_hash: [u8; 32],
     pub pixel_hash: Option<[u8; 32]>,
-    pub orientation: u8, // Added: EXIF orientation (1-8)
+    pub orientation: u8, // EXIF orientation (1-8)
     pub gps_pos: Option<Point<f64>>,
     pub unique_file_id: u128,        // Always has dev+inode
     pub exif_timestamp: Option<i64>, /* EXIF DateTimeOriginal or DateTimeDigitized (Unix epoch seconds) */

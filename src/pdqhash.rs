@@ -238,8 +238,8 @@ fn resize_luma_fast(img: &image::GrayImage, w: u32, h: u32) -> Option<image::Gra
     image::GrayImage::from_raw(w, h, dst_view.into_vec())
 }
 
-/// Integer math, and clamped to at least 1px: the old float version could
-/// return 0 for extreme aspect ratios (e.g. 4000x5), which panicked in resize.
+/// Computes aspect-preserving integer target dimensions, clamped to at least 1px
+/// so extreme aspect ratios (e.g. 4000x5) never produce 0 and panic in resize.
 fn calculate_target_dimensions(w: u32, h: u32, max_dim: u32) -> (u32, u32) {
     if w == 0 || h == 0 {
         return (w.max(1), h.max(1));
@@ -464,9 +464,8 @@ fn jarosz_filter_float(
     w_cols: usize,
     nreps: usize,
 ) {
-    // The column pass walks with a stride instead of transposing the whole
-    // buffer twice per repetition; same arithmetic, four fewer full-image
-    // copies per rep, and `tmp` is provided by the caller's thread-local scratch.
+    // Walk rows contiguously and columns with a stride using the caller's
+    // thread-local `tmp` scratch buffer to avoid transposing between passes.
     for _ in 0..nreps {
         box_along_rows_float(buf, tmp, rows, cols, w_rows);
         box_along_cols_float(tmp, buf, rows, cols, w_cols);
@@ -532,8 +531,7 @@ fn pdq_image_domain_quality_metric<const R: usize, const C: usize>(buf: &[[f32; 
 mod tests {
     use super::*;
 
-    // Naive, pre-optimisation implementations kept as ground truth for the
-    // packed-bit fast path.
+    // Reference implementations used as ground truth for the packed-bit fast path.
     fn naive_to_hash(f: &PdqFeatures) -> [u8; HASH_LENGTH] {
         let mut buffer = f.coefficients;
         buffer.sort_unstable_by(f32::total_cmp);

@@ -8,7 +8,7 @@
 // is now used by image.rs (RAW thumbnail view) and scanner.rs (scan_and_group,
 // spawn_background_enrichment, get_exif_tags_from_rsraw).
 //
-// build_features_from_raw_image() still does not insert TAG_ORIENTATION itself;
+// build_features_from_raw_image() does not insert TAG_ORIENTATION itself;
 // its callers compute orientation separately. Caveat: process() bakes rotation
 // into its output (and reports orientation 1) while embedded thumbnails stay
 // sensor-native, so a stored orientation is only valid for the representation

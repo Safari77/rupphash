@@ -1411,10 +1411,8 @@ pub(super) fn handle_dialogs(
             // Tab Completion (DIRECTORIES ONLY)
             if ui.input(|i| i.key_pressed(egui::Key::Tab)) {
                 request_focus_back = true;
-                // Resolve relative input against current_dir, the same way the
-                // submit handler below does. Previously a bare name like "Pic"
-                // gave Path::parent() == Some(""), read_dir("") failed, and Tab
-                // silently did nothing for every relative path.
+                // Resolve relative input against current_dir (matching the submit handler)
+                // so bare names yield a real parent directory for read_dir.
                 let base = app.current_dir.clone().unwrap_or_else(|| std::path::PathBuf::from("."));
                 let typed = std::path::PathBuf::from(&app.move_input);
                 let path_buf = if typed.is_absolute() { typed } else { base.join(&typed) };

@@ -233,7 +233,7 @@ pub fn get_exif_tags(
     Vec::new()
 }
 
-/// Extract EXIF tags from kamadak-exif data (original implementation)
+/// Extract EXIF tags from kamadak-exif data.
 fn get_exif_tags_from_kamadak(
     exif_data: &exif::Exif,
     tag_names: &[String],
@@ -436,7 +436,6 @@ fn get_derived_value(
             && let Ok((elev, az, tz)) =
                 position::sun_alt_and_azimuth(&d, lat, lon, Some(alt_m), final_use_utc)
         {
-            // Split into two lines as requested
             Some(vec![
                 ("Sun Position".to_string(), crate::position::format_sun_pos(elev, az)),
                 ("TZ at GPS pos".to_string(), tz),
@@ -2709,8 +2708,7 @@ pub fn spawn_background_enrichment(
                             .or_else(|| raw_image.as_ref().and_then(raw_exif::get_timestamp_from_raw));
 
                         // --- 1. BUILD FEATURES (Unified Path) ---
-                        // We build the features object now so it can be used for BOTH the database
-                        // and the immediate GUI update (fixing the race condition).
+                        // Build the features object once so both the database write and the immediate GUI update share it.
                         let (w, h) = resolution.unwrap_or((0, 0));
 
                         // Initialize: Use rich EXIF data if available, or blank slate
@@ -3236,8 +3234,7 @@ mod tests {
         let rotated_hash = variants[1];
         assert_ne!(rotated_hash, feats.to_hash());
 
-        // Index 0 has no pdq_features (e.g. legacy/partial record), index 1 has features.
-        // Previously cand_idx <= i skipped (1 -> 0), so they never grouped.
+        // Index 0 has no pdq_features while index 1 has features; matching must pair (1 -> 0).
         let files = vec![
             make_scanned_file("a.jpg", Some(rotated_hash), None),
             make_scanned_file("b.jpg", Some(feats.to_hash()), Some(Arc::new(feats))),

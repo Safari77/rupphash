@@ -352,7 +352,7 @@ fn hash22(p: vec2<f32>) -> vec2<f32> {
     return fract((p3.xx + p3.yz) * p3.zy);
 }
 
-// Convert sRGB channel to linear RGB matching srgb_to_linear in slic.rs
+// Convert sRGB channel to linear RGB.
 fn srgb_to_linear(val: f32) -> f32 {
     if (val <= 0.04045) {
         return val / 12.92;
@@ -381,7 +381,7 @@ fn rgb_dist2(a: vec3<f32>, b: vec3<f32>) -> f32 {
     return dot(d, d);
 }
 
-// Convert linear RGB to CIELAB (D65 illuminant) matching rgb_to_lab in slic.rs
+// Convert sRGB color to CIELAB (D65 illuminant).
 fn rgb_to_lab_vec(col: vec3<f32>) -> vec3<f32> {
     let r = srgb_to_linear(col.r);
     let g = srgb_to_linear(col.g);
@@ -406,7 +406,7 @@ fn rgb_to_lab_vec(col: vec3<f32>) -> vec3<f32> {
     return vec3<f32>(l, a, b_val);
 }
 
-// Gaussian-smoothed CIELAB sampling replicating gaussian_smooth_rgb in slic.rs
+// Sample texture at the requested mip level and convert to CIELAB.
 fn sample_gaussian_lab(tex: texture_2d<f32>, smp: sampler, uv: vec2<f32>, lod: f32) -> vec3<f32> {
     let clamped_uv = clamp(uv, vec2<f32>(0.0, 0.0), vec2<f32>(1.0, 1.0));
     let col = textureSampleLevel(tex, smp, clamped_uv, lod);

@@ -40,7 +40,7 @@ use crate::{
     },
 };
 
-// Define a cache struct to hold the data we previously fetched every frame
+// Cache struct for directory entry display metadata.
 #[derive(Clone)]
 pub struct DirCacheEntry {
     pub path: std::path::PathBuf,
@@ -2468,11 +2468,8 @@ impl GuiApp {
             self.set_status(outcome.message, outcome.is_error);
         }
 
-        // Receive finished histogram/palette work. These are the overlay's
-        // cache misses, computed on the histogram pool instead of inline in
-        // render_histogram, which used to mean a full RAW decode in the paint
-        // pass. A None result leaves the path in histogram_pending so it is
-        // not re-queued every frame.
+        // Receive finished histogram/palette cache-miss results from the worker pool.
+        // A None result leaves the path in histogram_pending so it is not re-queued every frame.
         while let Ok((path, data)) = self.histogram_result_rx.try_recv() {
             if let Some(hp) = data {
                 self.cached_histogram.insert(path.clone(), hp);
@@ -2876,7 +2873,7 @@ impl GuiApp {
                         } else if let Ok(Some(features)) =
                             self.ctx.get_features(&result.content_hash)
                         {
-                            // Fallback only if strictly necessary (e.g. legacy logic)
+                            // Fallback: load features from the database when the enrichment result omits them.
                             self.search_index.remove(result.unique_file_id);
                             self.search_index.insert(result.unique_file_id, &features);
 
@@ -6414,9 +6411,8 @@ impl GuiApp {
         let screen = ctx.input(|i| i.content_rect());
         let size = ((screen.width() * ppp) as u32, (screen.height() * ppp) as u32);
 
-        // Gate on ppp > 0.0 (was ppp > 1.0, which silently disabled saves whenever
-        // font_scale is at the default 1.0). Saving at ppp=1.0 is fine because
-        // physical pixels == logical points in that case.
+        // Gate on ppp > 0.0 (valid at default font_scale 1.0, where physical
+        // pixels equal logical points).
         if size.0 > 100 && size.1 > 100 && ppp > 0.0 && ppp.is_finite() && !is_maximized {
             self.last_window_size = Some(size);
         }

@@ -66,8 +66,6 @@ const TABLE_IGNORED_PDQMAP: DbTable = TableDefinition::new(DB_FILE_NAME_IGNORED_
 /// so the ignore list survives algorithm changes and works regardless of which
 /// directory the duplicate finder is started in; stale entries are only removed
 /// explicitly via `--unignore`.
-///
-/// 1 = original non-reference pipeline, 2 = reference-compatible PDQ.
 pub const PDQ_ALGO_VERSION: u8 = 2;
 
 // Encryption overhead: 24-byte nonce + 16-byte Poly1305 tag

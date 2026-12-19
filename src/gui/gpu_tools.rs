@@ -1561,9 +1561,8 @@ mod tests {
             assert_eq!(c.rgb8, [107, 143, 190]);
         }
 
-        // Corner (0, 0) clips cleanly to the 6 in-bounds offsets in the quadrant:
-        // (0,0), (1,0), (2,0), (0,1), (1,1), (2,1), (0,2), (1,2) -> wait:
-        // dy=0: dx=0,1,2 (3); dy=1: dx=0,1,2 (3); dy=2: dx=0,1 (2) => 8 pixels.
+        // Corner (0, 0) clips to 8 in-bounds offsets:
+        // dy=0: dx=0,1,2 (3); dy=1: dx=0,1,2 (3); dy=2: dx=0,1 (2).
         let corner = sample_pixels(&buf, 0, 0, EyedropperMode::Circle5Px);
         assert!(corner.is_some());
         if let Some(c) = corner {

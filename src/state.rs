@@ -502,7 +502,7 @@ impl AppState {
                     let transform = self.file_transforms.entry(file.unique_file_id).or_default();
                     transform.rotation = transform.rotation.wrapping_add(1) % 4;
                 }
-                // Also update legacy manual_rotation for compatibility
+                // Mirror rotation into manual_rotation for the GUI status bar indicator.
                 self.manual_rotation = self.manual_rotation.wrapping_add(1) % 4;
             },
             InputIntent::ToggleLut => {
@@ -559,7 +559,7 @@ impl AppState {
             InputIntent::ResetTransform => {
                 // Reset transforms for ALL files
                 self.file_transforms.clear();
-                // Also reset legacy manual_rotation
+                // Reset the global manual_rotation indicator as well.
                 self.manual_rotation = 0;
             },
             InputIntent::ShowSortSelection => {

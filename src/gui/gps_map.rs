@@ -433,10 +433,8 @@ impl GpsMapState {
                 }
             }
 
-            // 3. Re-resolve the selection against the new layout. This clears
-            // it when the removed marker was the selected one, and follows the
-            // marker that swap_remove moved from the end into 'idx' — which the
-            // old index comparison left pointing out of bounds.
+            // 3. Re-resolve the selection against the new layout (clears it if the
+            // removed marker was selected, or follows the marker swap_remove moved into `idx`).
             self.restore_selection(selected_path);
 
             // 4. Mark dirty to trigger re-sort/re-line-draw
@@ -698,7 +696,7 @@ impl Plugin for GpsMarkersPlugin {
         let right_lon = bottom_right.x();
         let crosses_date_line = left_lon > right_lon;
 
-        // --- DRAW LINES (Restored) ---
+        // --- DRAW LINES ---
         // We check 'self.draw_lines' here. If false, this block is skipped.
         if self.draw_lines && self.markers.len() > 1 {
             let line_stroke = egui::Stroke::new(2.5, egui::Color32::from_rgb(255, 60, 0));
