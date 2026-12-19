@@ -7,9 +7,9 @@
 Key capabilities:
 - **Duplicate & similarity detection**: Perceptual hashing via PDQ (`pdqhash`) with dihedral symmetry support and Multi-Index Hashing (`MIHIndex` in `hamminghash`), DCT pHash (`phash`), 16-bit raw pixel hashing (`--pixel-hash`), and whole-file BLAKE3 hashing.
 - **Encrypted metadata cache**: Persistent `redb` database encrypted with XChaCha20Poly1305 (`src/db.rs`, configured via `phdupes.conf` in `src/configs.rs`).
-- **Image, RAW & HDR support**: Standard formats, HEIC/AVIF (`libheif-rs`), JPEG XL (`jxl-oxide`), and camera RAW (`rsraw`), plus HDR-to-SDR/deep-color processing and 3D `.cube` LUTs (`src/hdr.rs`, `src/gui/image.rs`).
-- **EXIF & derived geospatial search**: Full-text/range/regex search index (`src/search_index.rs`) over EXIF tags and derived attributes such as country/subdivision (`country-boundaries`), timezone (`tzf-rs`), and solar altitude/azimuth (`solar-positioning`, `src/position.rs`).
-- **Interfaces**: GPU-accelerated desktop GUI (`eframe`/`egui`/`egui-wgpu` + `walkers` GPS map + `wgpu` slideshow transitions) and terminal UI (`ratatui`/`crossterm`).
+- **Image, RAW & HDR support**: Standard formats, HEIC/AVIF (`libheif-rs`), JPEG XL (`jxl-oxide`), and camera RAW (`rsraw`), plus HDR-to-SDR/deep-color processing and 3D `.cube` LUTs (`src/hdr.rs`, `src/gui/image/`).
+- **EXIF & derived geospatial search**: Full-text/range/regex search index (`src/search_index.rs`) over EXIF tags and derived attributes such as country/subdivision (`country-boundaries`), timezone (`tzf-rs`), and solar altitude/azimuth (`solar-positioning`, `src/position.rs`), with in-place filtering, star rating filters, and `[saved_searches]` presets.
+- **Interfaces**: GPU-accelerated desktop GUI (`eframe`/`egui`/`egui-wgpu` + `walkers` GPS map + `wgpu` slideshow transitions + virtualized thumbnail grid + `Ctrl+K` palette) and terminal UI (`ratatui`/`crossterm`), sharing `src/keybindings.rs` as the single source of truth for shortcuts and `KEYS.txt`.
 
 ---
 
@@ -36,6 +36,7 @@ View modes skip similarity checking and launch the GUI by default unless `--use-
 - `--use-trash`: Move deleted files to the OS trash/recycle bin (`trash`) instead of permanently deleting them (GUI, TUI, and `--delete`).
 - `--move-marked <DIR>`: Set the destination directory for moving marked files in GUI/TUI (validated to exist as a directory).
 - `--raw-thumbnails`: Use embedded preview thumbnails from camera RAW files in GUI mode instead of full RAW demosaicing.
+- `--stack-raw`: Stack camera RAW + companion (JPEG/HEIC/JXL) pairs into one entry in view mode (GUI).
 - `--3dlut <FILE...>`: Load one or more `.cube` 3D LUT files for GPU color grading in GUI mode.
 - `--relative-times`: Show file modification times as relative durations (e.g., `2h ago`) instead of absolute timestamps.
 
@@ -45,7 +46,7 @@ These flags do not require input paths and exit immediately after completing:
 - `--import-ignored <FILE>`: Import ignored entries from `--show-ignored` output (pass `-` to read from stdin).
 - `--unignore <VALUE...>`: Remove entries from the ignore list by existing filename (matched via keyed BLAKE3), group UUID, or 64-char hex PDQ hash.
 - `--prune <SECONDS>`: Remove stale file cache entries older than `SECONDS` and orphaned hash entries from the database.
-- `--show-exif-tags` / `--show-build-info`: Print supported EXIF tag names for `phdupes.conf` or embedded Git/dependency/native-library version metadata.
+- `--show-exif-tags` / `--show-build-info` / `--show-keys`: Print supported EXIF tag names for `phdupes.conf`, embedded Git/dependency/native-library version metadata, or the generated `KEYS.txt` shortcut reference from `src/keybindings.rs`.
 
 ---
 
@@ -68,19 +69,40 @@ These flags do not require input paths and exit immediately after completing:
   - `pdqhash.rs` — PDQ perceptual hash & dihedral hash generation
   - `hamminghash.rs` — `HammingHash` trait, `MIHIndex` multi-index hashing, `SparseBitSet`, and grouping
   - `image_features.rs` — Compact serialized `ImageFeatures` record
-  - `exif_types.rs`, `exif_extract.rs`, `helper_exif.rs` — EXIF tag definitions, extraction, and derived location/time helpers
+  - `exif_types.rs`, `exif_extract.rs` — EXIF tag definitions, extraction, and derived location/time helpers
   - `position.rs` — Geospatial distance/bearing and solar position calculations
+  - `forensics.rs`, `image_dwt.rs`, `wavelet_shadow.rs` — Noise/clone/spectrum forensics, À Trous wavelet decomposition, and shadow contrast enhancement
 - **Main binary (`phdupes`, `src/phdupes.rs`)**: CLI (`clap`), orchestration, and application modules:
-  - `configs.rs` — `phdupes.conf` TOML loading/saving and master key handling
-  - `db.rs` — Encrypted `redb` cache, background DB writer, and ignored-group persistence
+  - `configs.rs` — `phdupes.conf` TOML loading/saving (`grouping`, `gui` including `external_editor` & `move_dirs`, `saved_searches`, `locations`, `map_providers`) and master key handling
+  - `db.rs` — Encrypted `redb` cache, background DB writer, ignored-group persistence, and encrypted 1–5 star ratings (`phdupes_ratings`)
   - `scanner.rs` — Parallel directory traversal, image decoding, hashing, enrichment, and grouping
   - `search_index.rs` — In-memory inverted/numeric/range search index
-  - `state.rs` — Shared navigation, marking, rename, and transform state
-  - `fileops.rs` — File open/move/hardlink key helpers
+  - `state.rs` — Shared navigation, marking, rename, transform state, and `InputIntent`
+  - `fileops.rs` — `dirfd`-safe moves, `rename_noreplace`, hardlink key helpers, command-line splitting, reveal/external-open launchers
   - `hdr.rs` — CICP detection and HDR/SDR color conversions
+  - `keybindings.rs` — Shared GUI/TUI `KEYBINDINGS` registry, fuzzy matcher, `KEYS.txt` renderer, and drift/collision tests
   - `raw_exif.rs` — RAW image EXIF/GPS/orientation extraction
-  - `ui.rs` — `ratatui` TUI (`--use-tui`)
-  - `gui/` — `egui` GUI (`mod.rs`, `app.rs`, `image.rs`, `gps_map.rs`, `slideshow.rs`, `dialogs.rs`, `fonts.rs`)
+  - `ui.rs` — `ratatui` TUI (`--use-tui`), dispatching shortcuts from `keybindings.rs` with `?`/`F1` help popup
+  - `gui/` — `egui` GUI modules:
+    - `mod.rs` — Module exports and window title
+    - `alt_modes.rs` — Persistent left-panel `Alt+[1-5]` mode bar (`Rename` / `Move` / `Rate`), Move buckets dialog, and star rating formatter
+    - `batch_rename.rs` — Category-tagged session batch rename, bulk tag dialog, zero-pad autofix, and rename undo
+    - `compare.rs` — A/B pinning, GPU diff modes, blink comparator, and peek helpers
+    - `dialogs.rs` — Input dispatch via `keybindings.rs`, modals, Advanced Search (filter-in-place, min rating, saved searches), and palette action execution
+    - `fonts.rs` — UI/monospace font loading and embedded Sarasa font support
+    - `forensics.rs` — Background forensics worker and overlay rendering
+    - `gps_map.rs` — `walkers` GPS map panel, tile providers, path optimization, and sun indicators
+    - `gpu_tools.rs` — Focus peaking, zebras/exposure, pixel inspector, `DecodedPixelBuffer::to_color_image`, and top-right HUD
+    - `palette.rs` — `Ctrl+K` fuzzy Command Palette and `F1`/`?` keyboard shortcuts overlay
+    - `shadow_enhance.rs` — Interactive Wavelet Shadow / HDR enhancement worker and HUD
+    - `sharpness.rs` — Duplicate-group Laplacian variance sharpness scorer (`F4`) with NCC-tracked ROI and manual per-frame drag override
+    - `similar.rs` — View-mode in-place Find Similar filter and banner
+    - `slideshow.rs` — `wgpu` slideshow transition shaders and texture manager
+    - `stacking.rs` — View-mode RAW + companion stacking
+    - `thumb_grid.rs` — Virtualized right-panel Thumbnail Grid (`9`) and non-blocking `Shift+hover` full-res fit-to-panel preview
+    - `timeline.rs` — View-mode timeline/date scrubber bar and smart section jumping
+    - `app/` — `GuiApp` split by concern (`mod.rs`, `batch_rename.rs`, `compare.rs`, `fs_watch.rs`, `gps.rs`, `lifecycle.rs`, `panels.rs`, `preload.rs`, `scan.rs`, `similar_filter.rs`, `stacking.rs`, `tests.rs`, `timeline.rs`)
+    - `image/` — Decoding, GPU upload, and rendering pipeline (`mod.rs`, `animation.rs`, `gpu.rs`, `histogram.rs`, `loader.rs`, `lut.rs`, `metadata.rs`, `palette.rs`, `render.rs`, `tests.rs`, `thumbnails.rs`, `types.rs`)
 - **Additional binaries**:
   - `phash_test` (`src/phash_test.rs`, `src/phash.rs`) — DCT pHash testing utility
   - `position_test` (`src/position_test.rs`) — Solar/geospatial testing utility
@@ -92,7 +114,14 @@ These flags do not require input paths and exit immediately after completing:
 - `tests/` — Test image fixtures and metadata text files.
 - `assets/` — Blue noise texture and optional fonts (`Sarasa-Regular.ttc` for `--features embed-fonts`).
 - `deny.toml`, `supply-chain/` — `cargo-deny` and `cargo-vet` policy/audit configuration.
-- `KEYS.txt` — GUI keyboard shortcuts reference.
+- `KEYS.txt` — Generated keyboard shortcuts reference (`keybindings::tests::keys_txt_matches_registry` fails if out of sync).
+
+### Updating `KEYS.txt`
+After any change to `src/keybindings.rs`, regenerate `KEYS.txt` atomically using a temporary file in the current directory:
+
+```bash
+tmp=$(mktemp -p .) && cargo run --bin phdupes -- --show-keys > "$tmp" && mv -f "$tmp" KEYS.txt
+```
 
 ---
 
