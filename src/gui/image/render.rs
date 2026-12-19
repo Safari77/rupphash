@@ -314,7 +314,9 @@ pub(in crate::gui) fn render_image_texture(
         },
     }
 
-    if response.dragged_by(egui::PointerButton::Primary)
+    let allow_pan = app.state.view_mode || !app.sharpness.active || ui.input(|i| i.modifiers.shift);
+    if allow_pan
+        && response.dragged_by(egui::PointerButton::Primary)
         && virtual_visual_size.x > f32::EPSILON
         && virtual_visual_size.y > f32::EPSILON
     {

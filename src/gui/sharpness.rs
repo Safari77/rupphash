@@ -596,52 +596,60 @@ impl SharpnessState {
         let cur_roi = entry.as_ref().map_or(self.anchor_roi, |e| e.effective_roi);
         let is_manual = entry.as_ref().is_some_and(|e| e.is_manual);
 
-        let resp =
-            ui.interact(img_rect, ui.scope_id().with("sharpness_roi_layer"), egui::Sense::drag());
+        let visible_img_rect = img_rect.intersect(panel_rect);
+        let shift_held = ui.input(|i| i.modifiers.shift);
         let roi_screen = cur_roi.to_screen_rect(img_rect);
 
-        if resp.drag_started()
-            && let Some(pos) = resp.interact_pointer_pos()
-        {
-            let shift = ui.input(|i| i.modifiers.shift);
-            if !shift && roi_screen.expand(6.0).contains(pos) {
-                self.drag = Some(DragKind::MoveBox { start_pos: pos, orig_roi: cur_roi });
-            } else {
-                self.drag = Some(DragKind::DrawNew { start_pos: pos });
-            }
-        }
-
+        // Hold Shift to pan the underlying image in zoomed modes; otherwise drag selects/moves ROI.
         let mut preview_rect = roi_screen;
-        if let Some(drag) = self.drag
-            && let Some(pos) = ui.input(|i| i.pointer.interact_pos())
-        {
-            match drag {
-                DragKind::MoveBox { start_pos, orig_roi } => {
-                    let dx = (pos.x - start_pos.x) / img_rect.width().max(1.0);
-                    let dy = (pos.y - start_pos.y) / img_rect.height().max(1.0);
-                    preview_rect = orig_roi.translated(dx, dy).to_screen_rect(img_rect);
-                },
-                DragKind::DrawNew { start_pos } => {
-                    preview_rect = egui::Rect::from_two_pos(start_pos, pos).intersect(img_rect);
-                },
-            }
-        }
+        if (!shift_held || self.drag.is_some()) && visible_img_rect.is_positive() {
+            let resp = ui.interact(
+                visible_img_rect,
+                ui.scope_id().with("sharpness_roi_layer"),
+                egui::Sense::drag(),
+            );
 
-        if resp.drag_stopped()
-            && let Some(drag) = self.drag.take()
-        {
-            let updated = NormRoi::from_screen_rect(preview_rect, img_rect);
-            match drag {
-                DragKind::MoveBox { .. } if !is_anchor => {
-                    self.manual_rois.insert(current_path.to_path_buf(), updated);
-                },
-                DragKind::MoveBox { .. } | DragKind::DrawNew { .. } => {
-                    self.anchor_path = Some(current_path.to_path_buf());
-                    self.anchor_roi = updated;
-                    self.manual_rois.clear();
-                },
+            if resp.drag_started()
+                && let Some(pos) = resp.interact_pointer_pos()
+            {
+                if roi_screen.expand(6.0).contains(pos) {
+                    self.drag = Some(DragKind::MoveBox { start_pos: pos, orig_roi: cur_roi });
+                } else {
+                    self.drag = Some(DragKind::DrawNew { start_pos: pos });
+                }
             }
-            self.bump_generation();
+
+            if let Some(drag) = self.drag
+                && let Some(pos) = ui.input(|i| i.pointer.interact_pos())
+            {
+                match drag {
+                    DragKind::MoveBox { start_pos, orig_roi } => {
+                        let dx = (pos.x - start_pos.x) / img_rect.width().max(1.0);
+                        let dy = (pos.y - start_pos.y) / img_rect.height().max(1.0);
+                        preview_rect = orig_roi.translated(dx, dy).to_screen_rect(img_rect);
+                    },
+                    DragKind::DrawNew { start_pos } => {
+                        preview_rect = egui::Rect::from_two_pos(start_pos, pos).intersect(img_rect);
+                    },
+                }
+            }
+
+            if resp.drag_stopped()
+                && let Some(drag) = self.drag.take()
+            {
+                let updated = NormRoi::from_screen_rect(preview_rect, img_rect);
+                match drag {
+                    DragKind::MoveBox { .. } if !is_anchor => {
+                        self.manual_rois.insert(current_path.to_path_buf(), updated);
+                    },
+                    DragKind::MoveBox { .. } | DragKind::DrawNew { .. } => {
+                        self.anchor_path = Some(current_path.to_path_buf());
+                        self.anchor_roi = updated;
+                        self.manual_rois.clear();
+                    },
+                }
+                self.bump_generation();
+            }
         }
 
         let box_color = if is_anchor {
@@ -651,7 +659,7 @@ impl SharpnessState {
         } else {
             egui::Color32::from_rgb(100, 240, 145)
         };
-        let painter = ui.painter().with_clip_rect(img_rect);
+        let painter = ui.painter().with_clip_rect(visible_img_rect);
         painter.rect_stroke(
             preview_rect,
             2.0,
@@ -736,7 +744,7 @@ impl SharpnessState {
                         });
                         ui.label(
                             egui::RichText::new(
-                                "Drag inside ROI to move (manual override on siblings) · Shift+drag to draw new anchor ROI",
+                                "Drag: move ROI (or draw new outside box) · Shift+drag: pan zoomed image",
                             )
                             .small()
                             .color(egui::Color32::from_gray(175)),

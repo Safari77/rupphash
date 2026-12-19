@@ -1493,7 +1493,7 @@ pub const KEYBINDINGS: &[Keybinding] = &[
         title: "Toggle Sharpness ROI Mode",
         description: "Toggle Laplacian variance sharpness scoring with NCC-tracked ROI",
         notes: &[
-            "Drag inside ROI to move (manual sibling override); Shift+drag draws new anchor ROI.",
+            "Drag inside ROI to move (manual sibling override), drag outside to draw new ROI; Shift+drag pans zoomed image.",
         ],
         palette_visible: true,
     },
