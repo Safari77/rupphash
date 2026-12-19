@@ -103,7 +103,7 @@ pub fn init_smart_limits() -> usize {
         // Clamp the threads between 1 and max CPU cores
         target_threads = target_threads.clamp(1, cpu_cores);
 
-        // Calculate the new, highly accurate per-thread limit (fallback to default if RAM query returned 0)
+        // Calculate per-thread memory limit (falls back to BUDGET_PER_THREAD_BYTES if RAM query returned 0)
         let limit_per_thread = max_allowed_ram
             .checked_div(target_threads as u64)
             .unwrap_or(0)
@@ -1507,7 +1507,7 @@ pub fn scan_and_group(
 pub const PDQ_MIN_QUALITY: u16 = 50;
 
 /// True when a stored quality is below the fuzzy-matching cutoff. Unknown
-/// quality counts as good, so nothing silently stops matching after an upgrade.
+/// quality counts as good so records without stored quality match fuzzily.
 pub fn is_low_pdq_quality(quality: Option<u16>) -> bool {
     quality.is_some_and(|q| q < PDQ_MIN_QUALITY)
 }
@@ -1548,9 +1548,8 @@ impl GroupingStrategy<[u8; 32]> for PdqStrategy {
 
     #[inline(always)]
     fn is_low_confidence(&self, file: &ScannedFile) -> bool {
-        // Unknown quality counts as good: records written before quality was
-        // stored, and view-mode feature records, must not silently stop
-        // matching after an upgrade.
+        // Unknown quality counts as good so records without stored quality
+        // (including view-mode feature records) match fuzzily.
         is_low_pdq_quality(file.pdq_quality)
     }
 }
@@ -2682,7 +2681,7 @@ pub fn spawn_background_enrichment(
                                 raw_image.as_ref().and_then(raw_exif::get_gps_point_from_raw)
                             });
 
-                        // Read orientation from already-parsed EXIF (not from stale passed-in value).
+                        // Read orientation from the parsed EXIF data.
                         // kamadak-exif can't parse some RAW containers (e.g. CR3/CRX); when it
                         // returns the neutral 1 for a RAW we have a handle to, fall back to
                         // LibRaw's value via rsraw so orientation-based search is correct.
@@ -2744,7 +2743,6 @@ pub fn spawn_background_enrichment(
                         }
 
                         // Enforce critical tags (Orientation, GPS) to ensure consistency
-                        // (These might be redundant if build_image_features ran, but safe to ensure)
                         // For HEIC/HEIF the decoder bakes orientation into the pixels, so overwrite
                         // the EXIF Orientation tag copied by build_image_features with a neutral 1.
                         if orientation_baked_into_pixels(path) {

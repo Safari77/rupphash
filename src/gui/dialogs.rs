@@ -623,7 +623,7 @@ pub(super) fn handle_input(
                 app.gps_map.last_pos = None;
                 app.gps_map.move_text = None;
 
-                // (Existing auto-center logic...)
+                // Default to the first configured location when none is selected.
                 if app.gps_map.selected_location.is_none()
                     && let Some((name, point)) = app.ctx.locations.iter().next()
                 {
@@ -2550,7 +2550,7 @@ fn perform_advanced_search(app: &mut GuiApp) {
         }
     }
 
-    // FIX: Report errors immediately
+    // Report query parse errors immediately.
     if !search_errors.is_empty() {
         app.state.status_message = Some((format!("Error: {}", search_errors.join("; ")), true));
         app.state.status_set_time = Some(std::time::Instant::now());
@@ -2872,7 +2872,7 @@ fn check_exif_criteria_fallback(
         // Evaluate criterion
         let matches = match &criterion.op {
             SearchOp::Equals => {
-                // FIX: Try numeric equality first (handles "f/2.8" vs "2.8")
+                // Try numeric equality first so formatted values match raw numbers (e.g. "f/2.8" vs "2.8").
                 if let (Some(f_val), Ok(c_val)) =
                     (extract_val(value_str), criterion.value.parse::<f64>())
                 {

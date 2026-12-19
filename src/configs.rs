@@ -681,7 +681,6 @@ mod tests {
     #[test]
     fn grouping_config_toml_defaults_and_save_roundtrip() -> Result<(), Box<dyn std::error::Error>>
     {
-        // Legacy [grouping] section without new sort fields must deserialize with defaults.
         let legacy = r#"
 ignore_same_stem = false
 extensions = ["png", "jpg"]

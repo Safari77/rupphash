@@ -77,14 +77,13 @@ impl PdqFeatures {
         pack_bit_rows(&self.bit_rows(false, false))
     }
 
-    /// The eight dihedral variants, in the original order:
+    /// The eight dihedral variants, in canonical order:
     /// identity, rot90, rot180, rot270, mirror-x, mirror-y, transpose, anti-transpose.
     ///
     /// Each variant is a sign pattern optionally followed by a transpose. A
-    /// transpose only permutes coefficients, so it cannot change the median,
-    /// which means the transposed hash is just the bit-transpose of the plain
-    /// one. That halves the number of medians from 8 to 4 and removes all of
-    /// the intermediate 256-float copies.
+    /// transpose only permutes coefficients and leaves the median unchanged,
+    /// so each transposed hash is the bit-transpose of its plain counterpart,
+    /// requiring only 4 medians and no intermediate 256-float copies.
     pub fn generate_dihedral_hashes(&self) -> [[u8; HASH_LENGTH]; 8] {
         let id = self.bit_rows(false, false);
         let neg_cols = self.bit_rows(false, true);
@@ -224,7 +223,6 @@ fn resize_luma_fast(img: &image::GrayImage, w: u32, h: u32) -> Option<image::Gra
         return None;
     }
 
-    // Borrow the source buffer instead of copying it into a new Image.
     let src_view =
         ImageRef::new(img.width(), img.height(), img.as_raw(), fr::PixelType::U8).ok()?;
 
@@ -272,8 +270,7 @@ fn generate_pdq_from_luma(img: &image::GrayImage) -> (PdqFeatures, f32) {
         let mut scratch = s.borrow_mut();
         let PdqScratch { luma_buf, tmp_buf, .. } = &mut *scratch;
 
-        // Reuse thread-local float buffers across images instead of allocating
-        // two new Vec<f32> on every call.
+        // Reuse thread-local float scratch buffers across images to avoid per-call allocations.
         luma_buf.clear();
         luma_buf.extend(img.as_raw().iter().map(|&p| f32::from(p)));
 
@@ -353,9 +350,8 @@ fn dct64_to_16(input: &[[f32; BUFFER_W_H]; BUFFER_W_H]) -> [f32; DCT_OUTPUT_MATR
 
     let mut intermediate = [[0.0f32; BUFFER_W_H]; DCT_OUTPUT_W_H];
 
-    // Pass 1: Rows. k is the outer loop so both operands are walked
-    // row-major; the accumulation order over k is unchanged, so the result is
-    // bit identical to the naive triple loop.
+    // Pass 1: Rows. Iterate `k` in the outer loop so both operands are walked
+    // row-major while preserving standard `k`-order floating-point accumulation.
     for (inter_row, dct_row) in intermediate.iter_mut().zip(dct_mat.iter()) {
         for (in_row, &coeff) in input.iter().zip(dct_row.iter()) {
             for (inter_val, &in_val) in inter_row.iter_mut().zip(in_row.iter()) {
@@ -635,12 +631,10 @@ mod tests {
         }
     }
 
-    /// The bug this guards against: `generate_dihedral_hashes` derives each
-    /// variant from sign flips on the DCT coefficients, which is only valid if
-    /// the parity used matches the DCT *frequency* (index + DCT_FREQ_OFFSET).
-    /// Using the raw index instead complements the hash of the four variants
-    /// built from an odd number of mirrors, which the naive cross-check above
-    /// cannot see because it shares the same assumption.
+    /// Verifies that `generate_dihedral_hashes` flips signs using DCT *frequency*
+    /// parity (`index + DCT_FREQ_OFFSET`). Raw-index parity complements the four
+    /// variants built from an odd number of mirrors, which the cross-check above
+    /// cannot detect because it shares the same formula.
     ///
     /// Here the ground truth is independent: physically transform the 64x64
     /// buffer and re-run the real DCT over it. No resampling is involved, so

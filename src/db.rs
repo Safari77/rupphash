@@ -71,7 +71,6 @@ pub const PDQ_ALGO_VERSION: u8 = 2;
 // Encryption overhead: 24-byte nonce + 16-byte Poly1305 tag
 const ENCRYPTION_OVERHEAD: usize = 24 + 16;
 
-// Total overhead: encryption only
 const TOTAL_OVERHEAD: usize = ENCRYPTION_OVERHEAD;
 
 /// Domain error type for database, crypto, and config operations.
@@ -956,7 +955,7 @@ impl AppContext {
     }
 
     /// Get the stored PDQ quality (0-100) for a content hash, if any.
-    /// `None` means the record predates quality storage, was written by view mode,
+    /// `None` means the record has no stored quality (e.g. written by view mode)
     /// or could not be read.
     #[must_use]
     pub fn get_pdq_quality(&self, content_hash: &[u8; 32]) -> Option<u16> {
@@ -1283,8 +1282,8 @@ impl AppContext {
 
             let mut last_flush = Instant::now();
             let flush_interval = Duration::from_secs(1);
-            // Larger batch cap amortizes MultiWriter 2PC fsync + allocator reload during bulk scans,
-            // while flush_interval still commits interactive GUI updates within ~1s.
+            // Batch up to 4096 updates to amortize MultiWriter 2PC fsync + allocator reload during bulk scans,
+            // while flush_interval commits interactive GUI updates within ~1s.
             let max_buffer = 4096;
             // Hard cap on total buffered updates. These updates are a recomputable
             // cache, so if writes keep failing (e.g. disk full) we drop

@@ -364,7 +364,7 @@ fn copy_contents_and_metadata(
     // setting final timestamps, since writing security/ACL xattrs can alter
     // file mode bits or update ctime/mtime on some filesystems.
     //
-    // Read through the open source handle rather than by path.
+    // Read through the open source handle to avoid path-based TOCTOU.
     if let Ok(names) = reader.list_xattr() {
         for name in names {
             if let Ok(Some(value)) = reader.get_xattr(&name) {

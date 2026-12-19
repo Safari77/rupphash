@@ -631,7 +631,7 @@ impl GpsMapState {
             let style = Style::openfreemap_bright();
 
             let options = HttpOptions {
-                cache: None, // Temporarily disable cache while debugging
+                cache: None, // Disable disk cache for vector tiles.
                 ..Default::default()
             };
 
@@ -804,7 +804,7 @@ impl Plugin for GpsMarkersPlugin {
         }
 
         if let Some((m_pos, m_name)) = hovered_marker {
-            // Using always_open as suggested by the compiler for manual tooltips
+            // Manual tooltips use `always_open` because hover detection is handled above.
             egui::Tooltip::always_open(
                 ui.ctx().clone(),
                 ui.layer_id(),

@@ -240,10 +240,7 @@ pub fn detect_cicp_png(bytes: &[u8]) -> Option<Cicp> {
 /// Returns `None` if the format isn't supported, the file has no ICC
 /// profile, or the profile lacks a v4.4 `cicp` tag.
 fn detect_cicp_from_icc_profile(bytes: &[u8]) -> Option<Cicp> {
-    // Dispatch to a concrete decoder based on magic bytes. Using the
-    // specific decoder types (instead of the generic `ImageReader` path)
-    // avoids any lifetime gymnastics around borrowed byte slices and keeps
-    // the set of supported formats explicit.
+    // Dispatch to concrete decoders by magic bytes to keep supported formats explicit.
     let icc: Vec<u8> = match image::guess_format(bytes).ok()? {
         image::ImageFormat::Jpeg => {
             let mut d = image::codecs::jpeg::JpegDecoder::new(std::io::Cursor::new(bytes)).ok()?;

@@ -3,10 +3,8 @@ use std::sync::Arc;
 use image::DynamicImage;
 use rustdct::{DctPlanner, TransformType2And3};
 
-// Before crying, there can be 1-2-bit differences when comparing to Python imagehash,
-// it is caused by the interpolation artifacts when Python rotates the actual pixel grid (img.rotate).
-// The Rust method is mathematically cleaner because it transforms the DCT coefficients directly without
-// pixel resampling noise.
+// Rotated hashes can differ by 1-2 bits from Python imagehash because this
+// transforms DCT coefficients directly without pixel-grid resampling (img.rotate).
 
 //     This program is free software: you can redistribute it and/or modify it under the terms of the
 //     GNU General Public License as published by the Free Software Foundation, either version 3 of

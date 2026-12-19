@@ -1367,7 +1367,6 @@ blake3: cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc  pdqhas
         assert_eq!(parsed[1].1.group_uuid, [0u8; 16]);
         assert_eq!(parsed[1].1.timestamp, 1_700_000_000);
 
-        // Pre-epoch date must be rejected instead of wrapping to u64::MAX
         let pre_epoch_input = "\
 blake3: cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc  pdqhash: none  quality: n/a  added: 1969-12-31 23:59:59 UTC  (no group)
 ";

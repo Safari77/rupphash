@@ -258,9 +258,8 @@ pub struct GuiApp {
     // placement cannot outlive the image it described.
     pub(super) last_image_placement: Option<super::image::ImagePlacement>,
     pub(super) histogram_channel: usize, // 0 = L, 1 = A, 2 = B
-    // Histogram/palette misses are computed off-thread: render_histogram must
-    // never decode inside the paint pass (a RAW fallback there meant a full
-    // unpack + process before the frame could finish).
+    // Histogram/palette misses are computed off-thread so render_histogram
+    // never blocks the paint pass with image/RAW decoding.
     pub(super) histogram_request_tx: Sender<std::path::PathBuf>,
     pub(super) histogram_result_rx:
         Receiver<(std::path::PathBuf, Option<super::image::HistPalette>)>,
@@ -2028,7 +2027,7 @@ impl GuiApp {
 
         // Single group mode (--view) or multiple groups mode (duplicate finder)
         if let [group] = self.state.groups.as_slice() {
-            // Original behavior: preload within the single group
+            // Single group (--view): preload a window centered on the current file.
             let half = preload_limit / 2;
             let start = current_f.saturating_sub(half);
             let end = start.saturating_add(preload_limit).min(group.len());
@@ -2108,7 +2107,7 @@ impl GuiApp {
 
         for (path, is_current, g_idx, f_idx) in &paths_to_preload {
             if *is_current {
-                // Load EVERYTHING via the pool, not just RAW
+                // Enqueue the current file first on the worker pool.
                 self.enqueue_image_load(path, *g_idx, *f_idx);
                 break;
             }
@@ -4659,13 +4658,6 @@ impl GuiApp {
             );
         }
 
-        // egui 0.34.2 changed how SidePanel::show stores its width in PanelState
-        // via the inner content's response.rect, which interacts badly with our
-        // ScrollArea contents and made the panel collapse to width_range.min every
-        // frame. Rather than fight egui's internal state machine, we drive the
-        // panel width ourselves: always pass `exact_size(self.panel_width)` and
-        // detect mouse-drag resize manually by reading the resize handle response.
-        //
         // 1. Detect & apply mouse-drag resize from the previous frame BEFORE building
         //    the panel, so this frame uses the new width. Only do this when the
         //    window is in a sensible state, otherwise pointer.x.clamp(min, max)
@@ -5287,9 +5279,8 @@ impl GuiApp {
                     // Status Checks
                     let is_bit_identical = *counts.get(&file.content_hash).unwrap_or(&0) > 1;
                     let is_hardlinked = hardlink_groups.contains_key(&file.unique_file_id);
-                    // Cached quality is now populated in view mode too, but
-                    // "low quality" only means "excluded from fuzzy matching",
-                    // and view mode does no matching at all.
+                    // View mode does no fuzzy matching, so ignore low PDQ quality even when
+                    // cached quality is populated.
                     let is_low_quality = !self.state.view_mode
                         && crate::scanner::is_low_pdq_quality(file.pdq_quality);
 
@@ -6421,11 +6412,6 @@ impl GuiApp {
 
 impl eframe::App for GuiApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        // egui 0.34 deprecated App::update in favor of App::ui (which provides
-        // a root &mut Ui). We bind ctx from ui.ctx() so the rest of the body —
-        // and all closures below — keep using `ctx: &egui::Context` unchanged.
-        // ctx_owned keeps the cloned Context alive for the whole frame; ctx is
-        // just a reference into it.
         let ctx_owned = ui.ctx().clone();
         let ctx = &ctx_owned;
         if self.egui_ctx.is_none() {
@@ -6667,7 +6653,7 @@ impl eframe::App for GuiApp {
                 // NOTE: Do NOT overwrite self.panel_width from the response in egui 0.34.2.
                 // The response rect can read as the inner content's shrunk width, not the
                 // panel's actual rendered width, which causes the panel to collapse next frame.
-                // We're the authoritative source for panel_width now.
+                // `self.panel_width` is the authoritative source.
             }
         }
 

@@ -1,8 +1,7 @@
 //! Font discovery and selection.
 //!
-//! Faces are chosen by inspecting the font file with skrifa rather than by
-//! hardcoded collection indices — those shift between font releases and differ
-//! per weight file.
+//! Faces are chosen by inspecting font metadata with skrifa because
+//! collection indices vary across font releases and weight files.
 
 use std::{
     collections::HashMap,

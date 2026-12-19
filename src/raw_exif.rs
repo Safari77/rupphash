@@ -4,8 +4,8 @@
 //
 // Orientation: rsraw's safe FullRawInfo struct does NOT expose orientation, but
 // LibRaw's value IS reachable via rsraw's AsRef<libraw_data_t> as
-// `raw.as_ref().sizes.flip`. get_orientation_from_raw() (below) surfaces it and
-// is now used by image.rs (RAW thumbnail view) and scanner.rs (scan_and_group,
+// `raw.as_ref().sizes.flip`. get_orientation_from_raw() (below) surfaces it
+// for image.rs (RAW thumbnail view) and scanner.rs (scan_and_group,
 // spawn_background_enrichment, get_exif_tags_from_rsraw).
 //
 // build_features_from_raw_image() does not insert TAG_ORIENTATION itself;
@@ -117,7 +117,7 @@ fn gps_is_valid(lat: f64, lon: f64) -> bool {
 #[inline]
 pub fn dms_to_decimal(dms: &[f32; 3]) -> f64 {
     // Recover the hemisphere sign from any component (rsraw signs all three),
-    // then sum the magnitudes so minutes/seconds add instead of subtracting.
+    // then sum the magnitudes so minutes/seconds always add to degrees.
     let sign = if dms.iter().any(|&c| c < 0.0) { -1.0 } else { 1.0 };
     let degrees = f64::from(dms[0].abs());
     let minutes = f64::from(dms[1].abs());
