@@ -32,6 +32,7 @@ pub(super) fn handle_input(
     // Command Palette (Ctrl+K) and Shortcuts Overlay (F1 / ?)
     if !app.batch_rename.dialog_open
         && !app.batch_rename.bulk_tag.open
+        && !app.move_buckets.dialog_open
         && !app.show_move_input
         && !app.show_dir_picker
         && !app.state.show_search
@@ -64,6 +65,10 @@ pub(super) fn handle_input(
         }
         if app.batch_rename.dialog_open {
             app.batch_rename.close_dialog();
+            return;
+        }
+        if app.move_buckets.dialog_open {
+            app.move_buckets.dialog_open = false;
             return;
         }
         if app.show_move_input {
@@ -110,6 +115,7 @@ pub(super) fn handle_input(
         || app.show_move_input
         || app.batch_rename.dialog_open
         || app.batch_rename.bulk_tag.open
+        || app.move_buckets.dialog_open
     {
         return;
     }
@@ -404,7 +410,11 @@ pub(super) fn handle_input(
         }
         // Alt+1..5: toggle rename category tags 1..5; Alt+0: clear tag on current file/stack
         if !app.state.is_any_dialog_open() && !app.show_move_input && !app.show_dir_picker {
-            if ctx.input(|i| pressed_gui(i, BindId::ClearRenameTag)) {
+            if ctx.input(|i| pressed_gui(i, BindId::CycleAltTagMode)) {
+                *intent.borrow_mut() = Some(InputIntent::CycleAltTagMode);
+            } else if ctx.input(|i| pressed_gui(i, BindId::OpenMoveBuckets)) {
+                *intent.borrow_mut() = Some(InputIntent::OpenMoveBuckets);
+            } else if ctx.input(|i| pressed_gui(i, BindId::ClearRenameTag)) {
                 *intent.borrow_mut() = Some(InputIntent::ClearRenameTag);
             } else if ctx.input(|i| {
                 i.modifiers.alt && !i.modifiers.ctrl && !i.modifiers.command && !i.modifiers.shift
@@ -557,7 +567,14 @@ pub(super) fn handle_input(
             .input(|i| pressed_gui(i, BindId::MoveMarked) || pressed_gui(i, BindId::MoveMarkedEdit))
         {
             let force_edit = ctx.input(|i| pressed_gui(i, BindId::MoveMarkedEdit));
-            open_or_trigger_move(app, force_edit, intent);
+            if !force_edit
+                && app.alt_tag_mode == crate::gui::alt_modes::AltTagMode::Move
+                && app.move_buckets.has_any_tags()
+            {
+                app.move_buckets.dialog_open = true;
+            } else {
+                open_or_trigger_move(app, force_edit, intent);
+            }
         }
         if ctx.input(|i| pressed_gui(i, BindId::ToggleSlideshow)) {
             *intent.borrow_mut() = Some(InputIntent::ToggleSlideshow);
@@ -800,6 +817,8 @@ fn dispatch_palette_action(
         BindId::MoveMarkedEdit => open_or_trigger_move(app, true, intent),
         BindId::DeleteImmediate => *intent.borrow_mut() = Some(InputIntent::DeleteImmediate),
         BindId::ClearRenameTag => *intent.borrow_mut() = Some(InputIntent::ClearRenameTag),
+        BindId::CycleAltTagMode => *intent.borrow_mut() = Some(InputIntent::CycleAltTagMode),
+        BindId::OpenMoveBuckets => *intent.borrow_mut() = Some(InputIntent::OpenMoveBuckets),
         BindId::OpenBulkTag => *intent.borrow_mut() = Some(InputIntent::OpenBulkTag),
         BindId::UndoLastBatchRename => {
             *intent.borrow_mut() = Some(InputIntent::UndoLastBatchRename);
@@ -1285,10 +1304,16 @@ pub(super) fn handle_dialogs(
                 app.cycle_diff_mode();
             },
             InputIntent::ToggleRenameTag(tag) => {
-                app.toggle_rename_tag_current(tag);
+                app.handle_alt_slot(tag);
             },
             InputIntent::ClearRenameTag => {
-                app.clear_rename_tag_current();
+                app.clear_alt_slot();
+            },
+            InputIntent::CycleAltTagMode => {
+                app.cycle_alt_tag_mode();
+            },
+            InputIntent::OpenMoveBuckets => {
+                app.move_buckets.dialog_open = true;
             },
             InputIntent::OpenBatchRename { force_all_tags } => {
                 let has_marked = !app.state.marked_for_deletion.is_empty();
@@ -1986,6 +2011,7 @@ pub(super) fn handle_dialogs(
                                 .sync_renamed_paths(&[(old_path.clone(), new_path.clone())]);
                         }
                         app.batch_rename.migrate_path(old_path, &new_path);
+                        app.move_buckets.migrate_path(old_path, &new_path);
                     }
                     if let Some(pos) = gps_pos {
                         app.gps_map.add_marker(new_path, pos.y(), pos.x(), exif_ts);
@@ -2010,6 +2036,17 @@ pub(super) fn handle_dialogs(
     // Bulk Tag Dialog (Ctrl+A outside dialogs)
     if app.batch_rename.bulk_tag.open {
         render_bulk_tag_dialog(app, ctx);
+    }
+
+    // Move Buckets Dialog (Alt+1..5 in Move mode, or Ctrl+Shift+M anytime)
+    if app.move_buckets.dialog_open {
+        let action = crate::gui::alt_modes::render_move_buckets_dialog(ctx, &mut app.move_buckets);
+        if action.save_dirs {
+            app.save_move_dirs_to_config();
+        }
+        if action.execute {
+            app.perform_batch_move_buckets();
+        }
     }
 
     // Sort Selection Dialog

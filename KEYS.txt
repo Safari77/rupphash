@@ -22,9 +22,11 @@ M                    : Move ALL marked files to target dir (with confirm)
                        Use --move-marked parameter or enter dest directory when prompted.
 Shift + M            : Force re-enter Move target directory even if already set
 Delete               : Delete the currently selected file immediately
-Alt + 1..5           : Toggle rename category tag [1]..[5] on current file/stack
-                       Independent of Space mark; session-only.
-Alt + 0              : Clear rename category tag on current file/stack
+Alt + 1..5           : In Rename/Move mode toggle bucket [1]..[5]; in Rate mode set 1..5 stars
+                       Current mode is shown at the top of the left panel.
+Alt + 0              : Clear rename tag, move bucket, or star rating on current file/stack
+Alt + `              : Cycle Alt+1..5 mode between Rename, Move, and Rate (1-5 stars)
+Ctrl + Shift + M     : Configure Move preset dirs [1..5] and execute queued bucket moves
 Ctrl + A             : Open Bulk Tag dialog (tag [1]..[5], clear tags, or mark [M] with regex)
 Ctrl + Z             : Undo the most recent batch rename or move (best-effort)
 R                    : Rename current file/stack, or open Batch Rename when tagged/marked

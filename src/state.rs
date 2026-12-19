@@ -76,8 +76,10 @@ pub enum InputIntent {
     PinCompareA,    // Key '1': pin or unpin current image as Compare Reference [A]
     ToggleCompareAB, // Key '2': jump/toggle between Reference [A] and partner B (or prev)
     CycleDiffMode,  // Ctrl+2: cycle GPU difference highlight mode
-    ToggleRenameTag(u8), // Alt+1..5: toggle rename category tag 1..5 on current file/stack
-    ClearRenameTag, // Alt+0: clear rename category tag on current file/stack
+    ToggleRenameTag(u8), // Alt+1..5: apply active Alt mode (Rename / Move / Rate)
+    ClearRenameTag, // Alt+0: clear active Alt mode tag/rating on current file/stack
+    CycleAltTagMode, // Alt+`: cycle Alt+1..5 mode (Rename -> Move -> Rate)
+    OpenMoveBuckets, // Ctrl+Shift+M: open Move Buckets dialog anytime
     OpenBatchRename { force_all_tags: bool }, // R (with tags/marks) or Shift+R: batch rename dialog
     UndoLastBatchRename, // Ctrl+Z: undo the most recent batch rename (best-effort)
     OpenBulkTag,    // Ctrl+A: open Bulk Tag popup (scope + regex -> tag [1..5] / clear / mark)
@@ -648,6 +650,8 @@ impl AppState {
             | InputIntent::CycleDiffMode
             | InputIntent::ToggleRenameTag(_)
             | InputIntent::ClearRenameTag
+            | InputIntent::CycleAltTagMode
+            | InputIntent::OpenMoveBuckets
             | InputIntent::OpenBatchRename { .. }
             | InputIntent::UndoLastBatchRename
             | InputIntent::OpenBulkTag => { // handled in handle_dialogs
@@ -1018,7 +1022,7 @@ impl AppState {
         }
     }
 
-    fn prune_empty_groups_and_reanalyze(&mut self) {
+    pub fn prune_empty_groups_and_reanalyze(&mut self) {
         let mut kept_groups = Vec::with_capacity(self.groups.len());
         let mut kept_infos = Vec::with_capacity(self.group_infos.len());
         let mut removed_before_current = 0usize;

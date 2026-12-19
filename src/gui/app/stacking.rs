@@ -321,6 +321,7 @@ impl GuiApp {
         }
         self.compare.sync_removed_paths(removed);
         self.batch_rename.remove_paths(removed);
+        self.move_buckets.remove_paths(removed);
         if self.stack_state.enabled {
             self.stack_state.sync_removed_paths(removed);
             if let Some(ref mut filter) = self.similar_filter {

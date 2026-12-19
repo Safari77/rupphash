@@ -303,8 +303,24 @@ pub struct GuiConfig {
     /// Optional external viewer/editor command invoked from the context menu.
     /// Replaces `{path}` with the file path, or appends the path when omitted.
     pub external_editor: Option<String>,
+    /// Predefined destination directories for `Alt+1..5` Move mode (up to 5 slots).
+    pub move_dirs: Option<Vec<String>>,
     #[serde(default = "default_exif_tags")]
     pub exif_tags: Vec<String>,
+}
+
+impl GuiConfig {
+    /// Returns the 5 configured Move-mode destination slots, padded with empty strings.
+    #[must_use]
+    pub fn normalized_move_dirs(&self) -> [String; 5] {
+        let mut out: [String; 5] = std::array::from_fn(|_| String::new());
+        if let Some(dirs) = &self.move_dirs {
+            for (dst, src) in out.iter_mut().zip(dirs.iter()) {
+                dst.clone_from(src);
+            }
+        }
+        out
+    }
 }
 
 fn default_exif_tags() -> Vec<String> {
@@ -340,6 +356,7 @@ impl Default for GuiConfig {
             sdr_peak_nits: Some(203.0),
             stack_raw: Some(false),
             external_editor: None,
+            move_dirs: None,
             exif_tags: default_exif_tags(),
         }
     }

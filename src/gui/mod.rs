@@ -1,3 +1,4 @@
+mod alt_modes;
 mod app;
 mod batch_rename;
 mod compare;

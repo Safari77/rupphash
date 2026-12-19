@@ -72,6 +72,290 @@ impl GuiApp {
         }
     }
 
+    /// Return the cached 1..=5 star rating for a BLAKE3 `content_hash` (`0` if unrated).
+    #[must_use]
+    pub(in crate::gui) fn rating_for_hash(&self, content_hash: &[u8; 32]) -> u8 {
+        if *content_hash == [0u8; 32] {
+            return 0;
+        }
+        self.ratings_cache.get(content_hash).copied().unwrap_or(0)
+    }
+
+    /// Return the cached 1..=5 star rating for the currently selected file (`0` if unrated).
+    #[must_use]
+    pub(in crate::gui) fn current_file_rating(&self) -> u8 {
+        self.state
+            .groups
+            .get(self.state.current_group_idx)
+            .and_then(|g| g.get(self.state.current_file_idx))
+            .map_or(0, |f| self.rating_for_hash(&f.content_hash))
+    }
+
+    /// Cycle the active `Alt+[1-5]` mode (`Rename -> Move -> Rate -> Rename`).
+    pub(in crate::gui) fn cycle_alt_tag_mode(&mut self) {
+        self.alt_tag_mode = self.alt_tag_mode.next();
+        self.set_status(format!("Mode switched: {}", self.alt_tag_mode.header_label()), false);
+    }
+
+    /// Dispatch `Alt+1..5` according to the active `Alt+[1-5]` mode.
+    pub(in crate::gui) fn handle_alt_slot(&mut self, slot: u8) {
+        match self.alt_tag_mode {
+            crate::gui::alt_modes::AltTagMode::Rename => {
+                self.toggle_rename_tag_current(slot);
+            },
+            crate::gui::alt_modes::AltTagMode::Move => {
+                let Some(cur_path) = self.state.get_current_image_path().cloned() else {
+                    return;
+                };
+                let paths: Vec<PathBuf> = self
+                    .stack_state
+                    .stack_for_path(&cur_path)
+                    .map_or_else(|| vec![cur_path], |s| s.all_paths());
+                let assigned = self.move_buckets.toggle_tag_paths(&paths, slot);
+                let counts = self.move_buckets.counts();
+                let count = slot
+                    .checked_sub(1)
+                    .and_then(|i| counts.get(usize::from(i)).copied())
+                    .unwrap_or(0);
+                let dir = self.move_buckets.dir_for_slot(slot);
+                let dir_hint =
+                    if dir.is_empty() { " (unset dir)".to_string() } else { format!(" -> {dir}") };
+                if assigned {
+                    self.set_status(
+                        format!("Queued Move [{slot}]{dir_hint} — {count} file(s) in [{slot}]"),
+                        false,
+                    );
+                } else {
+                    self.set_status(
+                        format!("Cleared Move [{slot}] — {count} file(s) remaining in [{slot}]"),
+                        false,
+                    );
+                }
+            },
+            crate::gui::alt_modes::AltTagMode::Rate => {
+                let current = self.current_file_rating();
+                let target = if current == slot { 0 } else { slot };
+                self.set_rating_current(target);
+            },
+        }
+    }
+
+    /// Dispatch `Alt+0` according to the active `Alt+[1-5]` mode.
+    pub(in crate::gui) fn clear_alt_slot(&mut self) {
+        match self.alt_tag_mode {
+            crate::gui::alt_modes::AltTagMode::Rename => self.clear_rename_tag_current(),
+            crate::gui::alt_modes::AltTagMode::Move => {
+                let Some(cur_path) = self.state.get_current_image_path().cloned() else {
+                    return;
+                };
+                let paths: Vec<PathBuf> = self
+                    .stack_state
+                    .stack_for_path(&cur_path)
+                    .map_or_else(|| vec![cur_path], |s| s.all_paths());
+                if self.move_buckets.clear_tag_paths(&paths) {
+                    self.set_status("Cleared move bucket tag.".to_string(), false);
+                }
+            },
+            crate::gui::alt_modes::AltTagMode::Rate => self.set_rating_current(0),
+        }
+    }
+
+    /// Persist star rating `0..=5` for the selected file (or all hashed members of its RAW stack).
+    pub(in crate::gui) fn set_rating_current(&mut self, rating: u8) {
+        let Some(cur_file) = self
+            .state
+            .groups
+            .get(self.state.current_group_idx)
+            .and_then(|g| g.get(self.state.current_file_idx))
+            .cloned()
+        else {
+            return;
+        };
+
+        let mut target_hashes: Vec<[u8; 32]> = Vec::new();
+        if let Some(stack) = self.stack_state.stack_for_path(&cur_file.path) {
+            for p in stack.all_paths() {
+                if let Some(meta) = self.stack_state.full_files.iter().find(|f| f.path == p)
+                    && meta.content_hash != [0u8; 32]
+                    && !target_hashes.contains(&meta.content_hash)
+                {
+                    target_hashes.push(meta.content_hash);
+                }
+            }
+        }
+        if target_hashes.is_empty() && cur_file.content_hash != [0u8; 32] {
+            target_hashes.push(cur_file.content_hash);
+        }
+
+        if target_hashes.is_empty() {
+            self.set_status(
+                "Cannot rate: file hash not computed yet (still indexing).".to_string(),
+                true,
+            );
+            return;
+        }
+
+        let clamped = rating.min(5);
+        for hash in &target_hashes {
+            if let Err(e) = self.ctx.set_rating(hash, clamped) {
+                self.set_status(format!("Failed to save rating: {e}"), true);
+                return;
+            }
+            if clamped == 0 {
+                self.ratings_cache.remove(hash);
+            } else {
+                self.ratings_cache.insert(*hash, clamped);
+            }
+        }
+        self.search_index_dirty = true;
+        if clamped == 0 {
+            self.set_status("Cleared star rating.".to_string(), false);
+        } else {
+            let stars = crate::gui::alt_modes::rating_stars_text(clamped);
+            self.set_status(format!("Rated {stars}({clamped}/5)"), false);
+        }
+    }
+
+    /// Persist the 5 Move bucket directories into `phdupes.conf`.
+    pub(in crate::gui) fn save_move_dirs_to_config(&mut self) {
+        let mut updated = self.ctx.gui_config.clone();
+        updated.move_dirs = Some(self.move_buckets.dirs.to_vec());
+        match crate::configs::save_gui_config(&updated) {
+            Ok(()) => {
+                self.set_status(
+                    "Saved Move bucket directories to phdupes.conf.".to_string(),
+                    false,
+                );
+            },
+            Err(e) => {
+                self.set_status(format!("Failed to save Move directories: {e}"), true);
+            },
+        }
+    }
+
+    /// Execute queued Move bucket operations `[1..=5]`, sync GUI state, and record `Ctrl+Z` undo.
+    pub(in crate::gui) fn perform_batch_move_buckets(&mut self) {
+        let mut by_slot: HashMap<u8, Vec<PathBuf>> = HashMap::new();
+        for (path, &slot) in &self.move_buckets.tags {
+            by_slot.entry(slot).or_default().push(path.clone());
+        }
+        if by_slot.is_empty() {
+            return;
+        }
+
+        let all_candidates: HashSet<PathBuf> =
+            by_slot.values().flat_map(|v| v.iter().cloned()).collect();
+        let mut snapshot_files: HashMap<PathBuf, (usize, crate::FileMetadata)> = HashMap::new();
+        let mut saved_groups: Vec<(usize, Vec<crate::FileMetadata>, Option<crate::GroupInfo>)> =
+            Vec::new();
+        for (g_idx, group) in self.state.groups.iter().enumerate() {
+            let mut touched = false;
+            for f in group {
+                if all_candidates.contains(&f.path) {
+                    snapshot_files.insert(f.path.clone(), (g_idx, f.clone()));
+                    touched = true;
+                }
+            }
+            if touched && !self.state.view_mode {
+                saved_groups.push((
+                    g_idx,
+                    group.clone(),
+                    self.state.group_infos.get(g_idx).copied(),
+                ));
+            }
+        }
+        if self.stack_state.enabled {
+            for f in &self.stack_state.full_files {
+                if all_candidates.contains(&f.path) {
+                    snapshot_files.entry(f.path.clone()).or_insert_with(|| (0, f.clone()));
+                }
+            }
+        }
+
+        let mut moved_pairs: Vec<(PathBuf, PathBuf)> = Vec::new();
+        let mut moved_set: HashSet<PathBuf> = HashSet::new();
+        let mut errors: Vec<String> = Vec::new();
+
+        for slot in 1..=crate::gui::alt_modes::SLOT_COUNT as u8 {
+            let Some(sources) = by_slot.remove(&slot) else {
+                continue;
+            };
+            let dir_str = self.move_buckets.dir_for_slot(slot).to_string();
+            let dir_path = std::path::PathBuf::from(&dir_str);
+            let dest = match crate::fileops::DestinationDir::open(&dir_path) {
+                Ok(d) => d,
+                Err(e) => {
+                    errors.push(format!("[{slot}] {dir_str}: {e}"));
+                    continue;
+                },
+            };
+            for res in crate::fileops::move_files_into(&dest, &sources) {
+                match res.outcome {
+                    Ok(()) => {
+                        self.state.marked_for_deletion.remove(&res.source);
+                        self.gps_map.remove_marker(&res.source);
+                        self.invalidate_image_cache(&res.source);
+                        moved_pairs.push((res.source.clone(), res.destination));
+                        moved_set.insert(res.source);
+                    },
+                    Err(e) => {
+                        errors.push(format!(
+                            "[{slot}] {}: {e}",
+                            res.source.file_name().unwrap_or_default().to_string_lossy()
+                        ));
+                    },
+                }
+            }
+        }
+
+        if !moved_set.is_empty() {
+            self.move_buckets.remove_paths(&moved_set);
+            self.batch_rename.remove_paths(&moved_set);
+            if self.stack_state.enabled {
+                self.sync_stack_after_removals(&moved_set);
+            } else {
+                for group in &mut self.state.groups {
+                    group.retain(|f| !moved_set.contains(&f.path));
+                }
+                if !self.state.view_mode {
+                    self.state.prune_empty_groups_and_reanalyze();
+                }
+                self.state.clamp_selection();
+            }
+            if let Some(ref mut filter) = self.similar_filter {
+                filter.sync_removed_paths(&moved_set);
+            }
+            self.state.last_file_count = self.state.groups.iter().map(Vec::len).sum();
+            self.state.selection_changed = true;
+            self.last_preload_pos = None;
+            self.cache_dirty = true;
+            self.search_index_dirty = true;
+            self.timeline.mark_dirty();
+            if self.state.view_mode
+                && let Some(group) = self.state.groups.first()
+            {
+                self.file_index =
+                    group.iter().enumerate().map(|(i, f)| (f.unique_file_id, i)).collect();
+            }
+            self.record_move_undo(moved_pairs, &snapshot_files, saved_groups);
+        }
+
+        if errors.is_empty() {
+            self.move_buckets.dialog_open = false;
+            self.set_status(
+                format!("Moved {} file(s) across Move buckets (Ctrl+Z to undo).", moved_set.len()),
+                false,
+            );
+        } else {
+            self.state.error_popup = Some(format!(
+                "Moved {} file(s), {} failed:\n\n{}\n\n(Press any key to dismiss)",
+                moved_set.len(),
+                errors.len(),
+                errors.iter().take(8).cloned().collect::<Vec<_>>().join("\n")
+            ));
+        }
+    }
+
     /// Synchronize GUI state, caches, active groups, and RAW stacks after a batch of filesystem
     /// renames `(old_path, new_path)` completes.
     fn apply_completed_renames(&mut self, completed: &[(PathBuf, PathBuf)], log_tag: &str) {

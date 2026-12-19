@@ -290,6 +290,10 @@ pub struct GuiApp {
     pub(super) shadow_enhance: crate::gui::shadow_enhance::ShadowEnhanceState,
     // Session-scoped category-tagged batch rename state (Alt+1..5, R / Shift+R)
     pub(super) batch_rename: crate::gui::batch_rename::BatchRenameState,
+    // Active Alt+[1-5] mode (Rename / Move / Rate), Move bucket queue, and encrypted redb star cache
+    pub(super) alt_tag_mode: crate::gui::alt_modes::AltTagMode,
+    pub(super) move_buckets: crate::gui::alt_modes::MoveBucketsState,
+    pub(super) ratings_cache: HashMap<[u8; 32], u8>,
     // Most recent undoable move operation and which undo kind Ctrl+Z triggers next
     pub(super) last_move_undo: Option<MoveUndoState>,
     pub(super) last_undo_kind: LastUndoKind,
@@ -633,6 +637,32 @@ impl eframe::App for GuiApp {
                 // Belt-and-suspenders: force the inner ui to fill the panel width.
                 // (Not strictly necessary with exact_size, but cheap insurance.)
                 ui.set_min_width(ui.available_width());
+
+                // Persistent Alt+[1-5] mode bar (Rename / Move / Rate)
+                let cur_rating = self.current_file_rating();
+                let has_cur = self.state.get_current_image_path().is_some();
+                let mode_actions = crate::gui::alt_modes::render_alt_mode_bar(
+                    ui,
+                    self.alt_tag_mode,
+                    self.batch_rename.tag_counts(),
+                    self.move_buckets.counts(),
+                    &self.move_buckets.dirs,
+                    cur_rating,
+                    has_cur,
+                );
+                if let Some(next_mode) = mode_actions.set_mode {
+                    self.alt_tag_mode = next_mode;
+                }
+                if mode_actions.open_rename_dialog {
+                    let has_marked = !self.state.marked_for_deletion.is_empty();
+                    self.batch_rename.open_dialog(false, has_marked);
+                }
+                if mode_actions.open_move_dialog {
+                    self.move_buckets.dialog_open = true;
+                }
+                if let Some(r) = mode_actions.set_rating {
+                    self.set_rating_current(r);
+                }
 
                 // Show current directory header in view mode
                 if self.state.view_mode

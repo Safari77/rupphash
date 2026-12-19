@@ -41,6 +41,7 @@ const DB_FILE_NAME_PIXELHASH: &str = "phdupes_pixelhash";
 const DB_FILE_NAME_COEFFICIENTS: &str = "phdupes_coefficients";
 const DB_FILE_NAME_IGNORED: &str = "phdupes_ignored";
 const DB_FILE_NAME_IGNORED_PDQMAP: &str = "phdupes_ignored_pdqmap";
+const DB_FILE_NAME_RATINGS: &str = "phdupes_ratings";
 
 pub type DbTable = TableDefinition<'static, &'static [u8; 32], &'static [u8]>;
 
@@ -51,6 +52,7 @@ const TABLE_COEFFICIENTS: DbTable = TableDefinition::new(DB_FILE_NAME_COEFFICIEN
 const TABLE_PIXELHASH: DbTable = TableDefinition::new(DB_FILE_NAME_PIXELHASH);
 const TABLE_IGNORED: DbTable = TableDefinition::new(DB_FILE_NAME_IGNORED);
 const TABLE_IGNORED_PDQMAP: DbTable = TableDefinition::new(DB_FILE_NAME_IGNORED_PDQMAP);
+const TABLE_RATINGS: DbTable = TableDefinition::new(DB_FILE_NAME_RATINGS);
 
 /// Version of the PDQ pipeline whose output is stored in hash_db and coeff_db.
 ///
@@ -468,6 +470,7 @@ pub struct AppContext {
     pub pixel_db: DbTable,
     pub ignored_db: DbTable, // Registered/ignored files (duplicate finder)
     pub ignored_pdqmap_db: DbTable, // Maps pdqhash → UUID for cross-session stability
+    pub ratings_db: DbTable, // Encrypted 1..=5 star ratings keyed by content_hash
     pub content_key: [u8; 32],
     pub meta_key: [u8; 32],
     pub grouping_config: GroupingConfig,
@@ -737,6 +740,7 @@ impl AppContext {
         let _ = write_txn.open_table(TABLE_PIXELHASH)?;
         let _ = write_txn.open_table(TABLE_IGNORED)?;
         let _ = write_txn.open_table(TABLE_IGNORED_PDQMAP)?;
+        let _ = write_txn.open_table(TABLE_RATINGS)?;
         write_txn.commit()?;
         Ok(())
     }
@@ -796,6 +800,7 @@ impl AppContext {
             pixel_db: TABLE_PIXELHASH,
             ignored_db: TABLE_IGNORED,
             ignored_pdqmap_db: TABLE_IGNORED_PDQMAP,
+            ratings_db: TABLE_RATINGS,
             content_key,
             meta_key,
             grouping_config: loaded.grouping,
@@ -824,6 +829,7 @@ impl AppContext {
             pixel_db: TABLE_PIXELHASH,
             ignored_db: TABLE_IGNORED,
             ignored_pdqmap_db: TABLE_IGNORED_PDQMAP,
+            ratings_db: TABLE_RATINGS,
             content_key,
             meta_key,
             grouping_config: GroupingConfig::default(),
@@ -1919,6 +1925,48 @@ impl AppContext {
         Ok(results)
     }
 
+    /// Persist a 1..=5 star rating keyed by BLAKE3 `content_hash`, or remove it when `rating == 0`.
+    ///
+    /// # Errors
+    /// Returns [`DbError`] on encryption or database transaction failures.
+    pub fn set_rating(&self, content_hash: &[u8; 32], rating: u8) -> Result<(), DbError> {
+        let txn = self.env.begin_write()?;
+        {
+            let mut table = txn.open_table(self.ratings_db)?;
+            if rating == 0 {
+                let _ = table.remove(content_hash)?;
+            } else {
+                let clamped = rating.clamp(1, 5);
+                let mut encrypted = Vec::with_capacity(1 + TOTAL_OVERHEAD);
+                Self::encrypt_into(&self.cipher, content_hash, &[clamped], &mut encrypted)?;
+                table.insert(content_hash, encrypted.as_slice())?;
+            }
+        }
+        txn.commit()?;
+        Ok(())
+    }
+
+    /// Load all persisted 1..=5 star ratings keyed by BLAKE3 `content_hash`.
+    ///
+    /// # Errors
+    /// Returns [`DbError`] on database transaction/table failures.
+    pub fn get_all_ratings(&self) -> Result<HashMap<[u8; 32], u8>, DbError> {
+        let txn = self.env.begin_read()?;
+        let table = txn.open_table(self.ratings_db)?;
+        let mut out = HashMap::new();
+        for result in table.iter()? {
+            let (key_guard, val_guard) = result?;
+            let content_hash = *key_guard.value();
+            if let Some(dec) = self.decrypt_value(&content_hash, val_guard.value())
+                && let Some(&r) = dec.first()
+                && (1..=5).contains(&r)
+            {
+                out.insert(content_hash, r);
+            }
+        }
+        Ok(out)
+    }
+
     /// Remove a single entry by `content_hash`, and clean up its `pdqhash` in
     /// `ignored_pdqmap_db` if no other entry in `ignored_db` still shares that `pdqhash`.
     ///
@@ -2415,5 +2463,26 @@ mod tests {
         assert_eq!(entry_hash.content_hash, ch_hash);
         assert_eq!(entry_hash.pdqhash, Some(pdq_hash));
         assert!(entry_hash.features.is_none());
+    }
+
+    #[test]
+    fn ratings_roundtrip_and_zero_clears() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let db_path = dir.path().join("ratings_test.redb");
+        let ctx = AppContext::open_for_test(&db_path, [0x5Au8; 32])?;
+        let hash_a = [0x11u8; 32];
+        let hash_b = [0x22u8; 32];
+
+        ctx.set_rating(&hash_a, 5)?;
+        ctx.set_rating(&hash_b, 3)?;
+        let loaded = ctx.get_all_ratings()?;
+        assert_eq!(loaded.get(&hash_a), Some(&5));
+        assert_eq!(loaded.get(&hash_b), Some(&3));
+
+        ctx.set_rating(&hash_a, 0)?;
+        let loaded2 = ctx.get_all_ratings()?;
+        assert!(!loaded2.contains_key(&hash_a));
+        assert_eq!(loaded2.get(&hash_b), Some(&3));
+        Ok(())
     }
 }

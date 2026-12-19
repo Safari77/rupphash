@@ -202,6 +202,7 @@ impl GuiApp {
         self.forensics.rename_path(old_path, new_path);
         self.shadow_enhance.rename_path(old_path, new_path);
         self.batch_rename.migrate_path(old_path, new_path);
+        self.move_buckets.migrate_path(old_path, new_path);
         self.clear_retry_state_for_path(old_path);
     }
 
