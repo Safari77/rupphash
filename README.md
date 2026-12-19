@@ -215,3 +215,6 @@ git lfs pull --include="assets/fonts"
 
 ### Forensics
 ![Clone detection](forensics.clone.webp)
+
+### Duplicate-group ROI sharpness scoring with NCC tracking
+![Sharpness](sharpness.png)
