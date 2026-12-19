@@ -312,12 +312,18 @@ struct Cli {
     #[arg(long)]
     sort: Option<String>,
 
-    /// Sort order for duplicate groups themselves (overrides [grouping].group_sort in phdupes.conf): distance (default), resolution-desc, resolution, date-desc, date, size-desc, size, count-desc, count, name-natural, name-natural-desc
-    #[arg(long)]
+    /// Sort order for duplicate groups themselves (overrides `[grouping].group_sort` in phdupes.conf): distance (default), resolution-desc, resolution, date-desc, date, size-desc, size, count-desc, count, name-natural, name-natural-desc
+    #[arg(
+        long,
+        help = "Sort order for duplicate groups themselves (overrides [grouping].group_sort in phdupes.conf): distance (default), resolution-desc, resolution, date-desc, date, size-desc, size, count-desc, count, name-natural, name-natural-desc"
+    )]
     group_sort: Option<String>,
 
-    /// Place bit-/pixel-identical duplicate groups ahead of perceptual-only groups (overrides [grouping].identical_first in phdupes.conf)
-    #[arg(long)]
+    /// Place bit-/pixel-identical duplicate groups ahead of perceptual-only groups (overrides `[grouping].identical_first` in phdupes.conf)
+    #[arg(
+        long,
+        help = "Place bit-/pixel-identical duplicate groups ahead of perceptual-only groups (overrides [grouping].identical_first in phdupes.conf)"
+    )]
     identical_first: Option<bool>,
 
     /// Launch the terminal UI (ratatui) instead of CLI output (or GUI in view mode)

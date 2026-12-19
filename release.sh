@@ -6,13 +6,13 @@ test -z "$(git status --porcelain)" || { echo "Working tree dirty; commit or sta
 
 cargo fmt --check
 cargo clippy --all-targets --all-features
+RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --all-features
 cargo deny check
 cargo vet --locked
 cargo build --release --bin phdupes
 cargo +nightly udeps --all-targets
-cargo test --release
+cargo test
 ./target/release/phdupes --version
-cargo release patch --no-publish --no-push --no-tag --execute
 
 # vetting if feeling lazy:
 # cargo vet regenerate exemptions
