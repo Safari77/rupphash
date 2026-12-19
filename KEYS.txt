@@ -26,11 +26,11 @@ Alt + 1..5           : Toggle rename category tag [1]..[5] on current file/stack
                        Independent of Space mark; session-only.
 Alt + 0              : Clear rename category tag on current file/stack
 Ctrl + A             : Open Bulk Tag dialog (tag [1]..[5], clear tags, or mark [M] with regex)
-Ctrl + Z             : Undo the most recent batch rename (best-effort)
+Ctrl + Z             : Undo the most recent batch rename or move (best-effort)
 R                    : Rename current file/stack, or open Batch Rename when tagged/marked
 Shift + R            : Open Batch Rename / Session Tag Rules dialog anytime
 Ctrl + L             : Reload/Rescan the file list
-Right-Click (List)   : Open context menu (Pin Compare [A], Rename, Tag, Copy, Delete)
+Right-Click (List)   : Open context menu (Pin, Rename, Tag, Copy image/path, Reveal, Open, Delete)
 
 SEARCH
 ------------------------------------------------------------------------------

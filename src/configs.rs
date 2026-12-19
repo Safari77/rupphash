@@ -300,6 +300,9 @@ pub struct GuiConfig {
     pub sdr_peak_nits: Option<f32>,
     /// Stack camera RAW + companion (JPEG/HEIC/JXL) pairs in `--view` / `--view-flatten`.
     pub stack_raw: Option<bool>,
+    /// Optional external viewer/editor command invoked from the context menu.
+    /// Replaces `{path}` with the file path, or appends the path when omitted.
+    pub external_editor: Option<String>,
     #[serde(default = "default_exif_tags")]
     pub exif_tags: Vec<String>,
 }
@@ -336,6 +339,7 @@ impl Default for GuiConfig {
             decimal_coords: Some(true),
             sdr_peak_nits: Some(203.0),
             stack_raw: Some(false),
+            external_editor: None,
             exif_tags: default_exif_tags(),
         }
     }

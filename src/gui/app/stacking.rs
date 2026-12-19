@@ -257,8 +257,17 @@ impl GuiApp {
         };
         let target_dir = dest.path.clone();
 
+        let mut file_snapshot: std::collections::HashMap<PathBuf, (usize, crate::FileMetadata)> =
+            std::collections::HashMap::new();
+        for p in &paths {
+            if let Some(meta) = self.stack_state.full_files.iter().find(|f| &f.path == p) {
+                file_snapshot.insert(p.clone(), (0, meta.clone()));
+            }
+        }
+
         let results = crate::fileops::move_files_into(&dest, &paths);
         let mut moved = HashSet::new();
+        let mut moved_pairs: Vec<(PathBuf, PathBuf)> = Vec::new();
         let mut errors = Vec::new();
         for res in results {
             match res.outcome {
@@ -271,6 +280,7 @@ impl GuiApp {
                     self.state.marked_for_deletion.remove(&res.source);
                     self.gps_map.remove_marker(&res.source);
                     self.invalidate_image_cache(&res.source);
+                    moved_pairs.push((res.source.clone(), res.destination));
                     moved.insert(res.source);
                 },
                 Err(e) => {
@@ -282,6 +292,7 @@ impl GuiApp {
         self.state.show_move_confirmation = false;
 
         if !moved.is_empty() {
+            self.record_move_undo(moved_pairs, &file_snapshot, Vec::new());
             self.sync_stack_after_removals(&moved);
         }
 

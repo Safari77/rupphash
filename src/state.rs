@@ -200,6 +200,8 @@ pub struct AppState {
     pub use_gps_utc: bool, // Solar position
     // Per-file transform state (rotation and flips)
     pub file_transforms: HashMap<u128, FileTransform>,
+    /// `(original_path, dest_path)` pairs succeeded during the most recent `perform_move_marked`.
+    pub last_moved_ok: Vec<(PathBuf, PathBuf)>,
     pub last_title: String,
     pub has_lut: bool,
     pub lut_enabled: bool,
@@ -259,6 +261,7 @@ impl AppState {
             search_index_stats: None,
             use_gps_utc: false,
             file_transforms: HashMap::new(),
+            last_moved_ok: Vec::new(),
             last_title: String::new(),
             has_lut: false,
             lut_enabled: false,
@@ -1037,7 +1040,7 @@ impl AppState {
         self.current_group_idx = self.current_group_idx.saturating_sub(removed_before_current);
     }
 
-    fn clamp_selection(&mut self) {
+    pub fn clamp_selection(&mut self) {
         if self.groups.is_empty() {
             self.current_group_idx = 0;
             self.current_file_idx = 0;
@@ -1160,6 +1163,7 @@ impl AppState {
         let mut moved_failed: Vec<(PathBuf, PathBuf, String)> = Vec::new();
 
         // Single batch call that reuses the kept-open dirfd for every file.
+        self.last_moved_ok.clear();
         let results = fileops::move_files_into(&dest, &paths_to_move);
         for result in results {
             let filename = result.source.file_name().unwrap_or_default().to_os_string();
@@ -1209,6 +1213,7 @@ impl AppState {
         }
 
         if success_count > 0 {
+            self.last_moved_ok.clone_from(&moved_ok);
             let paths_to_move_set: HashSet<PathBuf> = paths_to_move.into_iter().collect();
             // Remove moved files from groups in O(1) per file
             for group in &mut self.groups {

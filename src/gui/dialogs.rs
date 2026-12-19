@@ -940,7 +940,47 @@ pub(super) fn handle_dialogs(
         let marked_before: Option<std::collections::HashSet<std::path::PathBuf>> =
             track_removals.then(|| app.state.marked_for_deletion.clone());
 
+        let is_move = matches!(removal_intent, InputIntent::ConfirmMoveMarked);
+        let mut move_file_snapshot: std::collections::HashMap<
+            std::path::PathBuf,
+            (usize, crate::FileMetadata),
+        > = std::collections::HashMap::new();
+        let mut move_group_snapshot: Vec<(
+            usize,
+            Vec<crate::FileMetadata>,
+            Option<crate::GroupInfo>,
+        )> = Vec::new();
+        if is_move {
+            let candidates: std::collections::HashSet<std::path::PathBuf> =
+                if app.state.marked_for_deletion.is_empty() {
+                    app.state.get_current_image_path().cloned().into_iter().collect()
+                } else {
+                    app.state.marked_for_deletion.clone()
+                };
+            for (g_idx, group) in app.state.groups.iter().enumerate() {
+                let mut touched = false;
+                for f in group {
+                    if candidates.contains(&f.path) {
+                        move_file_snapshot.insert(f.path.clone(), (g_idx, f.clone()));
+                        touched = true;
+                    }
+                }
+                if touched && !app.state.view_mode {
+                    move_group_snapshot.push((
+                        g_idx,
+                        group.clone(),
+                        app.state.group_infos.get(g_idx).copied(),
+                    ));
+                }
+            }
+        }
+
         app.state.handle_input(removal_intent);
+
+        if is_move && !app.state.last_moved_ok.is_empty() {
+            let pairs = std::mem::take(&mut app.state.last_moved_ok);
+            app.record_move_undo(pairs, &move_file_snapshot, move_group_snapshot);
+        }
 
         if let Some(prev) = before_active {
             let after: std::collections::HashSet<&std::path::Path> = app
@@ -1255,7 +1295,7 @@ pub(super) fn handle_dialogs(
                 app.batch_rename.open_dialog(force_all_tags, has_marked);
             },
             InputIntent::UndoLastBatchRename => {
-                app.perform_undo_batch_rename();
+                app.perform_undo_last_op();
             },
             InputIntent::OpenBulkTag => {
                 app.batch_rename.bulk_tag.open = true;

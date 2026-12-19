@@ -542,6 +542,115 @@ pub fn get_file_key(path: &Path) -> Option<u128> {
     }
 }
 
+/// Split a command template string into argv tokens respecting single and double quotes.
+#[must_use]
+pub fn split_command_line(cmd: &str) -> Vec<String> {
+    let mut args = Vec::new();
+    let mut current = String::new();
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+
+    for ch in cmd.chars() {
+        if escaped {
+            current.push(ch);
+            escaped = false;
+            continue;
+        }
+        match quote {
+            Some(q) if ch == q => quote = None,
+            Some('"') if ch == '\\' => escaped = true,
+            Some(_) => current.push(ch),
+            None => match ch {
+                '\'' | '"' => quote = Some(ch),
+                '\\' => escaped = true,
+                c if c.is_whitespace() => {
+                    if !current.is_empty() {
+                        args.push(std::mem::take(&mut current));
+                    }
+                },
+                c => current.push(c),
+            },
+        }
+    }
+    if escaped {
+        current.push('\\');
+    }
+    if !current.is_empty() {
+        args.push(current);
+    }
+    args
+}
+
+/// Open the OS file manager focused on `path` (or its parent directory on Linux/Unix).
+pub fn reveal_in_file_manager(path: &Path) -> std::io::Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open").arg("-R").arg(path).spawn()?;
+        return Ok(());
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let mut arg = std::ffi::OsString::from("/select,");
+        arg.push(path);
+        std::process::Command::new("explorer").arg(arg).spawn()?;
+        return Ok(());
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let target = match path.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p,
+            _ => Path::new("."),
+        };
+        std::process::Command::new("xdg-open").arg(target).spawn()?;
+        Ok(())
+    }
+}
+
+/// Launch `path` using the configured `external_editor` template or the OS default handler.
+pub fn open_with_external_app(path: &Path, editor_cmd: Option<&str>) -> std::io::Result<()> {
+    if let Some(raw) = editor_cmd.map(str::trim).filter(|s| !s.is_empty()) {
+        let tokens = split_command_line(raw);
+        let Some((program, rest)) = tokens.split_first() else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "external_editor command is empty",
+            ));
+        };
+        let path_str = path.to_string_lossy();
+        let mut cmd = std::process::Command::new(program);
+        let mut replaced = false;
+        for arg in rest {
+            if arg.contains("{path}") {
+                cmd.arg(arg.replace("{path}", &path_str));
+                replaced = true;
+            } else {
+                cmd.arg(arg);
+            }
+        }
+        if !replaced {
+            cmd.arg(path);
+        }
+        cmd.spawn()?;
+        return Ok(());
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open").arg(path).spawn()?;
+        return Ok(());
+    }
+    #[cfg(target_os = "windows")]
+    {
+        std::process::Command::new("cmd").args(["/C", "start", ""]).arg(path).spawn()?;
+        return Ok(());
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        std::process::Command::new("xdg-open").arg(path).spawn()?;
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -617,5 +726,14 @@ mod tests {
         assert_eq!(std::fs::read(&src2)?, b"second");
         assert_eq!(std::fs::read(&dst)?, b"first");
         Ok(())
+    }
+
+    #[test]
+    fn split_command_line_handles_quotes_and_spaces() {
+        assert_eq!(
+            split_command_line("darktable --configdir \"/tmp/my cfg\" '{path}'"),
+            vec!["darktable", "--configdir", "/tmp/my cfg", "{path}"]
+        );
+        assert!(split_command_line("   ").is_empty());
     }
 }

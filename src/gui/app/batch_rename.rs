@@ -214,7 +214,253 @@ impl GuiApp {
         // Keep the dialog open to show all renamed/errored files + Undo + Auto-fix Zero-Pad.
         self.batch_rename.dialog_open = true;
         self.batch_rename.show_result_view = true;
+        self.last_undo_kind = super::LastUndoKind::BatchRename;
         self.set_status(format!("Batch renamed {count} file(s)."), false);
+    }
+
+    /// Capture successful move pairs so `Ctrl+Z` can restore them.
+    pub(in crate::gui) fn record_move_undo(
+        &mut self,
+        pairs: Vec<(PathBuf, PathBuf)>,
+        snapshot_files: &HashMap<PathBuf, (usize, crate::FileMetadata)>,
+        saved_groups: Vec<(usize, Vec<crate::FileMetadata>, Option<crate::GroupInfo>)>,
+    ) {
+        if pairs.is_empty() {
+            return;
+        }
+        let mut restored_files = Vec::with_capacity(pairs.len());
+        for (orig, _) in &pairs {
+            if let Some((g_idx, meta)) = snapshot_files.get(orig) {
+                restored_files.push((*g_idx, meta.clone()));
+            }
+        }
+        self.last_move_undo = Some(super::MoveUndoState { pairs, restored_files, saved_groups });
+        self.last_undo_kind = super::LastUndoKind::Move;
+    }
+
+    /// Undo whichever undoable operation (move or batch rename) happened most recently.
+    pub(in crate::gui) fn perform_undo_last_op(&mut self) {
+        match self.last_undo_kind {
+            super::LastUndoKind::Move if self.last_move_undo.is_some() => {
+                self.perform_undo_move();
+            },
+            super::LastUndoKind::BatchRename if self.batch_rename.can_undo() => {
+                self.perform_undo_batch_rename();
+            },
+            _ => {
+                if self.last_move_undo.is_some() {
+                    self.perform_undo_move();
+                } else if self.batch_rename.can_undo() {
+                    self.perform_undo_batch_rename();
+                } else {
+                    self.set_status("Nothing to undo.".to_string(), true);
+                }
+            },
+        }
+    }
+
+    /// Restore files moved by the most recent move operation back to their original directories.
+    fn perform_undo_move(&mut self) {
+        let Some(undo) = self.last_move_undo.take() else {
+            self.set_status("Nothing to undo.".to_string(), true);
+            return;
+        };
+
+        let mut by_dest_dir: HashMap<PathBuf, Vec<(PathBuf, PathBuf)>> = HashMap::new();
+        for (orig, moved_to) in undo.pairs {
+            let parent = orig.parent().unwrap_or_else(|| std::path::Path::new(".")).to_path_buf();
+            by_dest_dir.entry(parent).or_default().push((orig, moved_to));
+        }
+
+        let mut restored_orig_paths: HashSet<PathBuf> = HashSet::new();
+        let mut failed_msgs: Vec<String> = Vec::new();
+
+        for (dest_dir_path, entries) in by_dest_dir {
+            let dest_handle = match crate::fileops::DestinationDir::open(&dest_dir_path) {
+                Ok(d) => Some(d),
+                Err(e) => {
+                    failed_msgs.push(format!("{}: {e}", dest_dir_path.display()));
+                    None
+                },
+            };
+
+            let mut same_name_sources: Vec<PathBuf> = Vec::new();
+            let mut src_to_orig: HashMap<PathBuf, PathBuf> = HashMap::new();
+            for (orig, moved_to) in entries {
+                if orig.file_name() == moved_to.file_name() && dest_handle.is_some() {
+                    src_to_orig.insert(moved_to.clone(), orig);
+                    same_name_sources.push(moved_to);
+                } else if let Err(e) = crate::fileops::rename_noreplace(&moved_to, &orig) {
+                    failed_msgs.push(format!("{}: {e}", orig.display()));
+                } else {
+                    restored_orig_paths.insert(orig);
+                }
+            }
+
+            if let Some(dest) = dest_handle
+                && !same_name_sources.is_empty()
+            {
+                for res in crate::fileops::move_files_into(&dest, &same_name_sources) {
+                    match res.outcome {
+                        Ok(()) => {
+                            if let Some(orig) = src_to_orig.get(&res.source) {
+                                restored_orig_paths.insert(orig.clone());
+                            }
+                        },
+                        Err(e) => {
+                            failed_msgs.push(format!("{}: {e}", res.source.display()));
+                        },
+                    }
+                }
+            }
+        }
+
+        if !restored_orig_paths.is_empty() {
+            if self.state.view_mode {
+                let first_restored = restored_orig_paths.iter().next().cloned();
+                let mut existing: HashSet<PathBuf> = self
+                    .state
+                    .groups
+                    .first()
+                    .map(|g| g.iter().map(|f| f.path.clone()).collect())
+                    .unwrap_or_default();
+                let mut inserted_any = false;
+                let mut restored_metas: Vec<crate::FileMetadata> = Vec::new();
+                for (_, meta) in undo.restored_files {
+                    if restored_orig_paths.contains(&meta.path)
+                        && existing.insert(meta.path.clone())
+                    {
+                        restored_metas.push(meta.clone());
+                        if let Some(group) = self.state.groups.first_mut() {
+                            group.push(meta);
+                            inserted_any = true;
+                        } else {
+                            self.state.groups.push(vec![meta]);
+                            inserted_any = true;
+                        }
+                    }
+                }
+                if self.stack_state.enabled && !restored_metas.is_empty() {
+                    let mut existing_full: HashSet<PathBuf> =
+                        self.stack_state.full_files.iter().map(|f| f.path.clone()).collect();
+                    for meta in restored_metas {
+                        if existing_full.insert(meta.path.clone()) {
+                            self.stack_state.full_files.push(meta);
+                        }
+                    }
+                    let collapsed = self.stack_state.rebuild_from_full();
+                    self.state.groups = vec![collapsed];
+                }
+                if inserted_any && let Some(group) = self.state.groups.first_mut() {
+                    crate::scanner::sort_files(group, &self.state.group_by);
+                }
+                if let Some(group) = self.state.groups.first() {
+                    self.file_index =
+                        group.iter().enumerate().map(|(i, f)| (f.unique_file_id, i)).collect();
+                    if let Some(target) = first_restored
+                        && let Some(pos) = group.iter().position(|f| f.path == target)
+                    {
+                        self.state.current_group_idx = 0;
+                        self.state.current_file_idx = pos;
+                    }
+                }
+            } else {
+                // In duplicate mode, re-insert any dropped groups in original index order,
+                // otherwise restore individual moved files into their surviving groups.
+                let existing_paths: HashSet<PathBuf> = self
+                    .state
+                    .groups
+                    .iter()
+                    .flat_map(|g| g.iter().map(|f| f.path.clone()))
+                    .collect();
+                for (g_idx, group_files, info) in undo.saved_groups {
+                    let has_restored =
+                        group_files.iter().any(|f| restored_orig_paths.contains(&f.path));
+                    if !has_restored {
+                        continue;
+                    }
+                    let overlaps_existing =
+                        group_files.iter().any(|f| existing_paths.contains(&f.path));
+                    if overlaps_existing {
+                        if let Some(target_group) = self.state.groups.get_mut(g_idx) {
+                            let mut present: HashSet<PathBuf> =
+                                target_group.iter().map(|f| f.path.clone()).collect();
+                            for f in group_files {
+                                if restored_orig_paths.contains(&f.path)
+                                    && present.insert(f.path.clone())
+                                {
+                                    target_group.push(f);
+                                }
+                            }
+                        }
+                    } else {
+                        let insert_at = g_idx.min(self.state.groups.len());
+                        self.state.groups.insert(insert_at, group_files);
+                        if let Some(gi) = info {
+                            let info_at = g_idx.min(self.state.group_infos.len());
+                            self.state.group_infos.insert(info_at, gi);
+                        }
+                    }
+                }
+                self.state.clamp_selection();
+            }
+
+            self.state.last_file_count = self.state.groups.iter().map(Vec::len).sum();
+            self.state.selection_changed = true;
+            self.last_preload_pos = None;
+            self.cache_dirty = true;
+            self.search_index_dirty = true;
+        }
+
+        self.last_undo_kind = if self.batch_rename.can_undo() {
+            super::LastUndoKind::BatchRename
+        } else {
+            super::LastUndoKind::None
+        };
+
+        let ok = restored_orig_paths.len();
+        if failed_msgs.is_empty() {
+            self.set_status(format!("Undid move for {ok} file(s)."), false);
+        } else {
+            self.set_status(
+                format!(
+                    "Undo move restored {ok} file(s), {} failed: {}",
+                    failed_msgs.len(),
+                    failed_msgs.first().map_or("", String::as_str)
+                ),
+                true,
+            );
+        }
+    }
+
+    /// Copy the image at `path` into the OS clipboard as an 8-bit bitmap.
+    pub(in crate::gui) fn copy_image_to_clipboard(
+        &mut self,
+        ctx: &eframe::egui::Context,
+        path: &std::path::Path,
+    ) {
+        let color_img = if let Some(buf) = self.pixel_cache.get(path) {
+            Ok(buf.to_color_image())
+        } else {
+            image::open(path)
+                .map(|dyn_img| {
+                    let rgba = dyn_img.to_rgba8();
+                    let size = [rgba.width() as usize, rgba.height() as usize];
+                    eframe::egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw())
+                })
+                .map_err(|e| e.to_string())
+        };
+
+        match color_img {
+            Ok(img) => {
+                ctx.copy_image(img);
+                let name = path.file_name().unwrap_or_default().to_string_lossy();
+                self.set_status(format!("Copied image to clipboard: {name}"), false);
+            },
+            Err(e) => {
+                self.set_status(format!("Copy image failed: {e}"), true);
+            },
+        }
     }
 
     /// Best-effort undo of the most recent batch rename (and any zero-pad fix applied to it).
@@ -273,6 +519,12 @@ impl GuiApp {
             self.batch_rename.dialog_open = true;
             self.batch_rename.show_result_view = true;
         }
+
+        self.last_undo_kind = if self.last_move_undo.is_some() {
+            super::LastUndoKind::Move
+        } else {
+            super::LastUndoKind::None
+        };
 
         if failed_count == 0 {
             self.set_status(format!("Undid rename for {restored_count} file(s)."), false);

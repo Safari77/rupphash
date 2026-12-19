@@ -857,10 +857,29 @@ impl GuiApp {
         let mut action_delete = false;
         let mut copy_path_target: Option<String> = None;
         let mut copy_extended_target: Option<String> = None;
+        let mut copy_image_target: Option<PathBuf> = None;
+        let mut reveal_target: Option<PathBuf> = None;
+        let mut open_external_target: Option<PathBuf> = None;
         let mut pin_compare_target: Option<PathBuf> = None;
         let mut tag_action_target: Option<(PathBuf, Option<u8>)> = None;
         let tag_prefixes_snapshot = self.batch_rename.tag_prefixes.clone();
         let has_any_rename_tags = self.batch_rename.has_any_tags();
+        let external_editor_label = self
+            .ctx
+            .gui_config
+            .external_editor
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(|s| crate::fileops::split_command_line(s).into_iter().next())
+            .map(|bin| {
+                std::path::Path::new(&bin)
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .unwrap_or_else(|| "default app".to_string());
 
         // --- 6. RENDER LOOP ---
         // Base absolute Y uses our safe captured coordinate
@@ -1203,6 +1222,9 @@ impl GuiApp {
                          action_delete: &mut bool,
                          copy_target: &mut Option<String>,
                          copy_extended: &mut Option<String>,
+                         copy_image: &mut Option<PathBuf>,
+                         reveal: &mut Option<PathBuf>,
+                         open_ext: &mut Option<PathBuf>,
                          pin_target: &mut Option<PathBuf>,
                          tag_target: &mut Option<(PathBuf, Option<u8>)>,
                          is_pinned: bool,
@@ -1266,6 +1288,18 @@ impl GuiApp {
                                 ui.close();
                                 *copy_target = Some(path.to_string_lossy().into_owned());
                             }
+                            if ui.button("Copy image").clicked() {
+                                ui.close();
+                                *copy_image = Some(path.to_path_buf());
+                            }
+                            if ui.button("Reveal in file manager").clicked() {
+                                ui.close();
+                                *reveal = Some(path.to_path_buf());
+                            }
+                            if ui.button(format!("Open with {external_editor_label}")).clicked() {
+                                ui.close();
+                                *open_ext = Some(path.to_path_buf());
+                            }
                             if *content_hash != [0u8; 32]
                                 && ui.button("Copy path + UUID + b3sum").clicked()
                             {
@@ -1304,6 +1338,9 @@ impl GuiApp {
                             &mut action_delete,
                             &mut copy_path_target,
                             &mut copy_extended_target,
+                            &mut copy_image_target,
+                            &mut reveal_target,
+                            &mut open_external_target,
                             &mut pin_compare_target,
                             &mut tag_action_target,
                             is_pinned_a,
@@ -1322,6 +1359,9 @@ impl GuiApp {
                             &mut action_delete,
                             &mut copy_path_target,
                             &mut copy_extended_target,
+                            &mut copy_image_target,
+                            &mut reveal_target,
+                            &mut open_external_target,
                             &mut pin_compare_target,
                             &mut tag_action_target,
                             is_pinned_a,
@@ -1345,6 +1385,20 @@ impl GuiApp {
             ctx.copy_text(text);
         } else if let Some(path) = copy_path_target {
             ctx.copy_text(path);
+        }
+        if let Some(path) = copy_image_target {
+            self.copy_image_to_clipboard(ctx, &path);
+        }
+        if let Some(path) = reveal_target
+            && let Err(e) = crate::fileops::reveal_in_file_manager(&path)
+        {
+            self.set_status(format!("Reveal failed: {e}"), true);
+        }
+        if let Some(path) = open_external_target {
+            let editor = self.ctx.gui_config.external_editor.clone();
+            if let Err(e) = crate::fileops::open_with_external_app(&path, editor.as_deref()) {
+                self.set_status(format!("Open external app failed: {e}"), true);
+            }
         }
 
         if action_rename {

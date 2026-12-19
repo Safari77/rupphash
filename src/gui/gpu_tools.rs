@@ -227,6 +227,42 @@ impl DecodedPixelBuffer {
             },
         }
     }
+
+    /// Convert the buffer into an 8-bit sRGB `egui::ColorImage` suitable for clipboard copy.
+    #[must_use]
+    pub(super) fn to_color_image(&self) -> egui::ColorImage {
+        match self {
+            Self::Srgb8(img) => img.clone(),
+            Self::Deep { width, height, pixels: DeepPixels::Rgb10a2(v) } => {
+                let mut out = Vec::with_capacity(v.len());
+                for &word in v {
+                    let r = ((word & 0x3FF) >> 2) as u8;
+                    let g = (((word >> 10) & 0x3FF) >> 2) as u8;
+                    let b = (((word >> 20) & 0x3FF) >> 2) as u8;
+                    let a = match (word >> 30) & 0x3 {
+                        0 => 0,
+                        1 => 85,
+                        2 => 170,
+                        _ => 255,
+                    };
+                    out.push(egui::Color32::from_rgba_unmultiplied(r, g, b, a));
+                }
+                egui::ColorImage::new([*width as usize, *height as usize], out)
+            },
+            Self::Deep { width, height, pixels: DeepPixels::Rgba16(v) } => {
+                let mut out = Vec::with_capacity(v.len() / 4);
+                for &[r, g, b, a] in v.as_chunks::<4>().0 {
+                    out.push(egui::Color32::from_rgba_unmultiplied(
+                        (r >> 8) as u8,
+                        (g >> 8) as u8,
+                        (b >> 8) as u8,
+                        (a >> 8) as u8,
+                    ));
+                }
+                egui::ColorImage::new([*width as usize, *height as usize], out)
+            },
+        }
+    }
 }
 
 /// Measured pixel readout produced by `sample_pixels`.

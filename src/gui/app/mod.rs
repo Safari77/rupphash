@@ -89,6 +89,21 @@ impl SelectionSnapshot {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(super) enum LastUndoKind {
+    #[default]
+    None,
+    BatchRename,
+    Move,
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct MoveUndoState {
+    pub pairs: Vec<(PathBuf, PathBuf)>,
+    pub restored_files: Vec<(usize, FileMetadata)>,
+    pub saved_groups: Vec<(usize, Vec<FileMetadata>, Option<GroupInfo>)>,
+}
+
 #[derive(Debug, Clone)]
 pub(super) enum LoadFailureState {
     /// Temporarily unreadable (e.g. mode 600 owned by another user).
@@ -275,6 +290,9 @@ pub struct GuiApp {
     pub(super) shadow_enhance: crate::gui::shadow_enhance::ShadowEnhanceState,
     // Session-scoped category-tagged batch rename state (Alt+1..5, R / Shift+R)
     pub(super) batch_rename: crate::gui::batch_rename::BatchRenameState,
+    // Most recent undoable move operation and which undo kind Ctrl+Z triggers next
+    pub(super) last_move_undo: Option<MoveUndoState>,
+    pub(super) last_undo_kind: LastUndoKind,
     // Ctrl+K fuzzy command palette and F1/? shortcuts overlay
     pub(super) command_palette: crate::gui::palette::CommandPaletteState,
     pub(super) shortcuts_overlay: crate::gui::palette::ShortcutsOverlayState,
