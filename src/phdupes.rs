@@ -39,6 +39,7 @@ mod db;
 mod fileops;
 mod gui;
 mod hdr;
+mod keybindings;
 mod raw_exif;
 mod scanner;
 mod search_index;
@@ -284,6 +285,7 @@ struct Cli {
     /// Image file or directory path(s) to scan or browse
     #[arg(required_unless_present = "show_build_info")]
     #[arg(required_unless_present = "show_exif_tags")]
+    #[arg(required_unless_present = "show_keys")]
     #[arg(required_unless_present = "prune")]
     #[arg(required_unless_present = "show_ignored")]
     #[arg(required_unless_present = "import_ignored")]
@@ -377,6 +379,10 @@ struct Cli {
     /// Show all supported EXIF tag names for use in [gui] exif_tags configuration and exit
     #[arg(long)]
     show_exif_tags: bool,
+
+    /// Print the generated KEYS.txt keyboard shortcuts reference and exit
+    #[arg(long)]
+    show_keys: bool,
 
     /// Prune cached database entries older than SECONDS and orphaned hashes, then exit
     #[arg(long, value_name = "SECONDS")]
@@ -777,6 +783,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     hayro_jpeg2000::integration::register_decoding_hook();
     image_extras::register();
     let args = Cli::parse();
+
+    // Handle --show-keys early, before validation
+    if args.show_keys {
+        print!("{}", keybindings::render_keys_txt());
+        return Ok(());
+    }
 
     // Handle --show-exif-tags early, before validation
     if args.show_exif_tags {

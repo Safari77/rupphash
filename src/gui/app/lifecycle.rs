@@ -203,6 +203,8 @@ impl GuiApp {
             forensics: crate::gui::forensics::ForensicsState::new(),
             shadow_enhance: crate::gui::shadow_enhance::ShadowEnhanceState::new(),
             batch_rename: crate::gui::batch_rename::BatchRenameState::new(),
+            command_palette: crate::gui::palette::CommandPaletteState::default(),
+            shortcuts_overlay: crate::gui::palette::ShortcutsOverlayState::default(),
             last_hud_rect: None,
         }
     }

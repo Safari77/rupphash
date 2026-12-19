@@ -17,6 +17,7 @@ use ratatui::{
 
 use crate::{
     GroupStatus, format_relative_time, format_timestamp,
+    keybindings::{BindId, match_tui_bind, render_tui_help_text},
     state::{
         AppState, InputIntent, format_path_depth, get_bit_identical_counts, get_hardlink_groups,
     },
@@ -53,6 +54,7 @@ pub struct TuiApp {
     move_completion_candidates: Vec<String>,
     move_completion_index: usize,
     search_buffer: String,
+    show_help: bool,
     // Completion state
     completion_candidates: Vec<String>,
     completion_index: usize,
@@ -74,6 +76,7 @@ impl TuiApp {
             move_completion_candidates: Vec::new(),
             move_completion_index: 0,
             search_buffer: String::new(),
+            show_help: false,
             completion_candidates: Vec::new(),
             completion_index: 0,
         }
@@ -406,35 +409,30 @@ impl TuiApp {
             return;
         }
 
-        // 7. Standard Navigation & Actions
-        let intent = match code {
-            KeyCode::Char('q') | KeyCode::Esc => Some(InputIntent::Quit),
-            KeyCode::Down => Some(InputIntent::NextItem),
-            KeyCode::Up => Some(InputIntent::PrevItem),
+        // Help Overlay (F1 / ?)
+        if self.show_help {
+            if matches!(code, KeyCode::Esc | KeyCode::F(1) | KeyCode::Char('?' | 'q')) {
+                self.show_help = false;
+            }
+            return;
+        }
 
-            // Handle Shift+PageDown for NextGroupByDist
-            KeyCode::PageDown => {
-                if modifiers.contains(KeyModifiers::SHIFT) {
-                    Some(InputIntent::NextGroupByDist)
-                } else {
-                    Some(InputIntent::PageDown)
-                }
-            },
-            KeyCode::PageUp => {
-                if modifiers.contains(KeyModifiers::SHIFT) {
-                    Some(InputIntent::PreviousGroupByDist)
-                } else {
-                    Some(InputIntent::PageUp)
-                }
-            },
-            KeyCode::Tab => Some(InputIntent::NextGroup),
-            KeyCode::BackTab => Some(InputIntent::PrevGroup),
-            KeyCode::Home => Some(InputIntent::Home),
-            KeyCode::End => Some(InputIntent::End),
-
-            KeyCode::Char(' ') => Some(InputIntent::ToggleMark),
-            KeyCode::Char('d') | KeyCode::Delete => Some(InputIntent::ExecuteDelete),
-            KeyCode::Char('m') => {
+        // 7. Standard Navigation & Actions (dispatched via shared KEYBINDINGS registry)
+        let intent = match match_tui_bind(code, modifiers) {
+            Some(BindId::Quit) => Some(InputIntent::Quit),
+            Some(BindId::NextItem) => Some(InputIntent::NextItem),
+            Some(BindId::PrevItem) => Some(InputIntent::PrevItem),
+            Some(BindId::NextGroupByDist) => Some(InputIntent::NextGroupByDist),
+            Some(BindId::PrevGroupByDist) => Some(InputIntent::PreviousGroupByDist),
+            Some(BindId::PageDown) => Some(InputIntent::PageDown),
+            Some(BindId::PageUp) => Some(InputIntent::PageUp),
+            Some(BindId::NextGroup) => Some(InputIntent::NextGroup),
+            Some(BindId::PrevGroup) => Some(InputIntent::PrevGroup),
+            Some(BindId::Home) => Some(InputIntent::Home),
+            Some(BindId::End) => Some(InputIntent::End),
+            Some(BindId::ToggleMark) => Some(InputIntent::ToggleMark),
+            Some(BindId::ExecuteDelete) => Some(InputIntent::ExecuteDelete),
+            Some(BindId::MoveMarked) => {
                 if self.state.move_target.is_some() {
                     Some(InputIntent::MoveMarked)
                 } else {
@@ -443,7 +441,7 @@ impl TuiApp {
                     None
                 }
             },
-            KeyCode::Char('r') => {
+            Some(BindId::Rename) => {
                 // Pre-fill buffer with current filename
                 if let Some(path) = self.state.get_current_image_path() {
                     self.rename_buffer =
@@ -454,21 +452,17 @@ impl TuiApp {
                 self.completion_index = 0;
                 Some(InputIntent::StartRename)
             },
-            KeyCode::Char('f') if modifiers.contains(KeyModifiers::CONTROL) => {
-                Some(InputIntent::StartSearch)
+            Some(BindId::StartSearch) => Some(InputIntent::StartSearch),
+            Some(BindId::PrevSearchResult) => Some(InputIntent::PrevSearchResult),
+            Some(BindId::NextSearchResult) => Some(InputIntent::NextSearchResult),
+            Some(BindId::ShowSortSelection) => Some(InputIntent::ShowSortSelection),
+            Some(BindId::ToggleRelativeTime) => Some(InputIntent::ToggleRelativeTime),
+            Some(BindId::TogglePathVisibility) => Some(InputIntent::TogglePathVisibility),
+            Some(BindId::ToggleZoomRelative) => Some(InputIntent::ToggleZoomRelative),
+            Some(BindId::ShortcutsOverlay) => {
+                self.show_help = true;
+                None
             },
-            KeyCode::F(3) | KeyCode::Char('n' | 'N') => {
-                // 'n' for next, 'N' or Shift+F3 for previous
-                if modifiers.contains(KeyModifiers::SHIFT) || code == KeyCode::Char('N') {
-                    Some(InputIntent::PrevSearchResult)
-                } else {
-                    Some(InputIntent::NextSearchResult)
-                }
-            },
-            KeyCode::Char('s') => Some(InputIntent::ShowSortSelection),
-            KeyCode::Char('h') => Some(InputIntent::ToggleRelativeTime),
-            KeyCode::Char('p') => Some(InputIntent::TogglePathVisibility),
-            KeyCode::Char('x') => Some(InputIntent::ToggleZoomRelative),
             _ => None,
         };
 
@@ -708,6 +702,18 @@ impl TuiApp {
             let area = centered_rect(60, 10, frame.area());
             frame.render_widget(Clear, area);
             frame.render_widget(paragraph, area);
+        }
+
+        if self.show_help {
+            let help_text = format!("{}\n(Esc / F1 / ? / q) Close", render_tui_help_text());
+            render_popup(
+                frame,
+                "Keyboard Shortcuts (from src/keybindings.rs)",
+                &help_text,
+                74,
+                78,
+                Color::Cyan,
+            );
         }
     }
 }

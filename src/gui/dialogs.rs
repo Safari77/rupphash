@@ -7,6 +7,9 @@ use super::{app::GuiApp, image::ViewMode};
 use crate::{
     configs::GroupSortOrder,
     format_relative_time, format_timestamp,
+    keybindings::{
+        BindId, pressed_gui, pressed_gui_alt, pressed_gui_primary, pressed_shortcuts_overlay,
+    },
     position::GeoDistanceFilter,
     scanner,
     search_index::{SearchCriterion, parse_search_query},
@@ -21,13 +24,40 @@ pub(super) fn handle_input(
     force_panel_resize: &mut bool,
 ) {
     // Universal Quit shortcut (Ctrl+Q or Cmd+Q)
-    if ctx.input(|i| i.key_pressed(egui::Key::Q) && (i.modifiers.ctrl || i.modifiers.command)) {
+    if ctx.input(|i| pressed_gui(i, BindId::Quit)) {
         *intent.borrow_mut() = Some(InputIntent::Quit);
         return;
     }
 
+    // Command Palette (Ctrl+K) and Shortcuts Overlay (F1 / ?)
+    if !app.batch_rename.dialog_open
+        && !app.batch_rename.bulk_tag.open
+        && !app.show_move_input
+        && !app.show_dir_picker
+        && !app.state.show_search
+        && app.state.renaming.is_none()
+    {
+        if ctx.input(|i| pressed_gui(i, BindId::CommandPalette)) {
+            app.shortcuts_overlay.close();
+            app.command_palette.toggle();
+            return;
+        }
+        if !app.command_palette.open && ctx.input(pressed_shortcuts_overlay) {
+            app.shortcuts_overlay.toggle();
+            return;
+        }
+    }
+
     // Input handling
-    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+    if ctx.input(|i| pressed_gui(i, BindId::Escape)) {
+        if app.command_palette.open {
+            app.command_palette.close();
+            return;
+        }
+        if app.shortcuts_overlay.open {
+            app.shortcuts_overlay.close();
+            return;
+        }
         if app.batch_rename.bulk_tag.open {
             app.batch_rename.bulk_tag.open = false;
             return;
@@ -75,7 +105,12 @@ pub(super) fn handle_input(
             *intent.borrow_mut() = Some(InputIntent::Quit);
         }
     }
-    if app.show_move_input || app.batch_rename.dialog_open || app.batch_rename.bulk_tag.open {
+    if app.command_palette.open
+        || app.shortcuts_overlay.open
+        || app.show_move_input
+        || app.batch_rename.dialog_open
+        || app.batch_rename.bulk_tag.open
+    {
         return;
     }
 
@@ -136,10 +171,9 @@ pub(super) fn handle_input(
         let total_dirs =
             if show_dirs { usize::from(has_parent).saturating_add(app.subdirs.len()) } else { 0 };
         let has_files = app.state.groups.first().is_some_and(|g| !g.is_empty());
-        let plain = ctx.input(|i| !i.modifiers.ctrl && !i.modifiers.command && !i.modifiers.alt);
 
         // Handle Up/Left navigation
-        if ctx.input(|i| i.key_pressed(egui::Key::ArrowUp) || i.key_pressed(egui::Key::ArrowLeft)) {
+        if ctx.input(|i| pressed_gui(i, BindId::PrevItem)) {
             if app.state.view_mode && total_dirs > 0 {
                 if let Some(dir_idx) = app.dir_selection_idx {
                     // Already in directory list, move up
@@ -161,8 +195,7 @@ pub(super) fn handle_input(
             }
         }
 
-        if plain
-            && ctx.input(|i| i.key_pressed(egui::Key::A))
+        if ctx.input(|i| pressed_gui(i, BindId::FindInMap))
             && !app.state.is_any_dialog_open()
             && !app.show_move_input
             && !app.show_dir_picker
@@ -171,9 +204,7 @@ pub(super) fn handle_input(
         }
 
         // Handle Down/Right navigation
-        if ctx
-            .input(|i| i.key_pressed(egui::Key::ArrowDown) || i.key_pressed(egui::Key::ArrowRight))
-        {
+        if ctx.input(|i| pressed_gui(i, BindId::NextItem)) {
             if app.state.view_mode
                 && let Some(dir_idx) = app.dir_selection_idx
             {
@@ -237,7 +268,7 @@ pub(super) fn handle_input(
         }
 
         // PageDown - in view mode, handle directories too (disabled in flatten / Find Similar)
-        if ctx.input(|i| !i.modifiers.shift && i.key_pressed(egui::Key::PageDown)) {
+        if ctx.input(|i| pressed_gui(i, BindId::PageDown)) {
             if show_dirs {
                 let has_parent = app.current_dir.as_ref().and_then(|c| c.parent()).is_some();
                 let total_dirs = usize::from(has_parent).saturating_add(app.subdirs.len());
@@ -269,12 +300,12 @@ pub(super) fn handle_input(
                 *intent.borrow_mut() = Some(InputIntent::PageDown);
             }
         }
-        if ctx.input(|i| i.modifiers.shift && i.key_pressed(egui::Key::PageDown)) {
+        if ctx.input(|i| pressed_gui(i, BindId::NextGroupByDist)) {
             *intent.borrow_mut() = Some(InputIntent::NextGroupByDist);
         }
 
         // PageUp - in view mode, handle directories too (disabled in flatten / Find Similar)
-        if ctx.input(|i| !i.modifiers.shift && i.key_pressed(egui::Key::PageUp)) {
+        if ctx.input(|i| pressed_gui(i, BindId::PageUp)) {
             if show_dirs {
                 let has_parent = app.current_dir.as_ref().and_then(|c| c.parent()).is_some();
                 let total_dirs = usize::from(has_parent).saturating_add(app.subdirs.len());
@@ -301,13 +332,13 @@ pub(super) fn handle_input(
                 *intent.borrow_mut() = Some(InputIntent::PageUp);
             }
         }
-        if ctx.input(|i| i.modifiers.shift && i.key_pressed(egui::Key::PageUp)) {
+        if ctx.input(|i| pressed_gui(i, BindId::PrevGroupByDist)) {
             *intent.borrow_mut() = Some(InputIntent::PreviousGroupByDist);
         }
 
         // Home - in view mode, go to first directory (or first file if no dirs)
         // In flatten / Find Similar mode, just go to first file
-        if ctx.input(|i| i.key_pressed(egui::Key::Home)) {
+        if ctx.input(|i| pressed_gui(i, BindId::Home)) {
             if show_dirs {
                 let has_parent = app.current_dir.as_ref().and_then(|c| c.parent()).is_some();
                 let total_dirs = usize::from(has_parent).saturating_add(app.subdirs.len());
@@ -324,7 +355,7 @@ pub(super) fn handle_input(
 
         // End - in view mode, go to last file (or last directory if no files)
         // In flatten / Find Similar mode, just go to last file
-        if ctx.input(|i| i.key_pressed(egui::Key::End)) {
+        if ctx.input(|i| pressed_gui(i, BindId::End)) {
             if show_dirs {
                 let total_files = app.state.groups.first().map(|g| g.len()).unwrap_or(0);
                 if total_files > 0 {
@@ -342,409 +373,258 @@ pub(super) fn handle_input(
                 *intent.borrow_mut() = Some(InputIntent::End);
             }
         }
-        if ctx.input(|i| i.modifiers.shift && i.key_pressed(egui::Key::Tab)) {
+        if ctx.input(|i| pressed_gui(i, BindId::PrevGroup)) {
             *intent.borrow_mut() = Some(InputIntent::PrevGroup);
-        } else if ctx.input(|i| i.key_pressed(egui::Key::Tab)) {
+        } else if ctx.input(|i| pressed_gui(i, BindId::NextGroup)) {
             *intent.borrow_mut() = Some(InputIntent::NextGroup);
         }
-        if ctx.input(|i| i.key_pressed(egui::Key::Space)) {
+        if ctx.input(|i| pressed_gui(i, BindId::ToggleMark)) {
             *intent.borrow_mut() = Some(InputIntent::ToggleMark);
         }
-        if plain && ctx.input(|i| i.key_pressed(egui::Key::D)) {
+        if ctx.input(|i| pressed_gui(i, BindId::ExecuteDelete)) {
             *intent.borrow_mut() = Some(InputIntent::ExecuteDelete);
         }
-        if plain && ctx.input(|i| i.key_pressed(egui::Key::H)) {
+        if ctx.input(|i| pressed_gui(i, BindId::ToggleRelativeTime)) {
             *intent.borrow_mut() = Some(InputIntent::ToggleRelativeTime);
         }
-        if plain && ctx.input(|i| i.key_pressed(egui::Key::W)) {
+        if ctx.input(|i| pressed_gui(i, BindId::CycleViewMode)) {
             *intent.borrow_mut() = Some(InputIntent::CycleViewMode);
         }
-        if plain && ctx.input(|i| i.key_pressed(egui::Key::Z)) {
+        if ctx.input(|i| pressed_gui(i, BindId::CycleZoom)) {
             *intent.borrow_mut() = Some(InputIntent::CycleZoom);
         }
-        if plain && ctx.input(|i| i.key_pressed(egui::Key::R)) {
-            if ctx.input(|i| i.modifiers.shift) {
-                *intent.borrow_mut() = Some(InputIntent::OpenBatchRename { force_all_tags: true });
-            } else if app.batch_rename.has_any_tags() || app.state.marked_for_deletion.len() >= 2 {
+        if ctx.input(|i| pressed_gui(i, BindId::OpenBatchRename)) {
+            *intent.borrow_mut() = Some(InputIntent::OpenBatchRename { force_all_tags: true });
+        } else if ctx.input(|i| pressed_gui(i, BindId::Rename)) {
+            if app.batch_rename.has_any_tags() || app.state.marked_for_deletion.len() >= 2 {
                 *intent.borrow_mut() = Some(InputIntent::OpenBatchRename { force_all_tags: false });
             } else {
                 *intent.borrow_mut() = Some(InputIntent::StartRename);
             }
         }
         // Alt+1..5: toggle rename category tags 1..5; Alt+0: clear tag on current file/stack
-        if ctx.input(|i| {
-            i.modifiers.alt && !i.modifiers.ctrl && !i.modifiers.command && !i.modifiers.shift
-        }) && !app.state.is_any_dialog_open()
-            && !app.show_move_input
-            && !app.show_dir_picker
-        {
-            let tag_key = ctx.input(|i| {
-                if i.key_pressed(egui::Key::Num1) {
-                    Some(Some(1))
-                } else if i.key_pressed(egui::Key::Num2) {
-                    Some(Some(2))
-                } else if i.key_pressed(egui::Key::Num3) {
-                    Some(Some(3))
-                } else if i.key_pressed(egui::Key::Num4) {
-                    Some(Some(4))
-                } else if i.key_pressed(egui::Key::Num5) {
-                    Some(Some(5))
-                } else if i.key_pressed(egui::Key::Num0) {
-                    Some(None)
-                } else {
-                    None
-                }
-            });
-            if let Some(opt_tag) = tag_key {
-                *intent.borrow_mut() = Some(match opt_tag {
-                    Some(t) => InputIntent::ToggleRenameTag(t),
-                    None => InputIntent::ClearRenameTag,
+        if !app.state.is_any_dialog_open() && !app.show_move_input && !app.show_dir_picker {
+            if ctx.input(|i| pressed_gui(i, BindId::ClearRenameTag)) {
+                *intent.borrow_mut() = Some(InputIntent::ClearRenameTag);
+            } else if ctx.input(|i| {
+                i.modifiers.alt && !i.modifiers.ctrl && !i.modifiers.command && !i.modifiers.shift
+            }) {
+                let tag_key = ctx.input(|i| {
+                    if i.key_pressed(egui::Key::Num1) {
+                        Some(1)
+                    } else if i.key_pressed(egui::Key::Num2) {
+                        Some(2)
+                    } else if i.key_pressed(egui::Key::Num3) {
+                        Some(3)
+                    } else if i.key_pressed(egui::Key::Num4) {
+                        Some(4)
+                    } else if i.key_pressed(egui::Key::Num5) {
+                        Some(5)
+                    } else {
+                        None
+                    }
                 });
+                if let Some(t) = tag_key {
+                    *intent.borrow_mut() = Some(InputIntent::ToggleRenameTag(t));
+                }
             }
         }
-        if ctx.input(|i| {
-            (i.modifiers.ctrl || i.modifiers.command)
-                && !i.modifiers.alt
-                && !i.modifiers.shift
-                && i.key_pressed(egui::Key::Z)
-        }) && !app.state.is_any_dialog_open()
+        if ctx.input(|i| pressed_gui(i, BindId::UndoLastBatchRename))
+            && !app.state.is_any_dialog_open()
             && !app.show_move_input
             && !app.show_dir_picker
         {
             *intent.borrow_mut() = Some(InputIntent::UndoLastBatchRename);
         }
-        if ctx.input(|i| {
-            (i.modifiers.ctrl || i.modifiers.command)
-                && !i.modifiers.alt
-                && !i.modifiers.shift
-                && i.key_pressed(egui::Key::A)
-        }) && !app.state.is_any_dialog_open()
+        if ctx.input(|i| pressed_gui(i, BindId::OpenBulkTag))
+            && !app.state.is_any_dialog_open()
             && !app.show_move_input
             && !app.show_dir_picker
         {
             *intent.borrow_mut() = Some(InputIntent::OpenBulkTag);
         }
-        if ctx.input(|i| (i.modifiers.ctrl || i.modifiers.command) && i.key_pressed(egui::Key::L)) {
+        if ctx.input(|i| pressed_gui(i, BindId::RefreshDirCache)) {
             *intent.borrow_mut() = Some(InputIntent::RefreshDirCache);
         }
-        if plain && ctx.input(|i| i.key_pressed(egui::Key::X)) {
+        if ctx.input(|i| pressed_gui(i, BindId::ToggleZoomRelative)) {
             *intent.borrow_mut() = Some(InputIntent::ToggleZoomRelative);
         }
-        if plain && ctx.input(|i| i.key_pressed(egui::Key::P)) {
+        if ctx.input(|i| pressed_gui(i, BindId::TogglePathVisibility)) {
             *intent.borrow_mut() = Some(InputIntent::TogglePathVisibility);
         }
-        if ctx.input(|i| i.key_pressed(egui::Key::Delete)) {
+        if ctx.input(|i| pressed_gui(i, BindId::DeleteImmediate)) {
             *intent.borrow_mut() = Some(InputIntent::DeleteImmediate);
         }
-        if plain
-            && ctx.input(|i| i.key_pressed(egui::Key::Num1))
+        if ctx.input(|i| pressed_gui(i, BindId::PinCompareA))
             && !app.state.is_any_dialog_open()
             && !app.show_move_input
             && !app.show_dir_picker
         {
             *intent.borrow_mut() = Some(InputIntent::PinCompareA);
         }
-        if ctx.input(|i| {
-            (i.modifiers.ctrl || i.modifiers.command)
-                && !i.modifiers.alt
-                && i.key_pressed(egui::Key::Num2)
-        }) && !app.state.is_any_dialog_open()
+        if ctx.input(|i| pressed_gui(i, BindId::CycleDiffMode))
+            && !app.state.is_any_dialog_open()
             && !app.show_move_input
             && !app.show_dir_picker
         {
             *intent.borrow_mut() = Some(InputIntent::CycleDiffMode);
-        } else if plain
-            && ctx.input(|i| i.key_pressed(egui::Key::Num2))
+        } else if ctx.input(|i| pressed_gui(i, BindId::ToggleCompareAB))
             && !app.state.is_any_dialog_open()
             && !app.show_move_input
             && !app.show_dir_picker
         {
             *intent.borrow_mut() = Some(InputIntent::ToggleCompareAB);
         }
-        if plain
-            && ctx.input(|i| i.key_pressed(egui::Key::Num3))
+        if ctx.input(|i| pressed_gui(i, BindId::ToggleLut))
             && !app.state.is_any_dialog_open()
             && !app.show_move_input
             && !app.show_dir_picker
         {
             *intent.borrow_mut() = Some(InputIntent::ToggleLut);
         }
-        if plain
-            && ctx.input(|i| i.key_pressed(egui::Key::Num4))
+        if ctx.input(|i| pressed_gui(i, BindId::CycleLut))
             && !app.state.is_any_dialog_open()
             && !app.show_move_input
             && !app.show_dir_picker
         {
             *intent.borrow_mut() = Some(InputIntent::CycleLut);
         }
-        if plain
-            && ctx.input(|i| i.key_pressed(egui::Key::L))
+        if ctx.input(|i| pressed_gui(i, BindId::CycleGpuInspection))
             && !app.state.is_any_dialog_open()
             && !app.show_move_input
             && !app.show_dir_picker
         {
             *intent.borrow_mut() = Some(InputIntent::CycleGpuInspection);
         }
-        if plain
-            && ctx.input(|i| i.key_pressed(egui::Key::Num5))
+        if ctx.input(|i| pressed_gui(i, BindId::CycleEyedropper))
             && !app.state.is_any_dialog_open()
             && !app.show_move_input
             && !app.show_dir_picker
         {
             *intent.borrow_mut() = Some(InputIntent::CycleEyedropper);
         }
-        if plain
-            && ctx.input(|i| i.key_pressed(egui::Key::Num6))
+        if ctx.input(|i| pressed_gui(i, BindId::CycleForensics))
             && !app.state.is_any_dialog_open()
             && !app.show_move_input
             && !app.show_dir_picker
         {
             *intent.borrow_mut() = Some(InputIntent::CycleForensics);
         }
-        if plain
-            && app.state.view_mode
-            && ctx.input(|i| i.key_pressed(egui::Key::Num7))
+        if app.state.view_mode
+            && ctx.input(|i| pressed_gui(i, BindId::ToggleTimeline))
             && !app.state.is_any_dialog_open()
             && !app.show_move_input
             && !app.show_dir_picker
         {
             *intent.borrow_mut() = Some(InputIntent::ToggleTimeline);
         }
-        if plain
-            && ctx.input(|i| i.key_pressed(egui::Key::Num8))
+        if ctx.input(|i| pressed_gui(i, BindId::CycleShadowEnhance))
             && !app.state.is_any_dialog_open()
             && !app.show_move_input
             && !app.show_dir_picker
         {
             *intent.borrow_mut() = Some(InputIntent::CycleShadowEnhance);
         }
-        if plain
-            && app.gpu_tools.inspection == super::gpu_tools::GpuInspectionMode::ZebrasExposure
+        if app.gpu_tools.inspection == super::gpu_tools::GpuInspectionMode::ZebrasExposure
             && !app.state.is_any_dialog_open()
             && !app.show_move_input
             && !app.show_dir_picker
         {
-            if ctx.input(|i| i.key_pressed(egui::Key::OpenBracket)) {
+            if ctx.input(|i| pressed_gui_primary(i, BindId::AdjustExposure)) {
                 *intent.borrow_mut() =
                     Some(InputIntent::AdjustExposure(-super::gpu_tools::EXPOSURE_EV_STEP));
-            } else if ctx.input(|i| i.key_pressed(egui::Key::CloseBracket)) {
+            } else if ctx.input(|i| pressed_gui_alt(i, BindId::AdjustExposure)) {
                 *intent.borrow_mut() =
                     Some(InputIntent::AdjustExposure(super::gpu_tools::EXPOSURE_EV_STEP));
-            } else if ctx.input(|i| i.key_pressed(egui::Key::Num0)) {
+            } else if ctx.input(|i| pressed_gui(i, BindId::ResetExposure)) {
                 *intent.borrow_mut() = Some(InputIntent::ResetExposure);
             }
         }
         // Q key: Ignore files (duplicate mode only)
-        // Plain Q: ignore marked files (or current file if none marked)
-        // Shift+Q: ignore all files in current group (with confirmation)
-        if ctx.input(|i| i.key_pressed(egui::Key::Q))
-            && !app.state.view_mode
+        if !app.state.view_mode
             && !app.state.is_any_dialog_open()
             && !app.show_move_input
             && !app.show_dir_picker
         {
-            if ctx.input(|i| i.modifiers.shift) {
+            if ctx.input(|i| pressed_gui(i, BindId::IgnoreGroup)) {
                 *intent.borrow_mut() = Some(InputIntent::IgnoreGroup);
-            } else {
+            } else if ctx.input(|i| pressed_gui(i, BindId::IgnoreCurrent)) {
                 *intent.borrow_mut() = Some(InputIntent::IgnoreCurrent);
             }
         }
-        // Intercept MoveMarked intent or Key::M
-        if plain && ctx.input(|i| i.key_pressed(egui::Key::M)) {
-            // Check if there is anything to move at all.
-            // We need either Marked Files OR a Current File (fallback).
-            let has_marked = !app.state.marked_for_deletion.is_empty();
-            let has_current = app.state.get_current_image_path().is_some();
-
-            if !has_marked && !has_current {
-                // Nothing to move. Show status immediately.
-                app.state.status_message =
-                    Some(("No files marked and no file selected.".to_string(), true));
-                app.state.status_set_time = Some(std::time::Instant::now());
-            } else {
-                // Allow Shift+M to force editing the target even if set
-                let force_edit = ctx.input(|i| i.modifiers.shift);
-
-                if app.state.move_target.is_some() && !force_edit {
-                    *intent.borrow_mut() = Some(InputIntent::MoveMarked);
-                } else {
-                    app.show_move_input = true;
-                    app.move_focus_requested = false;
-                    // Pre-fill with existing target if we have one
-                    if let Some(ref current) = app.state.move_target {
-                        app.move_input = current.to_string_lossy().to_string();
-                    } else {
-                        app.move_input.clear();
-                    }
-                }
-            }
+        // Intercept MoveMarked intent (M) or edit target (Shift+M)
+        if ctx
+            .input(|i| pressed_gui(i, BindId::MoveMarked) || pressed_gui(i, BindId::MoveMarkedEdit))
+        {
+            let force_edit = ctx.input(|i| pressed_gui(i, BindId::MoveMarkedEdit));
+            open_or_trigger_move(app, force_edit, intent);
         }
-        if plain && ctx.input(|i| i.key_pressed(egui::Key::S)) {
+        if ctx.input(|i| pressed_gui(i, BindId::ToggleSlideshow)) {
             *intent.borrow_mut() = Some(InputIntent::ToggleSlideshow);
         }
-        if plain && ctx.input(|i| i.key_pressed(egui::Key::F)) {
+        if ctx.input(|i| pressed_gui(i, BindId::ToggleFullscreen)) {
             *intent.borrow_mut() = Some(InputIntent::ToggleFullscreen);
         }
-        if plain && ctx.input(|i| i.key_pressed(egui::Key::O)) {
+        if ctx.input(|i| pressed_gui(i, BindId::RotateCW)) {
             *intent.borrow_mut() = Some(InputIntent::RotateCW);
         }
-        if plain && ctx.input(|i| i.key_pressed(egui::Key::Y)) {
+        if ctx.input(|i| pressed_gui(i, BindId::FlipHorizontal)) {
             *intent.borrow_mut() = Some(InputIntent::FlipHorizontal);
         }
-        if plain && ctx.input(|i| i.key_pressed(egui::Key::U)) {
+        if ctx.input(|i| pressed_gui(i, BindId::FlipVertical)) {
             *intent.borrow_mut() = Some(InputIntent::FlipVertical);
         }
-        if plain && ctx.input(|i| i.key_pressed(egui::Key::Backspace)) {
+        if ctx.input(|i| pressed_gui(i, BindId::ResetTransform)) {
             *intent.borrow_mut() = Some(InputIntent::ResetTransform);
         }
-        if plain && ctx.input(|i| i.key_pressed(egui::Key::I)) {
-            // Cycle: 0 (Off) -> 1 (Standard Grid) -> 2 (Proportional Strip) -> 0 (Off)
-            app.histogram_mode = app.histogram_mode.wrapping_add(1) % 3;
-            app.histogram_enabled
-                .store(app.histogram_mode > 0, std::sync::atomic::Ordering::Relaxed);
+        if ctx.input(|i| pressed_gui(i, BindId::ToggleHistogram)) {
+            toggle_histogram_mode(app);
         }
-        if plain && ctx.input(|i| i.key_pressed(egui::Key::E)) {
+        if ctx.input(|i| pressed_gui(i, BindId::ToggleExif)) {
             app.show_exif = !app.show_exif;
         }
-
-        // N key: Toggle GPS Map panel
-        // Logic: Off -> Map Only -> Map + Lines (Optimized) -> Off
-        if plain
-            && ctx.input(|i| i.key_pressed(egui::Key::N))
+        if ctx.input(|i| pressed_gui(i, BindId::ToggleGpsMap))
             && !app.state.show_confirmation
             && !app.state.show_move_confirmation
             && !app.state.show_delete_immediate_confirmation
             && !app.state.show_ignore_group_confirmation
         {
-            if !app.gps_map.visible {
-                // State 1: Map ON, Lines OFF
-                app.gps_map.visible = true;
-                app.gps_map.show_path_lines = false;
-                app.gps_map.last_pos = None;
-                app.gps_map.move_text = None;
-
-                // Default to the first configured location when none is selected.
-                if app.gps_map.selected_location.is_none()
-                    && let Some((name, point)) = app.ctx.locations.iter().next()
-                {
-                    app.gps_map.selected_location = Some((name.clone(), *point));
-                }
-
-                // Set initial center on current image if it has GPS
-                // Use gps_pos from FileMetadata directly if available (works in view mode)
-                let current_file_data = app
-                    .state
-                    .groups
-                    .get(app.state.current_group_idx)
-                    .and_then(|g| g.get(app.state.current_file_idx))
-                    .map(|f| (f.path.clone(), f.content_hash, f.gps_pos, f.unique_file_id));
-
-                if let Some((path, content_hash, gps_pos, unique_file_id)) = current_file_data {
-                    if let Some(pos) = gps_pos {
-                        // Fast path: use cached gps_pos
-                        app.gps_map.set_initial_center(pos.y(), pos.x());
-                    } else if let Some((lat, lon)) =
-                        app.get_gps_coords(&path, &content_hash, Some(unique_file_id))
-                    {
-                        // Slow path: lookup from database or EXIF
-                        app.gps_map.set_initial_center(lat, lon);
-                    } else if let Some(first_marker) = app.gps_map.markers.first() {
-                        // Fallback to first marker if current image has no GPS
-                        app.gps_map.set_initial_center(first_marker.lat, first_marker.lon);
-                    }
-                } else if let Some(first_marker) = app.gps_map.markers.first() {
-                    // No current image, center on first marker
-                    app.gps_map.set_initial_center(first_marker.lat, first_marker.lon);
-                }
-                let count = app.gps_map.markers.len();
-                app.set_status(format!("GPS Map enabled. {} markers.", count), false);
-            } else if !app.gps_map.show_path_lines {
-                // State 2: Lines ON
-                app.gps_map.show_path_lines = true;
-                let dist = app.gps_map.optimize_path();
-                let dist_str = crate::gui::gps_map::format_distance(dist);
-                app.set_status(
-                    format!("GPS Map: Path lines enabled. Total distance: {}", dist_str),
-                    false,
-                );
-                app.state.selection_changed = true; // Force redraw to show new order
-            } else {
-                // State 3: All OFF
-                app.gps_map.visible = false;
-                app.gps_map.show_path_lines = false;
-                app.set_status("GPS Map disabled.".to_string(), false);
-            }
+            cycle_gps_map_panel(app);
         }
-
-        if plain && ctx.input(|i| i.key_pressed(egui::Key::G)) {
-            // Toggle Time Source
-            app.state.use_gps_utc = !app.state.use_gps_utc;
-            app.cached_exif = None;
-            app.exif_search_cache.clear();
-            // Show status
-            let mode = if app.state.use_gps_utc { "GPS (UTC)" } else { "EXIF (Local)" };
-            app.state.status_message = Some((format!("Sun Position Time: {}", mode), false));
-            app.state.status_set_time = Some(std::time::Instant::now());
-
-            // Check fallback immediately for current file
-            if app.state.use_gps_utc
-                && let Some(path) = app.state.get_current_image_path()
-                && !crate::scanner::has_gps_time(path)
-            {
-                app.state.status_message = Some((
-                    "Sun Position: GPS Time missing, falling back to Local time.".to_string(),
-                    true, // Error color
-                ));
-                app.state.status_set_time = Some(std::time::Instant::now());
-            }
+        if ctx.input(|i| pressed_gui(i, BindId::ToggleSunTimeSource)) {
+            toggle_sun_time_source(app);
         }
 
         // View Mode Only: Find Similar to current image (J toggles, Shift+J re-pivots)
-        if app.state.view_mode && plain && ctx.input(|i| i.key_pressed(egui::Key::J)) {
-            if ctx.input(|i| i.modifiers.shift) {
+        if app.state.view_mode {
+            if ctx.input(|i| pressed_gui(i, BindId::RepivotFindSimilar)) {
                 *intent.borrow_mut() = Some(InputIntent::RepivotFindSimilar);
-            } else {
+            } else if ctx.input(|i| pressed_gui(i, BindId::ToggleFindSimilar)) {
                 *intent.borrow_mut() = Some(InputIntent::ToggleFindSimilar);
             }
         }
 
         // View Mode Only: RAW + companion stacking (K toggles, Shift+K flips active member)
-        if app.state.view_mode && plain && ctx.input(|i| i.key_pressed(egui::Key::K)) {
-            if ctx.input(|i| i.modifiers.shift) {
+        if app.state.view_mode {
+            if ctx.input(|i| pressed_gui(i, BindId::CycleStackMember)) {
                 *intent.borrow_mut() = Some(InputIntent::CycleStackMember);
-            } else {
+            } else if ctx.input(|i| pressed_gui(i, BindId::ToggleRawStacking)) {
                 *intent.borrow_mut() = Some(InputIntent::ToggleRawStacking);
             }
         }
 
-        // View Mode Only
-        // Directory navigation is disabled in flatten mode (--view-flatten)
+        // View Mode Only (directory navigation disabled in flatten mode)
         if app.state.view_mode && !app.state.view_mode_flatten {
-            if plain && ctx.input(|i| i.key_pressed(egui::Key::C)) {
+            if ctx.input(|i| pressed_gui(i, BindId::OpenDirPicker)) {
                 app.open_dir_picker();
             }
-            if plain && ctx.input(|i| i.key_pressed(egui::Key::Period)) {
-                let old_dir = app.current_dir.clone();
-                app.go_up_directory();
-
-                // Select the directory we just came from
-                if let Some(old) = old_dir
-                    && let Some(old_name) = old.file_name()
-                    && let Some(pos) =
-                        app.subdirs.iter().position(|d| d.file_name() == Some(old_name))
-                {
-                    let new_has_parent =
-                        app.current_dir.as_ref().and_then(|c| c.parent()).is_some();
-                    app.dir_selection_idx =
-                        Some(if new_has_parent { pos.saturating_add(1) } else { pos });
-                    app.dir_scroll_to_selection = true;
-                    app.state.selection_changed = false; // Prevent auto-scroll to file 0
-                }
+            if ctx.input(|i| pressed_gui(i, BindId::GoUpDirectory)) {
+                navigate_up_directory(app);
             }
         }
 
         // Sort selection is available in both view mode and duplicate finder mode
-        if plain && ctx.input(|i| i.key_pressed(egui::Key::T)) {
+        if ctx.input(|i| pressed_gui(i, BindId::ShowSortSelection)) {
             *intent.borrow_mut() = Some(InputIntent::ShowSortSelection);
         }
 
@@ -755,38 +635,246 @@ pub(super) fn handle_input(
         let delta = window_width * 0.02;
 
         // V to Shrink panel
-        if plain && ctx.input(|i| i.key_pressed(egui::Key::V)) {
-            let old = app.panel_width;
-            app.panel_width = (app.panel_width - delta).max(160.0);
-            eprintln!(
-                "[PANEL-DBG] V pressed: window_width={:.1}, delta={:.1}, panel_width {:.1} -> {:.1}",
-                window_width, delta, old, app.panel_width
-            );
-            *force_panel_resize = true;
+        if ctx.input(|i| pressed_gui(i, BindId::ShrinkPanel)) {
+            resize_panel_by(app, -delta, window_width, force_panel_resize);
         }
         // B to Expand
-        if plain && ctx.input(|i| i.key_pressed(egui::Key::B)) {
-            let old = app.panel_width;
-            app.panel_width = (app.panel_width + delta).min(window_width * 0.8);
-            eprintln!(
-                "[PANEL-DBG] B pressed: window_width={:.1}, delta={:.1}, panel_width {:.1} -> {:.1}",
-                window_width, delta, old, app.panel_width
-            );
-            *force_panel_resize = true;
+        if ctx.input(|i| pressed_gui(i, BindId::ExpandPanel)) {
+            resize_panel_by(app, delta, window_width, force_panel_resize);
         }
         // Search
-        if ctx.input(|i| (i.modifiers.ctrl || i.modifiers.command) && i.key_pressed(egui::Key::F)) {
+        if ctx.input(|i| pressed_gui(i, BindId::StartSearch)) {
             *intent.borrow_mut() = Some(InputIntent::StartSearch);
             app.search_input.clear();
             app.search_focus_requested = false;
         }
-        if ctx.input(|i| i.key_pressed(egui::Key::F3)) {
-            if ctx.input(|i| i.modifiers.shift) {
-                *intent.borrow_mut() = Some(InputIntent::PrevSearchResult);
-            } else {
-                *intent.borrow_mut() = Some(InputIntent::NextSearchResult);
-            }
+        if ctx.input(|i| pressed_gui(i, BindId::PrevSearchResult)) {
+            *intent.borrow_mut() = Some(InputIntent::PrevSearchResult);
+        } else if ctx.input(|i| pressed_gui(i, BindId::NextSearchResult)) {
+            *intent.borrow_mut() = Some(InputIntent::NextSearchResult);
         }
+    }
+}
+
+fn open_or_trigger_move(app: &mut GuiApp, force_edit: bool, intent: &RefCell<Option<InputIntent>>) {
+    let has_marked = !app.state.marked_for_deletion.is_empty();
+    let has_current = app.state.get_current_image_path().is_some();
+
+    if !has_marked && !has_current {
+        app.state.status_message =
+            Some(("No files marked and no file selected.".to_string(), true));
+        app.state.status_set_time = Some(std::time::Instant::now());
+        return;
+    }
+
+    if app.state.move_target.is_some() && !force_edit {
+        *intent.borrow_mut() = Some(InputIntent::MoveMarked);
+    } else {
+        app.show_move_input = true;
+        app.move_focus_requested = false;
+        if let Some(ref current) = app.state.move_target {
+            app.move_input = current.to_string_lossy().to_string();
+        } else {
+            app.move_input.clear();
+        }
+    }
+}
+
+fn toggle_histogram_mode(app: &mut GuiApp) {
+    app.histogram_mode = app.histogram_mode.wrapping_add(1) % 3;
+    app.histogram_enabled.store(app.histogram_mode > 0, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn cycle_gps_map_panel(app: &mut GuiApp) {
+    if !app.gps_map.visible {
+        app.gps_map.visible = true;
+        app.gps_map.show_path_lines = false;
+        app.gps_map.last_pos = None;
+        app.gps_map.move_text = None;
+
+        if app.gps_map.selected_location.is_none()
+            && let Some((name, point)) = app.ctx.locations.iter().next()
+        {
+            app.gps_map.selected_location = Some((name.clone(), *point));
+        }
+
+        let current_file_data = app
+            .state
+            .groups
+            .get(app.state.current_group_idx)
+            .and_then(|g| g.get(app.state.current_file_idx))
+            .map(|f| (f.path.clone(), f.content_hash, f.gps_pos, f.unique_file_id));
+
+        if let Some((path, content_hash, gps_pos, unique_file_id)) = current_file_data {
+            if let Some(pos) = gps_pos {
+                app.gps_map.set_initial_center(pos.y(), pos.x());
+            } else if let Some((lat, lon)) =
+                app.get_gps_coords(&path, &content_hash, Some(unique_file_id))
+            {
+                app.gps_map.set_initial_center(lat, lon);
+            } else if let Some(first_marker) = app.gps_map.markers.first() {
+                app.gps_map.set_initial_center(first_marker.lat, first_marker.lon);
+            }
+        } else if let Some(first_marker) = app.gps_map.markers.first() {
+            app.gps_map.set_initial_center(first_marker.lat, first_marker.lon);
+        }
+        let count = app.gps_map.markers.len();
+        app.set_status(format!("GPS Map enabled. {} markers.", count), false);
+    } else if !app.gps_map.show_path_lines {
+        app.gps_map.show_path_lines = true;
+        let dist = app.gps_map.optimize_path();
+        let dist_str = crate::gui::gps_map::format_distance(dist);
+        app.set_status(format!("GPS Map: Path lines enabled. Total distance: {}", dist_str), false);
+        app.state.selection_changed = true;
+    } else {
+        app.gps_map.visible = false;
+        app.gps_map.show_path_lines = false;
+        app.set_status("GPS Map disabled.".to_string(), false);
+    }
+}
+
+fn toggle_sun_time_source(app: &mut GuiApp) {
+    app.state.use_gps_utc = !app.state.use_gps_utc;
+    app.cached_exif = None;
+    app.exif_search_cache.clear();
+    let mode = if app.state.use_gps_utc { "GPS (UTC)" } else { "EXIF (Local)" };
+    app.state.status_message = Some((format!("Sun Position Time: {}", mode), false));
+    app.state.status_set_time = Some(std::time::Instant::now());
+
+    if app.state.use_gps_utc
+        && let Some(path) = app.state.get_current_image_path()
+        && !crate::scanner::has_gps_time(path)
+    {
+        app.state.status_message =
+            Some(("Sun Position: GPS Time missing, falling back to Local time.".to_string(), true));
+        app.state.status_set_time = Some(std::time::Instant::now());
+    }
+}
+
+fn navigate_up_directory(app: &mut GuiApp) {
+    let old_dir = app.current_dir.clone();
+    app.go_up_directory();
+
+    if let Some(old) = old_dir
+        && let Some(old_name) = old.file_name()
+        && let Some(pos) = app.subdirs.iter().position(|d| d.file_name() == Some(old_name))
+    {
+        let new_has_parent = app.current_dir.as_ref().and_then(|c| c.parent()).is_some();
+        app.dir_selection_idx = Some(if new_has_parent { pos.saturating_add(1) } else { pos });
+        app.dir_scroll_to_selection = true;
+        app.state.selection_changed = false;
+    }
+}
+
+fn resize_panel_by(app: &mut GuiApp, delta: f32, window_width: f32, force_panel_resize: &mut bool) {
+    let old = app.panel_width;
+    app.panel_width = (app.panel_width + delta).clamp(160.0, window_width * 0.8);
+    eprintln!(
+        "[PANEL-DBG] panel resize: window_width={:.1}, delta={:.1}, panel_width {:.1} -> {:.1}",
+        window_width, delta, old, app.panel_width
+    );
+    *force_panel_resize = true;
+}
+
+fn dispatch_palette_action(
+    app: &mut GuiApp,
+    ctx: &egui::Context,
+    id: BindId,
+    intent: &RefCell<Option<InputIntent>>,
+    force_panel_resize: &mut bool,
+) {
+    let window_width = ctx.input(|i| i.content_rect().width());
+    let window_width = if window_width > 100.0 { window_width } else { 1000.0 };
+    let delta = window_width * 0.02;
+
+    match id {
+        BindId::NextGroupByDist => *intent.borrow_mut() = Some(InputIntent::NextGroupByDist),
+        BindId::PrevGroupByDist => *intent.borrow_mut() = Some(InputIntent::PreviousGroupByDist),
+        BindId::Home => *intent.borrow_mut() = Some(InputIntent::Home),
+        BindId::End => *intent.borrow_mut() = Some(InputIntent::End),
+        BindId::NextGroup => *intent.borrow_mut() = Some(InputIntent::NextGroup),
+        BindId::PrevGroup => *intent.borrow_mut() = Some(InputIntent::PrevGroup),
+        BindId::ToggleMark => *intent.borrow_mut() = Some(InputIntent::ToggleMark),
+        BindId::ExecuteDelete => *intent.borrow_mut() = Some(InputIntent::ExecuteDelete),
+        BindId::MoveMarked => open_or_trigger_move(app, false, intent),
+        BindId::MoveMarkedEdit => open_or_trigger_move(app, true, intent),
+        BindId::DeleteImmediate => *intent.borrow_mut() = Some(InputIntent::DeleteImmediate),
+        BindId::ClearRenameTag => *intent.borrow_mut() = Some(InputIntent::ClearRenameTag),
+        BindId::OpenBulkTag => *intent.borrow_mut() = Some(InputIntent::OpenBulkTag),
+        BindId::UndoLastBatchRename => {
+            *intent.borrow_mut() = Some(InputIntent::UndoLastBatchRename);
+        },
+        BindId::Rename => {
+            if app.batch_rename.has_any_tags() || app.state.marked_for_deletion.len() >= 2 {
+                *intent.borrow_mut() = Some(InputIntent::OpenBatchRename { force_all_tags: false });
+            } else {
+                *intent.borrow_mut() = Some(InputIntent::StartRename);
+            }
+        },
+        BindId::OpenBatchRename => {
+            *intent.borrow_mut() = Some(InputIntent::OpenBatchRename { force_all_tags: true });
+        },
+        BindId::RefreshDirCache => *intent.borrow_mut() = Some(InputIntent::RefreshDirCache),
+        BindId::StartSearch => {
+            *intent.borrow_mut() = Some(InputIntent::StartSearch);
+            app.search_input.clear();
+            app.search_focus_requested = false;
+        },
+        BindId::NextSearchResult => *intent.borrow_mut() = Some(InputIntent::NextSearchResult),
+        BindId::PrevSearchResult => *intent.borrow_mut() = Some(InputIntent::PrevSearchResult),
+        BindId::FindInMap => *intent.borrow_mut() = Some(InputIntent::FindInMap),
+        BindId::CycleViewMode => *intent.borrow_mut() = Some(InputIntent::CycleViewMode),
+        BindId::CycleZoom => *intent.borrow_mut() = Some(InputIntent::CycleZoom),
+        BindId::ToggleZoomRelative => *intent.borrow_mut() = Some(InputIntent::ToggleZoomRelative),
+        BindId::RotateCW => *intent.borrow_mut() = Some(InputIntent::RotateCW),
+        BindId::FlipHorizontal => *intent.borrow_mut() = Some(InputIntent::FlipHorizontal),
+        BindId::FlipVertical => *intent.borrow_mut() = Some(InputIntent::FlipVertical),
+        BindId::ResetTransform => *intent.borrow_mut() = Some(InputIntent::ResetTransform),
+        BindId::ToggleFullscreen => *intent.borrow_mut() = Some(InputIntent::ToggleFullscreen),
+        BindId::ToggleSlideshow => *intent.borrow_mut() = Some(InputIntent::ToggleSlideshow),
+        BindId::PinCompareA => *intent.borrow_mut() = Some(InputIntent::PinCompareA),
+        BindId::ToggleCompareAB => *intent.borrow_mut() = Some(InputIntent::ToggleCompareAB),
+        BindId::CycleDiffMode => *intent.borrow_mut() = Some(InputIntent::CycleDiffMode),
+        BindId::ToggleLut => *intent.borrow_mut() = Some(InputIntent::ToggleLut),
+        BindId::CycleLut => *intent.borrow_mut() = Some(InputIntent::CycleLut),
+        BindId::CycleEyedropper => *intent.borrow_mut() = Some(InputIntent::CycleEyedropper),
+        BindId::CycleForensics => *intent.borrow_mut() = Some(InputIntent::CycleForensics),
+        BindId::CycleShadowEnhance => *intent.borrow_mut() = Some(InputIntent::CycleShadowEnhance),
+        BindId::CycleGpuInspection => *intent.borrow_mut() = Some(InputIntent::CycleGpuInspection),
+        BindId::ResetExposure => *intent.borrow_mut() = Some(InputIntent::ResetExposure),
+        BindId::ToggleHistogram => toggle_histogram_mode(app),
+        BindId::ToggleExif => app.show_exif = !app.show_exif,
+        BindId::ToggleGpsMap => cycle_gps_map_panel(app),
+        BindId::ToggleSunTimeSource => toggle_sun_time_source(app),
+        BindId::ToggleRelativeTime => *intent.borrow_mut() = Some(InputIntent::ToggleRelativeTime),
+        BindId::TogglePathVisibility => {
+            *intent.borrow_mut() = Some(InputIntent::TogglePathVisibility);
+        },
+        BindId::ShowSortSelection => *intent.borrow_mut() = Some(InputIntent::ShowSortSelection),
+        BindId::ShrinkPanel => resize_panel_by(app, -delta, window_width, force_panel_resize),
+        BindId::ExpandPanel => resize_panel_by(app, delta, window_width, force_panel_resize),
+        BindId::OpenDirPicker => app.open_dir_picker(),
+        BindId::GoUpDirectory => navigate_up_directory(app),
+        BindId::ToggleFindSimilar => *intent.borrow_mut() = Some(InputIntent::ToggleFindSimilar),
+        BindId::RepivotFindSimilar => *intent.borrow_mut() = Some(InputIntent::RepivotFindSimilar),
+        BindId::ToggleRawStacking => *intent.borrow_mut() = Some(InputIntent::ToggleRawStacking),
+        BindId::CycleStackMember => *intent.borrow_mut() = Some(InputIntent::CycleStackMember),
+        BindId::ToggleTimeline => *intent.borrow_mut() = Some(InputIntent::ToggleTimeline),
+        BindId::IgnoreCurrent => *intent.borrow_mut() = Some(InputIntent::IgnoreCurrent),
+        BindId::IgnoreGroup => *intent.borrow_mut() = Some(InputIntent::IgnoreGroup),
+        BindId::ShortcutsOverlay => app.shortcuts_overlay.toggle(),
+        BindId::Quit => *intent.borrow_mut() = Some(InputIntent::Quit),
+        BindId::PrevItem
+        | BindId::NextItem
+        | BindId::PageUp
+        | BindId::PageDown
+        | BindId::RenameTagRange
+        | BindId::ContextMenu
+        | BindId::PeekCompareA
+        | BindId::AdjustExposure
+        | BindId::PanImage
+        | BindId::CommandPalette
+        | BindId::Escape => {},
     }
 }
 
@@ -794,9 +882,18 @@ pub(super) fn handle_input(
 pub(super) fn handle_dialogs(
     app: &mut GuiApp,
     ctx: &egui::Context,
-    _force_panel_resize: &mut bool,
+    force_panel_resize: &mut bool,
     intent: &RefCell<Option<InputIntent>>,
 ) {
+    if let Some(chosen) = super::palette::render_command_palette(
+        ctx,
+        &mut app.command_palette,
+        app.state.view_mode,
+        app.state.view_mode_flatten,
+    ) {
+        dispatch_palette_action(app, ctx, chosen, intent, force_panel_resize);
+    }
+    super::palette::render_shortcuts_overlay(ctx, &mut app.shortcuts_overlay, app.state.view_mode);
     let rebuild_view_index = |app: &mut GuiApp| {
         if app.state.view_mode
             && let Some(group) = app.state.groups.first()

@@ -7,6 +7,7 @@ mod forensics;
 pub mod gps_map;
 mod gpu_tools;
 pub mod image;
+mod palette;
 mod shadow_enhance;
 mod similar;
 pub mod slideshow;

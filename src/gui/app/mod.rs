@@ -275,6 +275,9 @@ pub struct GuiApp {
     pub(super) shadow_enhance: crate::gui::shadow_enhance::ShadowEnhanceState,
     // Session-scoped category-tagged batch rename state (Alt+1..5, R / Shift+R)
     pub(super) batch_rename: crate::gui::batch_rename::BatchRenameState,
+    // Ctrl+K fuzzy command palette and F1/? shortcuts overlay
+    pub(super) command_palette: crate::gui::palette::CommandPaletteState,
+    pub(super) shortcuts_overlay: crate::gui::palette::ShortcutsOverlayState,
     // Last frame's top-right HUD rect, used so right-clicking the HUD doesn't trigger Peek A
     pub(super) last_hud_rect: Option<egui::Rect>,
 

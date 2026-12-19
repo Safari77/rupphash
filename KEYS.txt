@@ -1,4 +1,4 @@
-PHDUPES GUI KEY COMMANDS
+PHDUPES KEY COMMANDS (generated from src/keybindings.rs)
 ==============================================================================
 
 NAVIGATION
@@ -7,39 +7,30 @@ Arrow Up / Left      : Select previous file
 Arrow Down / Right   : Select next file
 Page Up              : Scroll up one page
 Page Down            : Scroll down one page
-Shift + Page Down    : Jump to the next duplicate group with a larger
-                       Hamming distance (e.g., Dist 0 -> Dist 2)
-Shift + Page Up      : Jumpst the the previous duplicate group
+Shift + Page Down    : Jump to next duplicate group with a larger Hamming distance
+Shift + Page Up      : Jump to previous duplicate group by Hamming distance
 Home                 : Jump to the first file
 End                  : Jump to the last file
-Tab                  : Jump to the next duplicate group (or next smart section
-                       in --view / --view-flatten: day/hour, folder, location, etc.)
-Shift + Tab          : Jump to the previous duplicate group (or previous section)
+Tab                  : Jump to next duplicate group (or next smart section in view mode)
+Shift + Tab          : Jump to previous duplicate group (or previous section)
 
 FILE OPERATIONS
 ------------------------------------------------------------------------------
 Space                : Toggle "Mark" status (for bulk deletion/moving)
 D                    : Execute deletion of ALL marked files (with confirm)
 M                    : Move ALL marked files to target dir (with confirm)
-                       Use --move-marked parameter or enter dest directory
-                       when prompted.
-Shift-M              : Force re-enter Move target directory even if already set
+                       Use --move-marked parameter or enter dest directory when prompted.
+Shift + M            : Force re-enter Move target directory even if already set
 Delete               : Delete the currently selected file immediately
 Alt + 1..5           : Toggle rename category tag [1]..[5] on current file/stack
-                       (independent of Space mark; session-only)
+                       Independent of Space mark; session-only.
 Alt + 0              : Clear rename category tag on current file/stack
-Ctrl + A             : Open Bulk Tag dialog (assign tag [1]..[5], clear tags, or
-                       mark [M] across all visible files, group, or search results,
-                       with optional case-insensitive filename regex)
-Ctrl + Z             : Undo the most recent batch rename (best-effort; reports any
-                       files that could not be restored)
-R                    : Rename currently selected file/stack, OR open Batch Rename
-                       dialog when files are tagged (Alt+1..5) or >=2 files are marked
+Ctrl + A             : Open Bulk Tag dialog (tag [1]..[5], clear tags, or mark [M] with regex)
+Ctrl + Z             : Undo the most recent batch rename (best-effort)
+R                    : Rename current file/stack, or open Batch Rename when tagged/marked
 Shift + R            : Open Batch Rename / Session Tag Rules dialog anytime
-                       (pre-define tag prefixes & suffix rules for the session)
 Ctrl + L             : Reload/Rescan the file list
-Right-Click (List)   : Open context menu (Pin Compare [A], Rename, Rename Tag,
-                       Batch Rename, Copy full path, Delete)
+Right-Click (List)   : Open context menu (Pin Compare [A], Rename, Tag, Copy, Delete)
 
 SEARCH
 ------------------------------------------------------------------------------
@@ -56,45 +47,33 @@ X                    : Toggle Zoom Type (Absolute vs Relative to window)
 O                    : Rotate image 90° Clockwise (Visual only)
 Y                    : Flip image horizontally
 U                    : Flip image vertically
-Backspace            : Reset manual state of rotations and flips
-                     : States are remembered for each file individually
+Backspace            : Reset manual state of rotations and flips (remembered per file)
 F                    : Toggle Fullscreen mode
 S                    : Toggle Slideshow (Pause/Resume)
 1                    : Pin / Unpin current image as Compare Reference [A]
-2                    : Toggle selection between Reference [A] and partner B (or previous
-                       image when unpinned), with synced zoom & pan across groups
-Ctrl + 2             : Cycle GPU Difference Highlight Mode (Off -> Switch Diff Pulse ->
-                       Diff Heatmap Overlay -> Diff Heatmap Isolated -> Blink Comparator)
+2                    : Toggle selection between Reference [A] and partner B (synced zoom & pan)
+Ctrl + 2             : Cycle GPU Difference Highlight Mode (Pulse -> Overlay -> Isolated -> Blink)
 Hold Right-Click     : Instant in-place Peek at Reference [A] / previous image (on canvas)
 3                    : Toggle 3D LUT on/off (--3dlut; intensity slider in top-right HUD)
 4                    : Load next 3D LUT
-5                    : Cycle Pixel Inspector / Eyedropper (1px -> 5px circle avg -> Off;
-                       click image to copy hex color)
-6                    : Cycle Digital Image Forensics mode (Noise Inconsistency Standard ->
-                       Noise Inconsistency Hardened [saturation masking + sliding window] ->
-                       Wavelet Multi-Scale [À Trous noise & upscaling/inpainting map] ->
-                       Residual Spectrum [À Trous w₀ pre-filtered 2D DCT periodicity + inset] ->
-                       Clone Patch Detection [optional Illum-Invariant w₁+w₂ NCC toggle] -> Off)
-8                    : Cycle Wavelet Shadow Contrast / HDR Enhancement level
-                       (Subtle -> Medium -> Strong -> Off; interactive HUD sliders & PNG export)
-L                    : Cycle GPU Inspection overlay (Focus Peaking Sobel ->
-                       Highlight/Shadow Clipping Zebras + Live Exposure -> Off)
+5                    : Cycle Pixel Inspector / Eyedropper (1px -> 5px circle avg -> Off)
+                       Click image to copy hex color.
+6                    : Cycle Digital Image Forensics mode (Noise -> Hardened -> Wavelet -> Spectrum -> Clone -> Off)
+8                    : Cycle Wavelet Shadow Contrast / HDR Enhancement (Subtle -> Medium -> Strong -> Off)
+L                    : Cycle GPU Inspection (Focus Peaking Sobel -> Clipping Zebras + Exposure -> Off)
 [ / ]                : Adjust Live Exposure by -0.25 / +0.25 EV (in Zebras+Exposure mode)
 0                    : Reset Live Exposure to 0.00 EV (in Zebras+Exposure mode)
 Mouse Drag           : Pan image (when zoomed in)
 
 INFO OVERLAYS & DISPLAY
 ------------------------------------------------------------------------------
-I                    : Toggle Histogram overlay
+I                    : Toggle Histogram overlay (Standard -> Proportional -> Off)
 E                    : Toggle EXIF Info overlay
-N                    : Open GPS Map panel; Press again to connect markers with line;
-                       Press a third time to close
-G                    : Toggle EXIF Local time/GPS (UTC) in Solar Position calcs
+N                    : Cycle GPS Map panel (Map -> Map + Path Lines -> Off)
+G                    : Toggle EXIF Local time / GPS (UTC) in Solar Position calculations
 H                    : Toggle Relative Times (e.g., "1h 20s ago" vs absolute date)
 P                    : Toggle Path Visibility depth in the sidebar
-T                    : Open Sort Order menu (View mode: Name, Date, Size, Resolution,
-                       EXIF Date, Random, Location; Duplicate mode: separate Group
-                       Order & Within-Group File Order + Save as Default to phdupes.conf)
+T                    : Open Sort Order menu
 
 INTERFACE LAYOUT
 ------------------------------------------------------------------------------
@@ -105,24 +84,47 @@ VIEW MODE SPECIFIC (View Mode, --view / --view-flatten)
 ------------------------------------------------------------------------------
 C                    : Open Directory Picker to change folders
 . (Period)           : Go up one directory level
-J                    : Toggle Find Similar to current image (filters file list
-                       in-place by dihedral PDQ Hamming distance; Esc also exits)
+J                    : Toggle Find Similar to current image (filters in-place by PDQ distance)
 Shift + J            : Re-pivot Find Similar onto the currently selected match
 K                    : Toggle RAW + companion (JPEG/HEIC/JXL) stacking on/off
-                       (Mark, Delete, Move, and Rename apply to the whole stack;
-                       also configurable via --stack-raw or [gui] stack_raw)
 Shift + K            : Flip active image within the selected stack (RAW <-> companion)
-7                    : Toggle Timeline / Date Scrubber bar (auto-shown in
-                       --view-flatten when sorted by date/exif-date)
+7                    : Toggle Timeline / Date Scrubber bar
 
 DUPLICATE MODE SPECIFIC (--use-gui)
 ------------------------------------------------------------------------------
-Q                    : Adds selected/marked images into persistent ignore DB, these
-                       images are not shown in the Group list. See also --show-ignored --unignore
-Shift + Q            : Same as Q but for the whole Group.
+Q                    : Add selected/marked images to persistent ignore DB
+                       See also --show-ignored and --unignore.
+Shift + Q            : Add all images in current duplicate group to persistent ignore DB
 
 SYSTEM
 ------------------------------------------------------------------------------
-Esc                  : Cancel current action / Close dialogs / Clear Diff Mode,
-                       Forensics Mode, Shadow Enhancement, or unpin Compare [A] / Quit app
-Alt+F4               : Quit application and save state
+Ctrl + K             : Open fuzzy Command Palette
+F1 / ?               : Toggle keyboard shortcuts cheat sheet overlay
+Esc                  : Cancel action / Close overlay or dialog / Clear active tool / Quit app
+Ctrl + Q / Alt+F4    : Quit application and save state
+
+TUI MODE (--use-tui)
+------------------------------------------------------------------------------
+Up                   : Select previous file
+Down                 : Select next file
+Page Up              : Scroll up one page
+Page Down            : Scroll down one page
+Shift + Page Down    : Jump to next duplicate group with a larger Hamming distance
+Shift + Page Up      : Jump to previous duplicate group by Hamming distance
+Home                 : Jump to the first file
+End                  : Jump to the last file
+Tab                  : Jump to next duplicate group (or next smart section in view mode)
+Shift + Tab          : Jump to previous duplicate group (or previous section)
+Space                : Toggle "Mark" status (for bulk deletion/moving)
+d / Delete           : Execute deletion of ALL marked files (with confirm)
+m                    : Move ALL marked files to target dir (with confirm)
+r                    : Rename current file/stack, or open Batch Rename when tagged/marked
+Ctrl + f             : Open Advanced Search dialog
+F3 / n               : Jump to next search result
+Shift + F3 / N       : Jump to previous search result
+x                    : Toggle Zoom Type (Absolute vs Relative to window)
+h                    : Toggle Relative Times (e.g., "1h 20s ago" vs absolute date)
+p                    : Toggle Path Visibility depth in the sidebar
+s                    : Open Sort Order menu
+F1 / ?               : Toggle keyboard shortcuts cheat sheet overlay
+q / Esc              : Quit application and save state
