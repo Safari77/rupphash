@@ -1478,6 +1478,68 @@ impl GuiApp {
         }
 
         central_panel.show(ui, |ui| {
+            if self.thumb_grid.enabled {
+                let active_g = self.state.current_group_idx;
+                let active_f = self.state.current_file_idx;
+                let view_mode = self.state.view_mode;
+                let group_only = !view_mode && self.thumb_grid.current_group_only;
+                let mut items = Vec::new();
+                for (g_idx, group) in self.state.groups.iter().enumerate() {
+                    if group_only && g_idx != active_g {
+                        continue;
+                    }
+                    for (f_idx, file) in group.iter().enumerate() {
+                        items.push(crate::gui::thumb_grid::GridTileItem {
+                            g_idx,
+                            f_idx,
+                            file,
+                            is_selected: self.dir_selection_idx.is_none()
+                                && g_idx == active_g
+                                && f_idx == active_f,
+                            is_marked: self.state.marked_for_deletion.contains(&file.path),
+                            rename_tag: self.batch_rename.tag_for(&file.path),
+                            move_tag: self.move_buckets.tag_for(&file.path),
+                            rating: self.rating_for_hash(&file.content_hash),
+                            badge_text: None,
+                        });
+                    }
+                }
+                let actions = crate::gui::thumb_grid::render_thumbnail_grid(
+                    ui,
+                    ctx,
+                    &mut self.thumb_grid,
+                    &items,
+                    view_mode,
+                    active_g,
+                );
+                if let Some((g_idx, f_idx)) = actions.open_full {
+                    self.dir_selection_idx = None;
+                    self.state.current_group_idx = g_idx;
+                    self.state.current_file_idx = f_idx;
+                    self.state.selection_changed = true;
+                    self.thumb_grid.enabled = false;
+                } else if let Some((g_idx, f_idx)) = actions.select {
+                    self.dir_selection_idx = None;
+                    self.state.current_group_idx = g_idx;
+                    self.state.current_file_idx = f_idx;
+                    self.state.selection_changed = true;
+                } else if let Some((g_idx, f_idx)) = actions.toggle_mark
+                    && let Some(path) = self
+                        .state
+                        .groups
+                        .get(g_idx)
+                        .and_then(|g| g.get(f_idx))
+                        .map(|f| f.path.clone())
+                    && !self.state.marked_for_deletion.remove(&path)
+                {
+                    self.state.marked_for_deletion.insert(path);
+                }
+                if actions.close_grid {
+                    self.thumb_grid.enabled = false;
+                }
+                return;
+            }
+
             let available_rect = ui.available_rect_before_wrap();
             let legend_current_path = current_image_path.clone();
             let mut gpu_hud_rect: Option<egui::Rect> = None;

@@ -1,0 +1,437 @@
+use std::{
+    collections::{HashMap, HashSet, VecDeque},
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+};
+
+use crossbeam_channel::{Receiver, Sender, unbounded};
+use eframe::egui;
+
+use crate::FileMetadata;
+
+pub(super) const THUMB_GRID_MAX_SIDE: u32 = 320;
+const MAX_GRID_TEXTURES: usize = 400;
+const WORKER_COUNT: usize = 3;
+
+type DecodeOutcome = (PathBuf, Result<egui::ColorImage, String>);
+
+/// Background thumbnail cache + virtualized grid state for the right central panel.
+pub(super) struct ThumbGridState {
+    pub enabled: bool,
+    pub tile_size: f32,
+    pub current_group_only: bool,
+    pub scroll_to_selected: bool,
+    textures: HashMap<PathBuf, egui::TextureHandle>,
+    lru: VecDeque<PathBuf>,
+    failed: HashSet<PathBuf>,
+    pending: HashSet<PathBuf>,
+    req_tx: Option<Sender<PathBuf>>,
+    res_rx: Option<Receiver<DecodeOutcome>>,
+}
+
+impl Default for ThumbGridState {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            tile_size: 180.0,
+            current_group_only: false,
+            scroll_to_selected: false,
+            textures: HashMap::new(),
+            lru: VecDeque::new(),
+            failed: HashSet::new(),
+            pending: HashSet::new(),
+            req_tx: None,
+            res_rx: None,
+        }
+    }
+}
+
+impl ThumbGridState {
+    pub fn toggle(&mut self) -> bool {
+        self.enabled = !self.enabled;
+        if self.enabled {
+            self.scroll_to_selected = true;
+        }
+        self.enabled
+    }
+
+    pub fn invalidate_path(&mut self, path: &Path) {
+        self.textures.remove(path);
+        self.failed.remove(path);
+        self.lru.retain(|p| p != path);
+    }
+
+    pub fn rename_path(&mut self, old_path: &Path, new_path: &Path) {
+        if let Some(tex) = self.textures.remove(old_path) {
+            self.textures.insert(new_path.to_path_buf(), tex);
+        }
+        if self.failed.remove(old_path) {
+            self.failed.insert(new_path.to_path_buf());
+        }
+        for p in &mut self.lru {
+            if p == old_path {
+                *p = new_path.to_path_buf();
+            }
+        }
+    }
+
+    fn ensure_workers(&mut self, ctx: &egui::Context) {
+        if self.req_tx.is_some() {
+            return;
+        }
+        let (req_tx, req_rx) = unbounded::<PathBuf>();
+        let (res_tx, res_rx) = unbounded::<DecodeOutcome>();
+        let shared_rx = Arc::new(Mutex::new(req_rx));
+
+        for worker_idx in 0..WORKER_COUNT {
+            let rx = Arc::clone(&shared_rx);
+            let tx = res_tx.clone();
+            let egui_ctx = ctx.clone();
+            let _ = std::thread::Builder::new()
+                .name(format!("phdupes-grid-thumb-{worker_idx}"))
+                .spawn(move || {
+                    loop {
+                        let next_path = {
+                            let Ok(guard) = rx.lock() else {
+                                return;
+                            };
+                            guard.recv()
+                        };
+                        let Ok(path) = next_path else {
+                            return;
+                        };
+                        let decoded =
+                            super::image::load_preview_thumbnail(&path, THUMB_GRID_MAX_SIDE);
+                        if tx.send((path, decoded)).is_err() {
+                            return;
+                        }
+                        egui_ctx.request_repaint();
+                    }
+                });
+        }
+
+        self.req_tx = Some(req_tx);
+        self.res_rx = Some(res_rx);
+    }
+
+    pub fn poll(&mut self, ctx: &egui::Context) {
+        let Some(ref rx) = self.res_rx else {
+            return;
+        };
+        while let Ok((path, outcome)) = rx.try_recv() {
+            self.pending.remove(&path);
+            match outcome {
+                Ok(color_img) => {
+                    while self.textures.len() >= MAX_GRID_TEXTURES {
+                        if let Some(evicted) = self.lru.pop_front() {
+                            self.textures.remove(&evicted);
+                        } else {
+                            break;
+                        }
+                    }
+                    let tex_name = format!("grid_thumb:{}", path.display());
+                    let handle =
+                        ctx.load_texture(tex_name, color_img, egui::TextureOptions::LINEAR);
+                    self.textures.insert(path.clone(), handle);
+                    self.lru.push_back(path);
+                },
+                Err(_) => {
+                    self.failed.insert(path);
+                },
+            }
+        }
+    }
+
+    fn request(&mut self, path: &Path, ctx: &egui::Context) {
+        if self.textures.contains_key(path)
+            || self.failed.contains(path)
+            || self.pending.contains(path)
+        {
+            return;
+        }
+        self.ensure_workers(ctx);
+        if let Some(ref tx) = self.req_tx
+            && tx.send(path.to_path_buf()).is_ok()
+        {
+            self.pending.insert(path.to_path_buf());
+        }
+    }
+}
+
+pub(super) struct GridTileItem<'a> {
+    pub g_idx: usize,
+    pub f_idx: usize,
+    pub file: &'a FileMetadata,
+    pub is_selected: bool,
+    pub is_marked: bool,
+    pub rename_tag: Option<u8>,
+    pub move_tag: Option<u8>,
+    pub rating: u8,
+    pub badge_text: Option<String>,
+}
+
+#[derive(Debug, Default)]
+pub(super) struct ThumbGridActions {
+    pub select: Option<(usize, usize)>,
+    pub open_full: Option<(usize, usize)>,
+    pub toggle_mark: Option<(usize, usize)>,
+    pub close_grid: bool,
+}
+
+/// Compute column count and row count for a virtualized thumbnail grid.
+#[must_use]
+pub(super) fn grid_layout(
+    total_items: usize,
+    available_width: f32,
+    tile_size: f32,
+) -> (usize, usize) {
+    let spacing = 8.0;
+    let cell_w = tile_size + spacing;
+    let cols = ((available_width + spacing) / cell_w).floor().max(1.0) as usize;
+    let rows = total_items.div_ceil(cols);
+    (cols, rows)
+}
+
+/// Renders the virtualized Thumbnail Grid / Contact Sheet inside the full right central panel.
+pub(super) fn render_thumbnail_grid(
+    ui: &mut egui::Ui,
+    ctx: &egui::Context,
+    grid: &mut ThumbGridState,
+    items: &[GridTileItem<'_>],
+    view_mode: bool,
+    active_group_idx: usize,
+) -> ThumbGridActions {
+    grid.poll(ctx);
+    let mut actions = ThumbGridActions::default();
+
+    // Top toolbar
+    ui.horizontal(|ui| {
+        ui.label(egui::RichText::new("Thumbnail Grid").strong());
+        ui.label(
+            egui::RichText::new(format!("({} images)", items.len()))
+                .small()
+                .color(egui::Color32::GRAY),
+        );
+        ui.separator();
+        ui.label(egui::RichText::new("Size:").small());
+        ui.add(egui::Slider::new(&mut grid.tile_size, 110.0..=360.0).show_value(false));
+        if !view_mode {
+            ui.separator();
+            ui.checkbox(
+                &mut grid.current_group_only,
+                format!("Group {} only", active_group_idx.saturating_add(1)),
+            );
+        }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui.small_button("Full View (9 / Enter)").clicked() {
+                actions.close_grid = true;
+            }
+        });
+    });
+    ui.separator();
+
+    if items.is_empty() {
+        ui.centered_and_justified(|ui| {
+            ui.label(egui::RichText::new("No images to display.").color(egui::Color32::GRAY));
+        });
+        return actions;
+    }
+
+    let spacing = 8.0;
+    let caption_h = 34.0;
+    let tile_size = grid.tile_size.clamp(110.0, 360.0);
+    let avail_w = ui.available_width().max(tile_size);
+    let (cols, total_rows) = grid_layout(items.len(), avail_w, tile_size);
+    let row_h = tile_size + caption_h + spacing;
+
+    let mut scroll =
+        egui::ScrollArea::vertical().id_salt("central_thumb_grid").auto_shrink([false, false]);
+    if grid.scroll_to_selected
+        && let Some(sel_pos) = items.iter().position(|it| it.is_selected)
+    {
+        let sel_row = sel_pos / cols;
+        scroll = scroll.vertical_scroll_offset((sel_row as f32 * row_h - row_h).max(0.0));
+        grid.scroll_to_selected = false;
+    }
+
+    scroll.show_rows(ui, row_h, total_rows, |ui, row_range| {
+        for row_idx in row_range {
+            let start = row_idx.saturating_mul(cols);
+            let end = start.saturating_add(cols).min(items.len());
+            let Some(row_slice) = items.get(start..end) else {
+                continue;
+            };
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = spacing;
+                for item in row_slice {
+                    grid.request(&item.file.path, ctx);
+                    let border_col = if item.is_selected {
+                        egui::Color32::from_rgb(70, 200, 255)
+                    } else if item.is_marked {
+                        egui::Color32::MAGENTA
+                    } else {
+                        egui::Color32::from_gray(55)
+                    };
+                    let fill_col = if item.is_selected {
+                        egui::Color32::from_rgb(28, 52, 70)
+                    } else if item.is_marked {
+                        egui::Color32::from_rgb(56, 26, 52)
+                    } else {
+                        egui::Color32::from_rgb(28, 30, 36)
+                    };
+
+                    let (rect, resp) = ui.allocate_exact_size(
+                        egui::vec2(tile_size, tile_size + caption_h),
+                        egui::Sense::click(),
+                    );
+                    let painter = ui.painter();
+                    painter.rect_filled(rect, 5.0, fill_col);
+                    painter.rect_stroke(
+                        rect,
+                        5.0,
+                        egui::Stroke::new(if item.is_selected { 2.0 } else { 1.0 }, border_col),
+                        egui::StrokeKind::Inside,
+                    );
+
+                    let img_area = egui::Rect::from_min_size(
+                        rect.min + egui::vec2(4.0, 4.0),
+                        egui::vec2((tile_size - 8.0).max(16.0), (tile_size - 8.0).max(16.0)),
+                    );
+
+                    if let Some(tex) = grid.textures.get(&item.file.path) {
+                        let [tw, th] = tex.resolution();
+                        let aspect = if th > 0 { tw as f32 / th as f32 } else { 1.0 };
+                        let box_aspect = img_area.width() / img_area.height().max(1.0);
+                        let fit_size = if aspect > box_aspect {
+                            egui::vec2(img_area.width(), img_area.width() / aspect.max(0.01))
+                        } else {
+                            egui::vec2(img_area.height() * aspect, img_area.height())
+                        };
+                        let fit_rect = egui::Rect::from_center_size(img_area.center(), fit_size);
+                        painter.image(
+                            tex.id(),
+                            fit_rect,
+                            egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                            egui::Color32::WHITE,
+                        );
+                    } else if grid.failed.contains(&item.file.path) {
+                        painter.text(
+                            img_area.center(),
+                            egui::Align2::CENTER_CENTER,
+                            "Preview\nunavailable",
+                            egui::FontId::proportional(11.0),
+                            egui::Color32::from_rgb(200, 110, 110),
+                        );
+                    } else {
+                        painter.text(
+                            img_area.center(),
+                            egui::Align2::CENTER_CENTER,
+                            "Loading...",
+                            egui::FontId::proportional(11.0),
+                            egui::Color32::from_gray(130),
+                        );
+                    }
+
+                    // Top-left compact badge chips (group index / tags / sharpness)
+                    let mut chip_x = img_area.min.x + 2.0;
+                    let chip_y = img_area.min.y + 2.0;
+                    let mut draw_chip = |text: &str, col: egui::Color32| {
+                        let galley = painter.layout_no_wrap(
+                            text.to_string(),
+                            egui::FontId::monospace(10.0),
+                            col,
+                        );
+                        let chip_rect = egui::Rect::from_min_size(
+                            egui::pos2(chip_x, chip_y),
+                            galley.size() + egui::vec2(6.0, 2.0),
+                        );
+                        painter.rect_filled(chip_rect, 3.0, egui::Color32::from_black_alpha(190));
+                        painter.galley(chip_rect.min + egui::vec2(3.0, 1.0), galley, col);
+                        chip_x = chip_rect.max.x + 3.0;
+                    };
+                    if !view_mode && !grid.current_group_only {
+                        draw_chip(
+                            &format!("G{}", item.g_idx.saturating_add(1)),
+                            egui::Color32::from_rgb(170, 210, 255),
+                        );
+                    }
+                    if let Some(t) = item.rename_tag {
+                        draw_chip(&format!("[{t}]"), crate::gui::batch_rename::tag_color(t));
+                    }
+                    if let Some(mt) = item.move_tag {
+                        draw_chip(&format!("[M{mt}]"), crate::gui::alt_modes::move_slot_color(mt));
+                    }
+                    if let Some(ref b) = item.badge_text {
+                        draw_chip(b, egui::Color32::from_rgb(120, 240, 150));
+                    }
+
+                    // Caption lines: filename + stars/mark
+                    let cap_rect = egui::Rect::from_min_size(
+                        egui::pos2(rect.min.x + 5.0, img_area.max.y + 2.0),
+                        egui::vec2((tile_size - 10.0).max(16.0), caption_h - 4.0),
+                    );
+                    let fname = item.file.path.file_name().unwrap_or_default().to_string_lossy();
+                    let name_galley = painter.layout(
+                        fname.into_owned(),
+                        egui::FontId::monospace(10.0),
+                        if item.is_selected {
+                            egui::Color32::WHITE
+                        } else {
+                            egui::Color32::from_gray(215)
+                        },
+                        cap_rect.width(),
+                    );
+                    painter.with_clip_rect(cap_rect).galley(
+                        cap_rect.min,
+                        name_galley,
+                        egui::Color32::WHITE,
+                    );
+
+                    let meta_y = cap_rect.min.y + 14.0;
+                    if item.rating > 0 {
+                        let stars = crate::gui::alt_modes::rating_stars_text(item.rating);
+                        painter.text(
+                            egui::pos2(cap_rect.min.x, meta_y),
+                            egui::Align2::LEFT_TOP,
+                            stars.trim_end(),
+                            egui::FontId::monospace(10.0),
+                            egui::Color32::from_rgb(255, 205, 85),
+                        );
+                    }
+                    if item.is_marked {
+                        painter.text(
+                            egui::pos2(cap_rect.max.x, meta_y),
+                            egui::Align2::RIGHT_TOP,
+                            "[M]",
+                            egui::FontId::monospace(10.0),
+                            egui::Color32::MAGENTA,
+                        );
+                    }
+
+                    if resp.double_clicked() {
+                        actions.open_full = Some((item.g_idx, item.f_idx));
+                    } else if resp.clicked() {
+                        actions.select = Some((item.g_idx, item.f_idx));
+                    } else if resp.middle_clicked() {
+                        actions.toggle_mark = Some((item.g_idx, item.f_idx));
+                    }
+                }
+            });
+            ui.add_space(spacing);
+        }
+    });
+
+    actions
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn grid_layout_computes_columns_and_rows() {
+        assert_eq!(grid_layout(0, 800.0, 180.0), (4, 0));
+        assert_eq!(grid_layout(10, 800.0, 180.0), (4, 3));
+        assert_eq!(grid_layout(5, 100.0, 180.0), (1, 5));
+    }
+}

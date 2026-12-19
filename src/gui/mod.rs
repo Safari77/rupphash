@@ -13,6 +13,7 @@ mod shadow_enhance;
 mod similar;
 pub mod slideshow;
 mod stacking;
+mod thumb_grid;
 mod timeline;
 
 pub use app::GuiApp;

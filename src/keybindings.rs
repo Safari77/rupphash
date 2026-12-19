@@ -117,6 +117,7 @@ pub enum KeyId {
     Num6,
     Num7,
     Num8,
+    Num9,
     Char(char),
     F1,
     F3,
@@ -152,6 +153,7 @@ impl KeyId {
             Self::Num6 => Some(egui::Key::Num6),
             Self::Num7 => Some(egui::Key::Num7),
             Self::Num8 => Some(egui::Key::Num8),
+            Self::Num9 => Some(egui::Key::Num9),
             Self::Char(c) => match c.to_ascii_uppercase() {
                 'A' => Some(egui::Key::A),
                 'B' => Some(egui::Key::B),
@@ -222,6 +224,7 @@ impl KeyId {
             Self::Num6 => code == KeyCode::Char('6'),
             Self::Num7 => code == KeyCode::Char('7'),
             Self::Num8 => code == KeyCode::Char('8'),
+            Self::Num9 => code == KeyCode::Char('9'),
             Self::Char(c) => match code {
                 KeyCode::Char(actual) => {
                     if want.shift && !want.ctrl && !want.alt {
@@ -361,6 +364,7 @@ pub enum BindId {
     CycleEyedropper,
     CycleForensics,
     CycleShadowEnhance,
+    ToggleThumbGrid,
     CycleGpuInspection,
     AdjustExposure,
     ResetExposure,
@@ -1118,6 +1122,23 @@ pub const KEYBINDINGS: &[Keybinding] = &[
         title: "Cycle Shadow Contrast / HDR",
         description: "Cycle Wavelet Shadow Contrast / HDR Enhancement (Subtle -> Medium -> Strong -> Off)",
         notes: &[],
+        palette_visible: true,
+    },
+    Keybinding {
+        id: BindId::ToggleThumbGrid,
+        section: KeySection::Viewing,
+        scope: ModeScope::All,
+        gui_key: Some(KeySpec::new(KeyId::Num9, Mods::NONE)),
+        gui_alt_key: None,
+        gui_label: Some("9"),
+        tui_key: None,
+        tui_alt_key: None,
+        tui_label: None,
+        title: "Toggle Thumbnail Grid",
+        description: "Toggle full right-panel Thumbnail Grid / Contact Sheet view",
+        notes: &[
+            "Click selects, double-click or Enter opens full image, middle-click toggles Mark.",
+        ],
         palette_visible: true,
     },
     Keybinding {

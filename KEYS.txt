@@ -62,6 +62,8 @@ Hold Right-Click     : Instant in-place Peek at Reference [A] / previous image (
                        Click image to copy hex color.
 6                    : Cycle Digital Image Forensics mode (Noise -> Hardened -> Wavelet -> Spectrum -> Clone -> Off)
 8                    : Cycle Wavelet Shadow Contrast / HDR Enhancement (Subtle -> Medium -> Strong -> Off)
+9                    : Toggle full right-panel Thumbnail Grid / Contact Sheet view
+                       Click selects, double-click or Enter opens full image, middle-click toggles Mark.
 L                    : Cycle GPU Inspection (Focus Peaking Sobel -> Clipping Zebras + Exposure -> Off)
 [ / ]                : Adjust Live Exposure by -0.25 / +0.25 EV (in Zebras+Exposure mode)
 0                    : Reset Live Exposure to 0.00 EV (in Zebras+Exposure mode)

@@ -96,6 +96,9 @@ pub(super) fn handle_input(
             app.exit_similar_filter();
         } else if app.search_filter.is_some() {
             app.clear_search_filter();
+        } else if app.thumb_grid.enabled {
+            app.thumb_grid.enabled = false;
+            app.set_status("Thumbnail Grid: Off".to_string(), false);
         } else if app.compare.has_active_state() {
             if let Some(msg) = app.compare.clear_on_escape() {
                 app.set_status(msg.to_string(), false);
@@ -235,8 +238,14 @@ pub(super) fn handle_input(
             }
         }
 
-        // Handle Enter to open selected directory (disabled in flatten mode)
+        // Handle Enter to open selected directory (disabled in flatten mode) or exit Thumbnail Grid
         if ctx.input(|i| i.key_pressed(egui::Key::Enter))
+            && app.thumb_grid.enabled
+            && app.dir_selection_idx.is_none()
+        {
+            app.thumb_grid.enabled = false;
+            app.set_status("Thumbnail Grid: Off".to_string(), false);
+        } else if ctx.input(|i| i.key_pressed(egui::Key::Enter))
             && app.state.view_mode
             && !app.state.view_mode_flatten
             && let Some(dir_idx) = app.dir_selection_idx
@@ -538,6 +547,13 @@ pub(super) fn handle_input(
             && !app.show_dir_picker
         {
             *intent.borrow_mut() = Some(InputIntent::CycleShadowEnhance);
+        }
+        if ctx.input(|i| pressed_gui(i, BindId::ToggleThumbGrid))
+            && !app.state.is_any_dialog_open()
+            && !app.show_move_input
+            && !app.show_dir_picker
+        {
+            *intent.borrow_mut() = Some(InputIntent::ToggleThumbGrid);
         }
         if app.gpu_tools.inspection == super::gpu_tools::GpuInspectionMode::ZebrasExposure
             && !app.state.is_any_dialog_open()
@@ -863,6 +879,7 @@ fn dispatch_palette_action(
         BindId::CycleEyedropper => *intent.borrow_mut() = Some(InputIntent::CycleEyedropper),
         BindId::CycleForensics => *intent.borrow_mut() = Some(InputIntent::CycleForensics),
         BindId::CycleShadowEnhance => *intent.borrow_mut() = Some(InputIntent::CycleShadowEnhance),
+        BindId::ToggleThumbGrid => *intent.borrow_mut() = Some(InputIntent::ToggleThumbGrid),
         BindId::CycleGpuInspection => *intent.borrow_mut() = Some(InputIntent::CycleGpuInspection),
         BindId::ResetExposure => *intent.borrow_mut() = Some(InputIntent::ResetExposure),
         BindId::ToggleHistogram => toggle_histogram_mode(app),
@@ -1297,6 +1314,13 @@ pub(super) fn handle_dialogs(
             InputIntent::CycleShadowEnhance => {
                 let next_preset = app.shadow_enhance.cycle_preset();
                 app.set_status(format!("Shadow Contrast: {}", next_preset.full_name()), false);
+            },
+            InputIntent::ToggleThumbGrid => {
+                let on = app.thumb_grid.toggle();
+                app.set_status(
+                    format!("Thumbnail Grid: {}", if on { "On (9 / Esc to exit)" } else { "Off" }),
+                    false,
+                );
             },
             InputIntent::PinCompareA => {
                 app.pin_compare_a_current();

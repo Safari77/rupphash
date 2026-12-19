@@ -307,6 +307,8 @@ pub struct GuiApp {
     pub(super) alt_tag_mode: crate::gui::alt_modes::AltTagMode,
     pub(super) move_buckets: crate::gui::alt_modes::MoveBucketsState,
     pub(super) ratings_cache: HashMap<[u8; 32], u8>,
+    // Right-panel virtualized Thumbnail Grid / Contact Sheet state (key '9')
+    pub(super) thumb_grid: crate::gui::thumb_grid::ThumbGridState,
     // Most recent undoable move operation and which undo kind Ctrl+Z triggers next
     pub(super) last_move_undo: Option<MoveUndoState>,
     pub(super) last_undo_kind: LastUndoKind,

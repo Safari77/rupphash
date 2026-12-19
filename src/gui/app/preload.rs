@@ -203,6 +203,7 @@ impl GuiApp {
         self.shadow_enhance.rename_path(old_path, new_path);
         self.batch_rename.migrate_path(old_path, new_path);
         self.move_buckets.migrate_path(old_path, new_path);
+        self.thumb_grid.rename_path(old_path, new_path);
         self.clear_retry_state_for_path(old_path);
     }
 
@@ -211,6 +212,7 @@ impl GuiApp {
         self.gpu_cache.remove(path);
         self.pixel_cache.remove(path);
         self.forensics.remove_path(path);
+        self.thumb_grid.invalidate_path(path);
         self.shadow_enhance.remove_path(path);
         self.animation_cache.remove(path);
         self.cached_histogram.remove(path);
