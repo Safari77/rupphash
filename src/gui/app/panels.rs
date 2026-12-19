@@ -710,12 +710,24 @@ impl GuiApp {
             egui::RichText::new(s).size(10.0).family(egui::FontFamily::Monospace).color(meta_color)
         };
 
+        let star_rating = self.rating_for_hash(&file.content_hash);
+        let star_badge = crate::gui::alt_modes::rating_stars_text(star_rating);
+
         ui.scope_builder(
             egui::UiBuilder::new()
                 .max_rect(r_date)
                 .layout(egui::Layout::left_to_right(egui::Align::Center)),
             |ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
                 ui.label(make_text(time_str));
+                if star_rating > 0 {
+                    ui.label(
+                        egui::RichText::new(star_badge.trim_end())
+                            .size(10.0)
+                            .family(egui::FontFamily::Monospace)
+                            .color(egui::Color32::from_rgb(255, 205, 85)),
+                    );
+                }
             },
         );
 
@@ -1024,8 +1036,6 @@ impl GuiApp {
                     let tag_badge = rename_tag.map(|t| format!("[{t}] ")).unwrap_or_default();
                     let move_tag = self.move_buckets.tag_for(&file.path);
                     let move_badge = move_tag.map(|t| format!("[M{t}] ")).unwrap_or_default();
-                    let star_rating = self.rating_for_hash(&file.content_hash);
-                    let star_badge = crate::gui::alt_modes::rating_stars_text(star_rating);
                     let is_pinned_a = self.compare.is_pinned_a(&file.path);
                     let pin_badge = if is_pinned_a { "[A] " } else { "" };
 
@@ -1061,8 +1071,8 @@ impl GuiApp {
                     let font_id = egui::TextStyle::Monospace.resolve(ui.style());
                     let marker_galley = ui.painter().layout_no_wrap(
                         format!(
-                            "{}{}{}{}{}{}",
-                            marker_text, quality_flag, tag_badge, move_badge, star_badge, pin_badge
+                            "{}{}{}{}{}",
+                            marker_text, quality_flag, tag_badge, move_badge, pin_badge
                         ),
                         font_id.clone(),
                         egui::Color32::WHITE,
@@ -1146,13 +1156,6 @@ impl GuiApp {
                                         .family(egui::FontFamily::Monospace)
                                         .strong()
                                         .color(crate::gui::alt_modes::move_slot_color(mtag)),
-                                );
-                            }
-                            if star_rating > 0 {
-                                ui.label(
-                                    egui::RichText::new(&star_badge)
-                                        .family(egui::FontFamily::Monospace)
-                                        .color(egui::Color32::from_rgb(255, 205, 85)),
                                 );
                             }
                             if is_pinned_a {
