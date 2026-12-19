@@ -98,6 +98,7 @@ impl GuiApp {
 
         let persisted_stack_raw = ctx.gui_config.stack_raw.unwrap_or(false);
         let initial_stack_enabled = state.view_mode && persisted_stack_raw;
+        let saved_searches = ctx.saved_searches.clone();
         let initial_move_dirs = ctx.gui_config.normalized_move_dirs();
         let ratings_cache = ctx.get_all_ratings().unwrap_or_else(|e| {
             eprintln!("[WARN-DB] Failed to load ratings: {e}");
@@ -186,6 +187,11 @@ impl GuiApp {
             search_filename_input: String::new(),
             search_exif_input: String::new(),
             search_or_mode: false,
+            search_min_rating: 0,
+            search_filter_in_place: true,
+            search_save_name: String::new(),
+            saved_searches,
+            search_filter: None,
             search_index: crate::search_index::SearchIndex::new(),
             search_index_dirty: true,
             transient_retry_counts: HashMap::new(),

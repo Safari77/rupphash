@@ -362,6 +362,17 @@ impl Default for GuiConfig {
     }
 }
 
+/// Reusable smart search preset persisted under `[saved_searches]` in `phdupes.conf`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SavedSearch {
+    pub filename: String,
+    pub exif: String,
+    pub or_mode: bool,
+    pub min_rating: u8,
+    pub filter_in_place: bool,
+}
+
 /// Allows both `[lon, lat]` and `{ lat=..., lon=... }` in TOML.
 #[derive(Serialize, Deserialize, Debug, Clone)]
 #[serde(untagged)]
@@ -394,6 +405,8 @@ struct Config {
     map_providers: HashMap<String, String>,
     #[serde(default)]
     selected_provider: Option<String>,
+    #[serde(default)]
+    saved_searches: HashMap<String, SavedSearch>,
 }
 
 impl Drop for Config {
@@ -414,6 +427,7 @@ pub(crate) struct LoadedConfig {
     pub locations: HashMap<String, Point<f64>>,
     pub map_providers: HashMap<String, String>,
     pub selected_provider: String,
+    pub saved_searches: HashMap<String, SavedSearch>,
 }
 
 fn default_map_providers() -> HashMap<String, String> {
@@ -557,6 +571,7 @@ pub(crate) fn load_or_init_config() -> Result<LoadedConfig, ConfigError> {
             locations: HashMap::new(),
             map_providers: default_map_providers(),
             selected_provider: Some("OpenStreetMap".to_string()),
+            saved_searches: HashMap::new(),
         };
 
         write_config(&config_path, &cfg)?;
@@ -576,6 +591,7 @@ pub(crate) fn load_or_init_config() -> Result<LoadedConfig, ConfigError> {
     let map_providers = mem::take(&mut cfg.map_providers);
     let selected_provider =
         cfg.selected_provider.take().unwrap_or_else(|| choose_default_provider(&map_providers));
+    let saved_searches = mem::take(&mut cfg.saved_searches);
 
     Ok(LoadedConfig {
         master_key_bytes,
@@ -585,6 +601,7 @@ pub(crate) fn load_or_init_config() -> Result<LoadedConfig, ConfigError> {
         locations,
         map_providers,
         selected_provider,
+        saved_searches,
     })
 }
 
@@ -642,6 +659,30 @@ pub(crate) fn save_grouping_config(grouping_config: &GroupingConfig) -> Result<(
     save_grouping_config_at(&config_path, grouping_config)
 }
 
+fn save_saved_searches_at(
+    config_path: &Path,
+    saved_searches: &HashMap<String, SavedSearch>,
+) -> Result<(), ConfigError> {
+    if config_path.exists() {
+        let content = Zeroizing::new(fs::read_to_string(config_path)?);
+        let mut cfg: Config = toml::from_str(&content)
+            .map_err(|source| ConfigError::TomlParse { path: config_path.to_path_buf(), source })?;
+        cfg.saved_searches.clone_from(saved_searches);
+        write_config(config_path, &cfg)?;
+    } else {
+        eprintln!("[DEBUG-DB] Config file does not exist at {:?}", config_path);
+    }
+    Ok(())
+}
+
+pub(crate) fn save_saved_searches(
+    saved_searches: &HashMap<String, SavedSearch>,
+) -> Result<(), ConfigError> {
+    let config_dir = dirs::config_dir().ok_or(ConfigError::NoConfigDir)?;
+    let config_path = config_dir.join(CONFIG_FILE_NAME);
+    save_saved_searches_at(&config_path, saved_searches)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -674,6 +715,7 @@ mod tests {
             locations: HashMap::new(),
             map_providers: default_map_providers(),
             selected_provider: Some("OpenStreetMap".to_string()),
+            saved_searches: HashMap::new(),
         };
         write_config(&path, &cfg).unwrap();
         assert!(path.exists());
@@ -723,6 +765,7 @@ extensions = ["png", "jpg"]
             locations: HashMap::new(),
             map_providers: default_map_providers(),
             selected_provider: Some("OpenStreetMap".to_string()),
+            saved_searches: HashMap::new(),
         };
         write_config(&path, &initial)?;
 
@@ -740,6 +783,44 @@ extensions = ["png", "jpg"]
         assert_eq!(reloaded.grouping.group_sort, GroupSortOrder::ResolutionDesc);
         assert!(!reloaded.grouping.identical_first);
         assert_eq!(reloaded.grouping.file_sort.as_deref(), Some("resolution-desc"));
+        Ok(())
+    }
+
+    #[test]
+    fn saved_searches_toml_roundtrip() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("phdupes.conf");
+        let cfg = Config {
+            master_key: "cd".repeat(32),
+            db_size_mb: DEFAULT_DB_SIZE_MB,
+            grouping: GroupingConfig::default(),
+            gui: GuiConfig::default(),
+            locations: HashMap::new(),
+            map_providers: default_map_providers(),
+            selected_provider: Some("OpenStreetMap".to_string()),
+            saved_searches: HashMap::new(),
+        };
+        write_config(&path, &cfg)?;
+
+        let mut searches = HashMap::new();
+        searches.insert(
+            "Best Golden Hour".to_string(),
+            SavedSearch {
+                filename: "DSC_".to_string(),
+                exif: "SunAltitude:-3-3".to_string(),
+                or_mode: false,
+                min_rating: 4,
+                filter_in_place: true,
+            },
+        );
+        save_saved_searches_at(&path, &searches)?;
+
+        let reloaded: Config = toml::from_str(&fs::read_to_string(&path)?)?;
+        assert_eq!(reloaded.master_key, "cd".repeat(32));
+        assert_eq!(
+            reloaded.saved_searches.get("Best Golden Hour"),
+            searches.get("Best Golden Hour")
+        );
         Ok(())
     }
 }

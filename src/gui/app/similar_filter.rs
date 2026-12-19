@@ -311,4 +311,151 @@ impl GuiApp {
             ctx.request_repaint();
         }
     }
+
+    /// Filter `state.groups` in-place to the matched `(group_idx, file_idx)` entries while
+    /// preserving the full list for restoration on `Esc` or `Clear`.
+    pub(in crate::gui) fn apply_search_filter(
+        &mut self,
+        label: String,
+        matched_indices: &[(usize, usize)],
+    ) {
+        let current_path = self.state.get_current_image_path().cloned();
+
+        // Always filter from the original unfiltered backup when refining an active filter.
+        let (backup_groups, backup_infos) = if let Some(prev) = self.search_filter.take() {
+            (prev.backup_groups, prev.backup_infos)
+        } else {
+            (self.state.groups.clone(), self.state.group_infos.clone())
+        };
+
+        let mut kept_by_group: std::collections::HashMap<usize, std::collections::HashSet<usize>> =
+            std::collections::HashMap::new();
+        for &(g_idx, f_idx) in matched_indices {
+            kept_by_group.entry(g_idx).or_default().insert(f_idx);
+        }
+
+        let mut new_groups = Vec::new();
+        let mut new_infos = Vec::new();
+        let mut match_count = 0usize;
+
+        for (g_idx, group) in backup_groups.iter().enumerate() {
+            let Some(file_idxs) = kept_by_group.get(&g_idx) else {
+                continue;
+            };
+            let filtered: Vec<crate::FileMetadata> = group
+                .iter()
+                .enumerate()
+                .filter(|&(f_idx, _)| file_idxs.contains(&f_idx))
+                .map(|(_, f)| f.clone())
+                .collect();
+            if !filtered.is_empty() {
+                match_count = match_count.saturating_add(filtered.len());
+                new_groups.push(filtered);
+                if let Some(info) = backup_infos.get(g_idx).copied() {
+                    new_infos.push(info);
+                }
+            }
+        }
+
+        self.search_filter =
+            Some(super::SearchFilterState { label, backup_groups, backup_infos, match_count });
+        self.state.groups = new_groups;
+        self.state.group_infos = new_infos;
+        self.state.search_results.clear();
+
+        if let Some(target) = current_path
+            && let Some((g_idx, f_idx)) = self.find_file_location(&target)
+        {
+            self.state.current_group_idx = g_idx;
+            self.state.current_file_idx = f_idx;
+        } else {
+            self.state.current_group_idx = 0;
+            self.state.current_file_idx = 0;
+        }
+        self.dir_selection_idx = None;
+        self.state.last_file_count = self.state.groups.iter().map(Vec::len).sum();
+        self.state.selection_changed = true;
+        self.last_preload_pos = None;
+        self.cache_dirty = true;
+        self.timeline.mark_dirty();
+        if self.state.view_mode
+            && let Some(group) = self.state.groups.first()
+        {
+            self.file_index =
+                group.iter().enumerate().map(|(i, f)| (f.unique_file_id, i)).collect();
+        }
+    }
+
+    /// Restore the unfiltered file list after a Search Filter-in-place session.
+    pub(in crate::gui) fn clear_search_filter(&mut self) {
+        let Some(backup) = self.search_filter.take() else {
+            return;
+        };
+        let current_path = self.state.get_current_image_path().cloned();
+        self.state.groups = backup.backup_groups;
+        self.state.group_infos = backup.backup_infos;
+        self.state.search_results.clear();
+
+        if let Some(target) = current_path
+            && let Some((g_idx, f_idx)) = self.find_file_location(&target)
+        {
+            self.state.current_group_idx = g_idx;
+            self.state.current_file_idx = f_idx;
+        } else {
+            self.state.clamp_selection();
+        }
+        self.state.last_file_count = self.state.groups.iter().map(Vec::len).sum();
+        self.state.selection_changed = true;
+        self.last_preload_pos = None;
+        self.cache_dirty = true;
+        self.timeline.mark_dirty();
+        if self.state.view_mode
+            && let Some(group) = self.state.groups.first()
+        {
+            self.file_index =
+                group.iter().enumerate().map(|(i, f)| (f.unique_file_id, i)).collect();
+        }
+        self.set_status("Cleared search filter.".to_string(), false);
+    }
+
+    /// Save the current search form into `[saved_searches]` in `phdupes.conf`.
+    pub(in crate::gui) fn save_current_search_preset(&mut self, name: &str) {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            self.set_status("Enter a name to save this filter.".to_string(), true);
+            return;
+        }
+        let preset = crate::configs::SavedSearch {
+            filename: self.search_filename_input.trim().to_string(),
+            exif: self.search_exif_input.trim().to_string(),
+            or_mode: self.search_or_mode,
+            min_rating: self.search_min_rating,
+            filter_in_place: self.search_filter_in_place,
+        };
+        self.saved_searches.insert(trimmed.to_string(), preset);
+        match crate::configs::save_saved_searches(&self.saved_searches) {
+            Ok(()) => {
+                self.search_save_name.clear();
+                self.set_status(format!("Saved filter \"{trimmed}\" to phdupes.conf."), false);
+            },
+            Err(e) => {
+                self.set_status(format!("Failed to save filter: {e}"), true);
+            },
+        }
+    }
+
+    /// Remove a saved smart search preset and persist `[saved_searches]` to `phdupes.conf`.
+    pub(in crate::gui) fn delete_saved_search_preset(&mut self, name: &str) {
+        if self.saved_searches.remove(name).is_none() {
+            return;
+        }
+        match crate::configs::save_saved_searches(&self.saved_searches) {
+            Ok(()) => {
+                self.set_status(format!("Deleted saved filter \"{name}\"."), false);
+            },
+            Err(e) => {
+                self.set_status(format!("Failed to update phdupes.conf: {e}"), true);
+            },
+        }
+    }
 }

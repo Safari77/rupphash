@@ -478,6 +478,7 @@ pub struct AppContext {
     pub locations: HashMap<String, Point<f64>>,
     pub map_providers: HashMap<String, String>,
     pub selected_provider: String,
+    pub saved_searches: HashMap<String, crate::configs::SavedSearch>,
     pub tile_cache_path: PathBuf, // Path for walkers to store images
     cipher: XChaCha20Poly1305,
     logged_ignored_corrupt: AtomicBool,
@@ -808,6 +809,7 @@ impl AppContext {
             locations: loaded.locations,
             map_providers: loaded.map_providers,
             selected_provider: loaded.selected_provider,
+            saved_searches: loaded.saved_searches,
             tile_cache_path,
             cipher,
             logged_ignored_corrupt: AtomicBool::new(false),
@@ -837,6 +839,7 @@ impl AppContext {
             locations: HashMap::new(),
             map_providers: HashMap::new(),
             selected_provider: String::new(),
+            saved_searches: HashMap::new(),
             tile_cache_path: db_path.parent().unwrap_or_else(|| Path::new(".")).to_path_buf(),
             cipher,
             logged_ignored_corrupt: AtomicBool::new(false),

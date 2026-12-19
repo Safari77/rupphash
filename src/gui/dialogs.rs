@@ -94,6 +94,8 @@ pub(super) fn handle_input(
             *intent.borrow_mut() = Some(InputIntent::Cancel);
         } else if app.similar_filter.is_some() {
             app.exit_similar_filter();
+        } else if app.search_filter.is_some() {
+            app.clear_search_filter();
         } else if app.compare.has_active_state() {
             if let Some(msg) = app.compare.clear_on_escape() {
                 app.set_status(msg.to_string(), false);
@@ -171,8 +173,10 @@ pub(super) fn handle_input(
     {
         // Calculate total directory count (parent + subdirs) for view mode navigation
         // In flatten mode or Find Similar filter mode, directories are hidden
-        let show_dirs =
-            app.state.view_mode && !app.state.view_mode_flatten && app.similar_filter.is_none();
+        let show_dirs = app.state.view_mode
+            && !app.state.view_mode_flatten
+            && app.similar_filter.is_none()
+            && app.search_filter.is_none();
         let has_parent = show_dirs && app.current_dir.as_ref().and_then(|c| c.parent()).is_some();
         let total_dirs =
             if show_dirs { usize::from(has_parent).saturating_add(app.subdirs.len()) } else { 0 };
@@ -1759,6 +1763,19 @@ pub(super) fn handle_dialogs(
                         ui.radio_value(&mut app.search_or_mode, true, "Any (OR)");
                     });
 
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label("Min rating:");
+                        ui.selectable_value(&mut app.search_min_rating, 0, "Any");
+                        for r in 1..=5u8 {
+                            ui.selectable_value(&mut app.search_min_rating, r, format!("{r}★+"));
+                        }
+                    });
+
+                    ui.checkbox(
+                        &mut app.search_filter_in_place,
+                        "Filter list in-place (Esc restores full list)",
+                    );
+
                     // Show syntax help
                     ui.collapsing("📖 Search Syntax Help", |ui| {
                         ui.spacing_mut().item_spacing.y = 4.0;
@@ -1839,12 +1856,70 @@ pub(super) fn handle_dialogs(
                     });
                 });
 
+                ui.add_space(6.0);
+
+                // --- Saved Smart Filters ([saved_searches] in phdupes.conf) ---
+                ui.group(|ui| {
+                    ui.label(egui::RichText::new("⭐ Saved Smart Filters").strong());
+                    let mut load_preset: Option<crate::configs::SavedSearch> = None;
+                    let mut delete_name: Option<String> = None;
+                    let mut names: Vec<String> = app.saved_searches.keys().cloned().collect();
+                    names.sort();
+                    if names.is_empty() {
+                        ui.small("No saved filters yet. Save the current query below.");
+                    } else {
+                        ui.horizontal_wrapped(|ui| {
+                            for name in names {
+                                ui.horizontal(|ui| {
+                                    if ui.small_button(&name).clicked()
+                                        && let Some(p) = app.saved_searches.get(&name)
+                                    {
+                                        load_preset = Some(p.clone());
+                                    }
+                                    if ui
+                                        .small_button("×")
+                                        .on_hover_text(format!("Delete \"{name}\""))
+                                        .clicked()
+                                    {
+                                        delete_name = Some(name);
+                                    }
+                                });
+                            }
+                        });
+                    }
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut app.search_save_name)
+                                .hint_text("Preset name...")
+                                .desired_width(220.0),
+                        );
+                        if ui.small_button("Save").clicked() {
+                            let name = app.search_save_name.clone();
+                            app.save_current_search_preset(&name);
+                        }
+                    });
+                    if let Some(name) = delete_name {
+                        app.delete_saved_search_preset(&name);
+                    }
+                    if let Some(p) = load_preset {
+                        app.search_filename_input = p.filename;
+                        app.search_exif_input = p.exif;
+                        app.search_or_mode = p.or_mode;
+                        app.search_min_rating = p.min_rating.min(5);
+                        app.search_filter_in_place = p.filter_in_place;
+                        submit = true;
+                    }
+                });
+
                 ui.add_space(8.0);
 
                 // --- Buttons ---
                 ui.horizontal(|ui| {
                     if ui.button("🔍 Search").clicked() {
                         submit = true;
+                    }
+                    if app.search_filter.is_some() && ui.button("Clear Active Filter").clicked() {
+                        app.clear_search_filter();
                     }
                     if ui.button("❌ Cancel").clicked() {
                         cancel = true;
@@ -1853,6 +1928,7 @@ pub(super) fn handle_dialogs(
                         if ui.small_button("Clear").clicked() {
                             app.search_filename_input.clear();
                             app.search_exif_input.clear();
+                            app.search_min_rating = 0;
                         }
                     });
                 });
@@ -2653,8 +2729,12 @@ fn perform_advanced_search(app: &mut GuiApp) {
     app.state.search_results.clear();
     let filename_query_raw = app.search_filename_input.trim().to_string();
     let exif_query_raw = app.search_exif_input.trim().to_string();
+    let min_rating = app.search_min_rating.min(5);
 
-    if filename_query_raw.is_empty() && exif_query_raw.is_empty() {
+    if filename_query_raw.is_empty() && exif_query_raw.is_empty() && min_rating == 0 {
+        if app.search_filter.is_some() {
+            app.clear_search_filter();
+        }
         app.state.show_search = false;
         return;
     }
@@ -2789,17 +2869,33 @@ fn perform_advanced_search(app: &mut GuiApp) {
     let skip_scan =
         !app.search_or_mode && exif_matching_bitmap.as_ref().is_some_and(|b| b.is_empty());
 
-    if !skip_scan {
-        let match_source_template = if !exif_query_raw.is_empty() && filename_regex.is_some() {
-            format!("Filename + {}", exif_query_raw)
-        } else if !exif_query_raw.is_empty() {
-            exif_query_raw.clone()
-        } else {
-            "Filename".to_string()
-        };
+    // Search against the original unfiltered list when a filter-in-place view is already active.
+    let source_groups: Vec<Vec<crate::FileMetadata>> = if let Some(ref f) = app.search_filter {
+        f.backup_groups.clone()
+    } else {
+        app.state.groups.clone()
+    };
 
-        for (g_idx, group) in app.state.groups.iter().enumerate() {
+    let mut matched_pairs: Vec<(usize, usize)> = Vec::new();
+    let mut match_parts: Vec<String> = Vec::new();
+    if !filename_query_raw.is_empty() {
+        match_parts.push(format!("name:{filename_query_raw}"));
+    }
+    if !exif_query_raw.is_empty() {
+        match_parts.push(exif_query_raw.clone());
+    }
+    if min_rating > 0 {
+        match_parts.push(format!("{min_rating}★+"));
+    }
+    let match_source_template =
+        if match_parts.is_empty() { "All".to_string() } else { match_parts.join(" ") };
+
+    if !skip_scan {
+        for (g_idx, group) in source_groups.iter().enumerate() {
             for (f_idx, file) in group.iter().enumerate() {
+                if min_rating > 0 && app.rating_for_hash(&file.content_hash) < min_rating {
+                    continue;
+                }
                 if let Some(ref re) = filename_regex {
                     let filename = file.path.file_name().unwrap_or_default().to_string_lossy();
                     if !re.is_match(&filename) {
@@ -2845,7 +2941,6 @@ fn perform_advanced_search(app: &mut GuiApp) {
                         (false, false) => true,
                     }
                 } else {
-                    // Short-circuit exif_matches before evaluating geo_filters in AND mode
                     (!has_exif || check_exif(&mut app.exif_search_cache))
                         && (!has_geo || check_geo())
                 };
@@ -2859,39 +2954,49 @@ fn perform_advanced_search(app: &mut GuiApp) {
                     continue;
                 }
 
+                matched_pairs.push((g_idx, f_idx));
                 app.state.search_results.push((g_idx, f_idx, match_source_template.clone()));
             }
         }
     }
 
     // 7. Update UI
-    if let Some(&(g, f, ref match_source)) = app.state.search_results.first() {
+    if !matched_pairs.is_empty() {
         app.state.show_search = false;
-        app.state.current_search_match = 0;
-        app.state.current_group_idx = g;
-        app.state.current_file_idx = f;
-        app.dir_selection_idx = None;
-        app.state.selection_changed = true;
-        app.set_status(
-            format!(
-                "Found {} matches. Match 1/{} [{}].",
-                app.state.search_results.len(),
-                app.state.search_results.len(),
-                match_source
-            ),
-            false,
-        );
+        if app.search_filter_in_place {
+            let count = matched_pairs.len();
+            app.apply_search_filter(match_source_template.clone(), &matched_pairs);
+            app.set_status(
+                format!("Filtered to {count} match(es) [{match_source_template}] (Esc clears)."),
+                false,
+            );
+        } else {
+            if app.search_filter.is_some() {
+                app.clear_search_filter();
+                app.state.search_results = matched_pairs
+                    .iter()
+                    .map(|&(g, f)| (g, f, match_source_template.clone()))
+                    .collect();
+            }
+            if let Some(&(g, f)) = matched_pairs.first() {
+                app.state.current_search_match = 0;
+                app.state.current_group_idx = g;
+                app.state.current_file_idx = f;
+                app.dir_selection_idx = None;
+                app.state.selection_changed = true;
+                app.set_status(
+                    format!(
+                        "Found {} matches. Match 1/{} [{}].",
+                        app.state.search_results.len(),
+                        app.state.search_results.len(),
+                        match_source_template
+                    ),
+                    false,
+                );
+            }
+        }
     } else {
-        let has_exif_or_geo = !exif_criteria.is_empty() || !geo_filters.is_empty();
-        let search_desc = match (filename_regex.is_some(), has_exif_or_geo) {
-            (true, true) => {
-                format!("filename '{}' AND EXIF '{}'", filename_query_raw, exif_query_raw)
-            },
-            (true, false) => format!("filename '{}'", filename_query_raw),
-            (false, true) => format!("EXIF '{}'", exif_query_raw),
-            (false, false) => "empty query".to_string(),
-        };
-        app.state.error_popup = Some(format!("No matches found for:\n{}", search_desc));
+        app.state.error_popup = Some(format!("No matches found for:\n{match_source_template}"));
     }
 }
 

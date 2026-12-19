@@ -98,6 +98,14 @@ pub(super) enum LastUndoKind {
 }
 
 #[derive(Debug, Clone)]
+pub(super) struct SearchFilterState {
+    pub label: String,
+    pub backup_groups: Vec<Vec<FileMetadata>>,
+    pub backup_infos: Vec<GroupInfo>,
+    pub match_count: usize,
+}
+
+#[derive(Debug, Clone)]
 pub(super) struct MoveUndoState {
     pub pairs: Vec<(PathBuf, PathBuf)>,
     pub restored_files: Vec<(usize, FileMetadata)>,
@@ -257,6 +265,11 @@ pub struct GuiApp {
     pub(super) search_filename_input: String,
     pub(super) search_exif_input: String,
     pub(super) search_or_mode: bool,
+    pub(super) search_min_rating: u8,
+    pub(super) search_filter_in_place: bool,
+    pub(super) search_save_name: String,
+    pub(super) saved_searches: HashMap<String, crate::configs::SavedSearch>,
+    pub(super) search_filter: Option<SearchFilterState>,
     pub(super) search_index: crate::search_index::SearchIndex,
     pub(super) search_index_dirty: bool,
     // Consecutive transient retry attempts per path so permanently truncated/empty
@@ -693,6 +706,44 @@ impl eframe::App for GuiApp {
                     ui.separator();
                 }
 
+                // Pinned Search Filter banner (when Search Filter-in-place is active)
+                if self.search_filter.is_some() {
+                    let mut clear_filter = false;
+                    let mut edit_filter = false;
+                    if let Some(ref filter) = self.search_filter {
+                        egui::Frame::new()
+                            .fill(egui::Color32::from_rgb(35, 50, 74))
+                            .corner_radius(4.0)
+                            .inner_margin(egui::Margin::symmetric(6, 4))
+                            .show(ui, |ui| {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(
+                                        egui::RichText::new(format!(
+                                            "Filter: {} ({} shown)",
+                                            filter.label, filter.match_count
+                                        ))
+                                        .small()
+                                        .strong()
+                                        .color(egui::Color32::from_rgb(155, 210, 255)),
+                                    );
+                                    if ui.small_button("Edit...").clicked() {
+                                        edit_filter = true;
+                                    }
+                                    if ui.small_button("Clear (Esc)").clicked() {
+                                        clear_filter = true;
+                                    }
+                                });
+                            });
+                        ui.add_space(3.0);
+                    }
+                    if clear_filter {
+                        self.clear_search_filter();
+                    } else if edit_filter {
+                        self.state.show_search = true;
+                        self.search_focus_requested = false;
+                    }
+                }
+
                 // Pinned Find Similar banner (stays above the ScrollArea while scrolling)
                 if self.similar_filter.is_some() {
                     let active_count = self.state.groups.first().map_or(0, Vec::len);
@@ -755,6 +806,7 @@ impl eframe::App for GuiApp {
                             && !self.state.is_loading
                             && !self.state.view_mode_flatten
                             && self.similar_filter.is_none()
+                            && self.search_filter.is_none()
                         {
                             self.render_sidebar_directories(ui, scroll_to_dir, &mut dir_to_open)
                         } else {
