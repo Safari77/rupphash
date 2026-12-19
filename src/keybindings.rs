@@ -121,6 +121,7 @@ pub enum KeyId {
     Char(char),
     F1,
     F3,
+    F4,
 }
 
 impl KeyId {
@@ -185,6 +186,7 @@ impl KeyId {
             },
             Self::F1 => Some(egui::Key::F1),
             Self::F3 => Some(egui::Key::F3),
+            Self::F4 => Some(egui::Key::F4),
         }
     }
 
@@ -239,6 +241,7 @@ impl KeyId {
             },
             Self::F1 => code == KeyCode::F(1),
             Self::F3 => code == KeyCode::F(3),
+            Self::F4 => code == KeyCode::F(4),
         };
         if !code_ok {
             return false;
@@ -391,6 +394,7 @@ pub enum BindId {
     // Duplicate Mode Specific
     IgnoreCurrent,
     IgnoreGroup,
+    ToggleSharpness,
     // System
     CommandPalette,
     ShortcutsOverlay,
@@ -1474,6 +1478,23 @@ pub const KEYBINDINGS: &[Keybinding] = &[
         title: "Ignore Entire Group",
         description: "Add all images in current duplicate group to persistent ignore DB",
         notes: &[],
+        palette_visible: true,
+    },
+    Keybinding {
+        id: BindId::ToggleSharpness,
+        section: KeySection::DuplicateMode,
+        scope: ModeScope::DuplicateOnly,
+        gui_key: Some(KeySpec::new(KeyId::F4, Mods::NONE)),
+        gui_alt_key: None,
+        gui_label: Some("F4"),
+        tui_key: None,
+        tui_alt_key: None,
+        tui_label: None,
+        title: "Toggle Sharpness ROI Mode",
+        description: "Toggle Laplacian variance sharpness scoring with NCC-tracked ROI",
+        notes: &[
+            "Drag inside ROI to move (manual sibling override); Shift+drag draws new anchor ROI.",
+        ],
         palette_visible: true,
     },
     // --- SYSTEM ---

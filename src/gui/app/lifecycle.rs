@@ -218,6 +218,7 @@ impl GuiApp {
             move_buckets: crate::gui::alt_modes::MoveBucketsState::new(initial_move_dirs),
             ratings_cache,
             thumb_grid: crate::gui::thumb_grid::ThumbGridState::default(),
+            sharpness: crate::gui::sharpness::SharpnessState::default(),
             last_move_undo: None,
             last_undo_kind: super::LastUndoKind::None,
             command_palette: crate::gui::palette::CommandPaletteState::default(),

@@ -1038,6 +1038,14 @@ impl GuiApp {
                     let move_badge = move_tag.map(|t| format!("[M{t}] ")).unwrap_or_default();
                     let is_pinned_a = self.compare.is_pinned_a(&file.path);
                     let pin_badge = if is_pinned_a { "[A] " } else { "" };
+                    let sharp_badge_opt = (!self.state.view_mode
+                        && g_idx == self.state.current_group_idx)
+                        .then(|| self.sharpness.badge_for(&file.path))
+                        .flatten();
+                    let sharp_badge = sharp_badge_opt
+                        .as_ref()
+                        .map(|(s, _)| format!("[{s}] "))
+                        .unwrap_or_default();
 
                     let filename_text =
                         format_path_depth(&file.path, self.state.path_display_depth);
@@ -1071,8 +1079,13 @@ impl GuiApp {
                     let font_id = egui::TextStyle::Monospace.resolve(ui.style());
                     let marker_galley = ui.painter().layout_no_wrap(
                         format!(
-                            "{}{}{}{}{}",
-                            marker_text, quality_flag, tag_badge, move_badge, pin_badge
+                            "{}{}{}{}{}{}",
+                            marker_text,
+                            quality_flag,
+                            tag_badge,
+                            move_badge,
+                            pin_badge,
+                            sharp_badge
                         ),
                         font_id.clone(),
                         egui::Color32::WHITE,
@@ -1164,6 +1177,19 @@ impl GuiApp {
                                         .family(egui::FontFamily::Monospace)
                                         .strong()
                                         .color(egui::Color32::from_rgb(90, 220, 255)),
+                                );
+                            }
+                            if let Some((_, is_best)) = sharp_badge_opt {
+                                let col = if is_best {
+                                    egui::Color32::from_rgb(110, 245, 145)
+                                } else {
+                                    egui::Color32::from_rgb(145, 200, 235)
+                                };
+                                ui.label(
+                                    egui::RichText::new(&sharp_badge)
+                                        .family(egui::FontFamily::Monospace)
+                                        .strong()
+                                        .color(col),
                                 );
                             }
                             if was_truncated
@@ -1478,6 +1504,21 @@ impl GuiApp {
         }
 
         central_panel.show(ui, |ui| {
+            // Keep duplicate-group sharpness scoring fresh when F4 mode is active.
+            if !self.state.view_mode
+                && self.sharpness.active
+                && let Some(cur_path) = current_image_path.clone()
+                && let Some(group) = self.state.groups.get(current_group_idx)
+            {
+                let group_paths: Vec<PathBuf> = group.iter().map(|f| f.path.clone()).collect();
+                self.sharpness.ensure_group_analyzed(
+                    current_group_idx,
+                    &group_paths,
+                    &cur_path,
+                    ctx,
+                );
+            }
+
             if self.thumb_grid.enabled {
                 let panel_rect = ui.available_rect_before_wrap();
                 let shift_held = ctx.input(|i| i.modifiers.shift);
@@ -1502,7 +1543,9 @@ impl GuiApp {
                             rename_tag: self.batch_rename.tag_for(&file.path),
                             move_tag: self.move_buckets.tag_for(&file.path),
                             rating: self.rating_for_hash(&file.content_hash),
-                            badge_text: None,
+                            badge_text: (!view_mode && g_idx == active_g)
+                                .then(|| self.sharpness.badge_for(&file.path).map(|(s, _)| s))
+                                .flatten(),
                         });
                     }
                 }
@@ -2077,6 +2120,14 @@ impl GuiApp {
                             true,
                         );
                     }
+                }
+
+                // Duplicate-group ROI Sharpness overlay (F4)
+                if !self.state.view_mode
+                    && self.sharpness.active
+                    && let Some(placement) = self.last_image_placement
+                {
+                    self.sharpness.render_overlay(ui, available_rect, placement.rect, &path);
                 }
 
                 // Pixel Inspector / Eyedropper reticle & readout card

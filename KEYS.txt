@@ -100,6 +100,8 @@ DUPLICATE MODE SPECIFIC (--use-gui)
 Q                    : Add selected/marked images to persistent ignore DB
                        See also --show-ignored and --unignore.
 Shift + Q            : Add all images in current duplicate group to persistent ignore DB
+F4                   : Toggle Laplacian variance sharpness scoring with NCC-tracked ROI
+                       Drag inside ROI to move (manual sibling override); Shift+drag draws new anchor ROI.
 
 SYSTEM
 ------------------------------------------------------------------------------

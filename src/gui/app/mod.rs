@@ -309,6 +309,8 @@ pub struct GuiApp {
     pub(super) ratings_cache: HashMap<[u8; 32], u8>,
     // Right-panel virtualized Thumbnail Grid / Contact Sheet state (key '9')
     pub(super) thumb_grid: crate::gui::thumb_grid::ThumbGridState,
+    // Duplicate-group Laplacian variance sharpness scorer with NCC-tracked ROI (key 'F4')
+    pub(super) sharpness: crate::gui::sharpness::SharpnessState,
     // Most recent undoable move operation and which undo kind Ctrl+Z triggers next
     pub(super) last_move_undo: Option<MoveUndoState>,
     pub(super) last_undo_kind: LastUndoKind,

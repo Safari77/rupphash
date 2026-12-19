@@ -10,6 +10,7 @@ mod gpu_tools;
 pub mod image;
 mod palette;
 mod shadow_enhance;
+mod sharpness;
 mod similar;
 pub mod slideshow;
 mod stacking;

@@ -99,6 +99,9 @@ pub(super) fn handle_input(
         } else if app.thumb_grid.enabled {
             app.thumb_grid.enabled = false;
             app.set_status("Thumbnail Grid: Off".to_string(), false);
+        } else if app.sharpness.active {
+            app.sharpness.deactivate();
+            app.set_status("Sharpness ROI: Off".to_string(), false);
         } else if app.compare.has_active_state() {
             if let Some(msg) = app.compare.clear_on_escape() {
                 app.set_status(msg.to_string(), false);
@@ -555,6 +558,14 @@ pub(super) fn handle_input(
         {
             *intent.borrow_mut() = Some(InputIntent::ToggleThumbGrid);
         }
+        if !app.state.view_mode
+            && ctx.input(|i| pressed_gui(i, BindId::ToggleSharpness))
+            && !app.state.is_any_dialog_open()
+            && !app.show_move_input
+            && !app.show_dir_picker
+        {
+            *intent.borrow_mut() = Some(InputIntent::ToggleSharpness);
+        }
         if app.gpu_tools.inspection == super::gpu_tools::GpuInspectionMode::ZebrasExposure
             && !app.state.is_any_dialog_open()
             && !app.show_move_input
@@ -902,6 +913,7 @@ fn dispatch_palette_action(
         BindId::ToggleTimeline => *intent.borrow_mut() = Some(InputIntent::ToggleTimeline),
         BindId::IgnoreCurrent => *intent.borrow_mut() = Some(InputIntent::IgnoreCurrent),
         BindId::IgnoreGroup => *intent.borrow_mut() = Some(InputIntent::IgnoreGroup),
+        BindId::ToggleSharpness => *intent.borrow_mut() = Some(InputIntent::ToggleSharpness),
         BindId::ShortcutsOverlay => app.shortcuts_overlay.toggle(),
         BindId::Quit => *intent.borrow_mut() = Some(InputIntent::Quit),
         BindId::PrevItem
@@ -1321,6 +1333,23 @@ pub(super) fn handle_dialogs(
                     format!("Thumbnail Grid: {}", if on { "On (9 / Esc to exit)" } else { "Off" }),
                     false,
                 );
+            },
+            InputIntent::ToggleSharpness => {
+                if app.state.view_mode {
+                    app.set_status(
+                        "Sharpness ROI is only available in duplicate mode.".to_string(),
+                        true,
+                    );
+                } else {
+                    let on = app.sharpness.toggle();
+                    app.set_status(
+                        format!(
+                            "Sharpness ROI: {}",
+                            if on { "On (drag ROI; F4 / Esc exits)" } else { "Off" }
+                        ),
+                        false,
+                    );
+                }
             },
             InputIntent::PinCompareA => {
                 app.pin_compare_a_current();
