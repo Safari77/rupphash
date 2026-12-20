@@ -10,11 +10,12 @@ use crossbeam_channel::{Receiver, Sender, unbounded};
 use eframe::egui;
 use image::{GrayImage, Luma};
 use rupphash::forensics::{
-    CloneDetectionConfig, CloneDetectionResult, DEFAULT_HARDENED_STRIDE,
-    DEFAULT_MAX_CLIPPED_FRACTION, DEFAULT_MULTISCALE_BLOCK_SIZE, DEFAULT_MULTISCALE_STRIDE,
-    DEFAULT_NOISE_BLOCK_SIZE, DEFAULT_SPECTRUM_BLOCK_SIZE, DEFAULT_SPECTRUM_STRIDE,
-    MultiScaleNoiseResult, analyze_clone_patches, analyze_noise_hardened, analyze_noise_standard,
-    analyze_residual_spectrum, analyze_wavelet_multiscale,
+    CloneDetectionConfig, CloneDetectionResult, ConsensusConfig, ConsensusResult,
+    DEFAULT_HARDENED_STRIDE, DEFAULT_MAX_CLIPPED_FRACTION, DEFAULT_MULTISCALE_BLOCK_SIZE,
+    DEFAULT_MULTISCALE_STRIDE, DEFAULT_NOISE_BLOCK_SIZE, DEFAULT_SPECTRUM_BLOCK_SIZE,
+    DEFAULT_SPECTRUM_STRIDE, MultiScaleNoiseResult, analyze_clone_patches, analyze_consensus,
+    analyze_noise_hardened, analyze_noise_standard, analyze_residual_spectrum,
+    analyze_wavelet_multiscale,
 };
 
 use super::{gpu_tools::DecodedPixelBuffer, image::DeepPixels};
@@ -34,18 +35,21 @@ pub(super) enum ForensicsMode {
     ResidualSpectrum,
     /// Copy-move clone patch detection ignoring flat/smooth regions such as sky.
     ClonePatch,
+    /// Multi-detector fusion combining noise, multi-scale wavelet, residual spectrum, and clone.
+    Consensus,
 }
 
 impl ForensicsMode {
-    pub(super) const ALL_ACTIVE: [Self; 5] = [
+    pub(super) const ALL_ACTIVE: [Self; 6] = [
         Self::NoiseStandard,
         Self::NoiseHardened,
         Self::WaveletMultiScale,
         Self::ResidualSpectrum,
         Self::ClonePatch,
+        Self::Consensus,
     ];
 
-    /// Cycle: Off -> NoiseStandard -> NoiseHardened -> WaveletMultiScale -> ResidualSpectrum -> ClonePatch -> Off.
+    /// Cycle: Off -> NoiseStandard -> NoiseHardened -> WaveletMultiScale -> ResidualSpectrum -> ClonePatch -> Consensus -> Off.
     #[must_use]
     pub(super) const fn next(self) -> Self {
         match self {
@@ -54,7 +58,8 @@ impl ForensicsMode {
             Self::NoiseHardened => Self::WaveletMultiScale,
             Self::WaveletMultiScale => Self::ResidualSpectrum,
             Self::ResidualSpectrum => Self::ClonePatch,
-            Self::ClonePatch => Self::Off,
+            Self::ClonePatch => Self::Consensus,
+            Self::Consensus => Self::Off,
         }
     }
 
@@ -72,6 +77,7 @@ impl ForensicsMode {
             Self::WaveletMultiScale => "Multi-Scale",
             Self::ResidualSpectrum => "Spectrum",
             Self::ClonePatch => "Clone",
+            Self::Consensus => "Consensus",
         }
     }
 
@@ -84,6 +90,7 @@ impl ForensicsMode {
             Self::WaveletMultiScale => "Wavelet Multi-Scale (Noise & Upscaling)",
             Self::ResidualSpectrum => "Residual Spectrum (Pre-Filtered 2D DCT)",
             Self::ClonePatch => "Clone Patch Detection",
+            Self::Consensus => "Multi-Detector Consensus",
         }
     }
 }
@@ -123,6 +130,28 @@ pub(super) enum ForensicsSummary {
         matched_blocks: usize,
         affected_ratio: f32,
         illum_invariant: bool,
+        elapsed_ms: u64,
+    },
+    Consensus {
+        corroborated_ratio: f32,
+        max_support: u8,
+        mean_tanimoto: f32,
+        mean_dice: f32,
+        noise_ms_tanimoto: f32,
+        noise_spec_tanimoto: f32,
+        ms_spec_tanimoto: f32,
+        clone_clusters: usize,
+        clone_affected_ratio: f32,
+        clone_best_tanimoto: Option<f32>,
+        noise_max_z: f32,
+        noise_edge_overlap: f32,
+        multiscale_max_sigma: f32,
+        multiscale_edge_overlap: f32,
+        spectrum_peak_ratio: f32,
+        spectrum_grid_score: f32,
+        illum_invariant: bool,
+        masked_blocks: usize,
+        total_blocks: usize,
         elapsed_ms: u64,
     },
 }
@@ -198,7 +227,8 @@ impl ForensicsState {
 
     #[inline]
     const fn active_variant_flag(&self) -> bool {
-        matches!(self.mode, ForensicsMode::ClonePatch) && self.clone_illum_invariant
+        matches!(self.mode, ForensicsMode::ClonePatch | ForensicsMode::Consensus)
+            && self.clone_illum_invariant
     }
 
     pub(super) fn cycle_mode(&mut self) -> ForensicsMode {
@@ -300,11 +330,11 @@ impl ForensicsState {
 
     #[must_use]
     pub(super) fn spectrum_inset_for(&self, path: &Path) -> Option<&egui::TextureHandle> {
-        if self.mode != ForensicsMode::ResidualSpectrum {
+        if !matches!(self.mode, ForensicsMode::ResidualSpectrum | ForensicsMode::Consensus) {
             return None;
         }
         self.cache
-            .get(&(path.to_path_buf(), self.mode, false))
+            .get(&(path.to_path_buf(), self.mode, self.active_variant_flag()))
             .and_then(|e| e.spectrum_inset.as_ref())
     }
 
@@ -477,6 +507,51 @@ fn forensics_worker_loop(
                     elapsed_ms,
                 };
                 (color_img, None, summary)
+            },
+            ForensicsMode::Consensus => {
+                let cfg = ConsensusConfig {
+                    clone_config: CloneDetectionConfig {
+                        illumination_invariant: latest.variant_flag,
+                        ..CloneDetectionConfig::default()
+                    },
+                    ..ConsensusConfig::default()
+                };
+                let res = analyze_consensus(&luma, cfg);
+                let elapsed_ms = started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
+                let color_img = render_consensus_overlay(&luma, &res);
+                let inset_img = render_spectrum_inset_color(&res.spectrum_map);
+                let clone_best_tanimoto = [
+                    res.agreement.clone_noise,
+                    res.agreement.clone_multiscale,
+                    res.agreement.clone_spectrum,
+                ]
+                .into_iter()
+                .flatten()
+                .map(|a| a.tanimoto)
+                .reduce(f32::max);
+                let summary = ForensicsSummary::Consensus {
+                    corroborated_ratio: res.corroborated_ratio,
+                    max_support: res.max_support,
+                    mean_tanimoto: res.agreement.mean_tanimoto,
+                    mean_dice: res.agreement.mean_dice,
+                    noise_ms_tanimoto: res.agreement.noise_multiscale.tanimoto,
+                    noise_spec_tanimoto: res.agreement.noise_spectrum.tanimoto,
+                    ms_spec_tanimoto: res.agreement.multiscale_spectrum.tanimoto,
+                    clone_clusters: res.clone_clusters,
+                    clone_affected_ratio: res.clone_affected_ratio,
+                    clone_best_tanimoto,
+                    noise_max_z: res.noise_max_z,
+                    noise_edge_overlap: res.noise_edge_overlap,
+                    multiscale_max_sigma: res.multiscale_max_sigma,
+                    multiscale_edge_overlap: res.multiscale_edge_overlap,
+                    spectrum_peak_ratio: res.spectrum_peak_ratio,
+                    spectrum_grid_score: res.spectrum_grid_score,
+                    illum_invariant: res.illum_invariant,
+                    masked_blocks: res.masked_blocks,
+                    total_blocks: res.total_blocks,
+                    elapsed_ms,
+                };
+                (color_img, Some(inset_img), summary)
             },
         };
 
@@ -719,6 +794,67 @@ fn render_clone_overlay(luma: &GrayImage, result: &CloneDetectionResult) -> egui
     egui::ColorImage::new([w, h], pixels)
 }
 
+/// Renders the multi-detector consensus fusion map over a dimmed grayscale backdrop:
+/// - `support == 1`: faint hint so isolated single-detector blips stay subtle.
+/// - `support == 2`: cyan-blue (smoothed/upscaled) or amber (sharp/periodic/clone) corroboration.
+/// - `support >= 3`: high-contrast magenta-red highlight.
+fn render_consensus_overlay(luma: &GrayImage, res: &ConsensusResult) -> egui::ColorImage {
+    let w = res.width as usize;
+    let h = res.height as usize;
+    let len = w.saturating_mul(h);
+    let raw = luma.as_raw();
+    let gw = res.grid_width;
+    let gh = res.grid_height;
+    let cell = res.cell_px.max(1);
+    let max_gx = gw.saturating_sub(1);
+    let max_gy = gh.saturating_sub(1);
+    let mut pixels = Vec::with_capacity(len);
+
+    for y in 0..h {
+        let gy = (y / cell).min(max_gy);
+        let grid_row_base = gy.saturating_mul(gw);
+        let row_base = y.saturating_mul(w);
+        for x in 0..w {
+            let y_val = f32::from(raw.get(row_base.saturating_add(x)).copied().unwrap_or(0));
+            let base = y_val * 0.42;
+            if gw == 0 || gh == 0 {
+                pixels.push(egui::Color32::from_gray(base.round().clamp(0.0, 255.0) as u8));
+                continue;
+            }
+            let gx = (x / cell).min(max_gx);
+            let tidx = grid_row_base.saturating_add(gx);
+            let support = res.support_count.get(tidx).copied().unwrap_or(0);
+            if support == 0 {
+                pixels.push(egui::Color32::from_gray(base.round().clamp(0.0, 255.0) as u8));
+                continue;
+            }
+
+            let (cr, cg, cb, alpha) = if support == 1 {
+                let single = res.max_single_map.get(tidx).copied().unwrap_or(0.0);
+                (210.0_f32, 210.0_f32, 165.0_f32, (0.04 + 0.14 * single).clamp(0.0, 0.18))
+            } else if support == 2 {
+                let strength = res.corroborated_map.get(tidx).copied().unwrap_or(0.0);
+                let sign = res.multiscale_sign.get(tidx).copied().unwrap_or(0);
+                if sign < 0 {
+                    (40.0_f32, 195.0_f32, 255.0_f32, 0.36 + 0.38 * strength)
+                } else {
+                    (255.0_f32, 165.0_f32, 40.0_f32, 0.36 + 0.38 * strength)
+                }
+            } else {
+                let strength = res.corroborated_map.get(tidx).copied().unwrap_or(0.0);
+                (255.0_f32, 55.0_f32, 135.0_f32, 0.56 + 0.34 * strength)
+            };
+
+            let r = (base * (1.0 - alpha) + cr * alpha).round().clamp(0.0, 255.0) as u8;
+            let g = (base * (1.0 - alpha) + cg * alpha).round().clamp(0.0, 255.0) as u8;
+            let b = (base * (1.0 - alpha) + cb * alpha).round().clamp(0.0, 255.0) as u8;
+            pixels.push(egui::Color32::from_rgb(r, g, b));
+        }
+    }
+
+    egui::ColorImage::new([w, h], pixels)
+}
+
 /// Renders a subtle top-left canvas badge while forensics computation is running in the background.
 pub(super) fn render_forensics_analyzing_badge(
     ui: &mut egui::Ui,
@@ -824,6 +960,10 @@ mod tests {
 
         mode = mode.next();
         assert_eq!(mode, ForensicsMode::ClonePatch);
+        assert!(mode.is_active());
+
+        mode = mode.next();
+        assert_eq!(mode, ForensicsMode::Consensus);
         assert!(mode.is_active());
 
         mode = mode.next();

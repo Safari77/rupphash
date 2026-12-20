@@ -882,7 +882,11 @@ pub(super) fn render_gpu_tools_hud(
                             }
                         });
 
-                        if forensics.mode == super::forensics::ForensicsMode::ClonePatch {
+                        if matches!(
+                            forensics.mode,
+                            super::forensics::ForensicsMode::ClonePatch
+                                | super::forensics::ForensicsMode::Consensus
+                        ) {
                             ui.checkbox(
                                 &mut forensics.clone_illum_invariant,
                                 egui::RichText::new("Illum-Invariant (w₁+w₂ NCC)")
@@ -1108,6 +1112,139 @@ pub(super) fn render_gpu_tools_hud(
                                             .size(9.5)
                                             .color(egui::Color32::GRAY),
                                         );
+                                    },
+                                    super::forensics::ForensicsSummary::Consensus {
+                                        corroborated_ratio,
+                                        max_support,
+                                        mean_tanimoto,
+                                        mean_dice,
+                                        noise_ms_tanimoto,
+                                        noise_spec_tanimoto,
+                                        ms_spec_tanimoto,
+                                        clone_clusters,
+                                        clone_affected_ratio,
+                                        clone_best_tanimoto,
+                                        noise_max_z,
+                                        noise_edge_overlap,
+                                        multiscale_max_sigma,
+                                        multiscale_edge_overlap,
+                                        spectrum_peak_ratio,
+                                        spectrum_grid_score,
+                                        illum_invariant,
+                                        masked_blocks,
+                                        total_blocks,
+                                        elapsed_ms,
+                                    } => {
+                                        let mode_tag = if illum_invariant { " [Illum]" } else { "" };
+                                        let corrob_color = if max_support >= 3 {
+                                            egui::Color32::from_rgb(255, 110, 165)
+                                        } else if max_support >= 2 {
+                                            egui::Color32::from_rgb(255, 195, 110)
+                                        } else {
+                                            egui::Color32::from_rgb(150, 235, 160)
+                                        };
+                                        ui.label(
+                                            egui::RichText::new(format!(
+                                                "2+ Agree{mode_tag}: {:.1}% (max {max_support}/4) · {elapsed_ms}ms",
+                                                corroborated_ratio * 100.0
+                                            ))
+                                            .size(10.0)
+                                            .family(egui::FontFamily::Monospace)
+                                            .color(corrob_color),
+                                        );
+                                        ui.label(
+                                            egui::RichText::new(format!(
+                                                "Mean T:{mean_tanimoto:.2} D:{mean_dice:.2} | N·M:{noise_ms_tanimoto:.2} N·S:{noise_spec_tanimoto:.2} M·S:{ms_spec_tanimoto:.2}"
+                                            ))
+                                            .size(9.5)
+                                            .family(egui::FontFamily::Monospace)
+                                            .color(egui::Color32::LIGHT_GRAY),
+                                        )
+                                        .on_hover_text(
+                                            "Pairwise Continuous Tanimoto (T) and Dice (D) across Noise (N), Multi-Scale (M), and Spectrum (S) maps",
+                                        );
+                                        let max_edge =
+                                            noise_edge_overlap.max(multiscale_edge_overlap);
+                                        ui.label(
+                                            egui::RichText::new(format!(
+                                                "N:{noise_max_z:.1}σ M:{multiscale_max_sigma:.1}σ S:{spectrum_peak_ratio:.1}x/{spectrum_grid_score:.2}x · Edge:{:.0}%",
+                                                max_edge * 100.0
+                                            ))
+                                            .size(9.5)
+                                            .family(egui::FontFamily::Monospace)
+                                            .color(if max_edge >= 0.55 {
+                                                egui::Color32::from_rgb(255, 195, 110)
+                                            } else {
+                                                egui::Color32::GRAY
+                                            }),
+                                        );
+                                        if clone_clusters > 0 {
+                                            let best_t = clone_best_tanimoto
+                                                .map_or_else(|| "n/a".to_string(), |v| format!("{v:.2}"));
+                                            ui.label(
+                                                egui::RichText::new(format!(
+                                                    "Clone: {clone_clusters} grp ({:.1}%) · best T:{best_t}",
+                                                    clone_affected_ratio * 100.0
+                                                ))
+                                                .size(9.5)
+                                                .family(egui::FontFamily::Monospace)
+                                                .color(egui::Color32::from_rgb(255, 195, 110)),
+                                            );
+                                        }
+                                        if masked_blocks > 0 && total_blocks > 0 {
+                                            let pct = (masked_blocks as f32 / total_blocks as f32)
+                                                * 100.0;
+                                            ui.label(
+                                                egui::RichText::new(format!(
+                                                    "Clipped masked: {masked_blocks}/{total_blocks} ({pct:.1}%)"
+                                                ))
+                                                .size(9.5)
+                                                .color(egui::Color32::GRAY),
+                                            );
+                                        }
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.spacing_mut().item_spacing.x = 4.0;
+                                            ui.label(
+                                                egui::RichText::new("■")
+                                                    .size(9.5)
+                                                    .color(egui::Color32::from_rgb(210, 210, 165)),
+                                            );
+                                            ui.label(
+                                                egui::RichText::new("1 hint")
+                                                    .size(9.0)
+                                                    .color(egui::Color32::GRAY),
+                                            );
+                                            ui.label(
+                                                egui::RichText::new("■")
+                                                    .size(9.5)
+                                                    .color(egui::Color32::from_rgb(40, 195, 255)),
+                                            );
+                                            ui.label(
+                                                egui::RichText::new("2 smooth")
+                                                    .size(9.0)
+                                                    .color(egui::Color32::GRAY),
+                                            );
+                                            ui.label(
+                                                egui::RichText::new("■")
+                                                    .size(9.5)
+                                                    .color(egui::Color32::from_rgb(255, 165, 40)),
+                                            );
+                                            ui.label(
+                                                egui::RichText::new("2 sharp/clone")
+                                                    .size(9.0)
+                                                    .color(egui::Color32::GRAY),
+                                            );
+                                            ui.label(
+                                                egui::RichText::new("■")
+                                                    .size(9.5)
+                                                    .color(egui::Color32::from_rgb(255, 55, 135)),
+                                            );
+                                            ui.label(
+                                                egui::RichText::new("3+")
+                                                    .size(9.0)
+                                                    .color(egui::Color32::GRAY),
+                                            );
+                                        });
                                     },
                                 }
                             } else if forensics.is_pending(path) {

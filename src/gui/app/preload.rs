@@ -496,6 +496,7 @@ impl GuiApp {
                                 )
                                 .is_some()
                             {
+                                self.forensics.remove_path(&path);
                                 self.shadow_enhance.remove_path(&path);
                             }
 
@@ -565,6 +566,7 @@ impl GuiApp {
                                         )
                                         .is_some()
                                     {
+                                        self.forensics.remove_path(&path);
                                         self.shadow_enhance.remove_path(&path);
                                     }
                                     self.failed_images.remove(&path);

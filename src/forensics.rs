@@ -35,7 +35,7 @@ use rustdct::DctPlanner;
 
 use crate::{
     image_dwt::{ATrousTransform, Kernel, WaveletLayerBuffer},
-    similarity::continuous_tanimoto,
+    similarity::{continuous_tanimoto, dice_similarity},
 };
 
 /// Default block side in the `HH` subband (`16x16` `HH` samples = `32x32` source pixels).
@@ -74,6 +74,15 @@ const MIN_NOISE_SCALE_FLOOR: f32 = 0.25;
 
 /// Minimum tile-mean Sobel magnitude normalization floor so flat images yield zero edge energy.
 const MIN_EDGE_NORM_FLOOR: f32 = 8.0;
+
+/// Default normalized `[0.0, 1.0]` threshold above which a detector votes active in consensus.
+pub const DEFAULT_CONSENSUS_THRESHOLD: f32 = 0.35;
+
+/// Minimum peak robust z-score required before a noise/wavelet/spectrum detector votes in consensus.
+const CONSENSUS_MIN_PEAK_Z: f32 = 3.5;
+
+/// Minimum per-tile robust z-score required for a z-score detector tile to vote in consensus.
+const CONSENSUS_MIN_TILE_Z: f32 = 2.2;
 
 /// Output of the Mahdian & Saic local noise inconsistency detector.
 #[derive(Debug, Clone)]
@@ -1870,20 +1879,56 @@ pub fn analyze_wavelet_multiscale(
     let len = wi.saturating_mul(hi);
 
     if block_size == 0 || wi < block_size || hi < block_size || len == 0 {
-        return MultiScaleNoiseResult {
-            width: w,
-            height: h,
-            signed_map: vec![0.0; len],
-            global_median_s0: 0.0,
-            global_median_s1: 0.0,
-            global_scale_ratio: 0.0,
-            max_anomaly_sigma: 0.0,
-            edge_overlap: 0.0,
-            total_blocks: 0,
-            masked_blocks: 0,
-        };
+        return empty_multiscale_result(w, h, 0, 0);
     }
 
+    let Some((w0, w1)) = extract_atrous_w0_w1(luma) else {
+        return empty_multiscale_result(w, h, 0, 0);
+    };
+
+    analyze_wavelet_multiscale_with_layers(
+        luma,
+        &w0,
+        &w1,
+        block_size,
+        stride,
+        max_clipped_fraction,
+        true,
+    )
+    .0
+}
+
+/// Tile-resolution signed multi-scale anomaly scores normalized by `max_anomaly_sigma.max(2.5)`.
+struct MultiScaleTileGrid {
+    signed_norm: Vec<f32>,
+    tile_w: usize,
+    tile_h: usize,
+    cell_px: usize,
+    norm_denom: f32,
+}
+
+fn empty_multiscale_result(
+    w: u32,
+    h: u32,
+    total_blocks: usize,
+    masked_blocks: usize,
+) -> MultiScaleNoiseResult {
+    let len = (w as usize).saturating_mul(h as usize);
+    MultiScaleNoiseResult {
+        width: w,
+        height: h,
+        signed_map: vec![0.0; len],
+        global_median_s0: 0.0,
+        global_median_s1: 0.0,
+        global_scale_ratio: 0.0,
+        max_anomaly_sigma: 0.0,
+        edge_overlap: 0.0,
+        total_blocks,
+        masked_blocks,
+    }
+}
+
+fn extract_atrous_w0_w1(luma: &GrayImage) -> Option<(Vec<f32>, Vec<f32>)> {
     let arr = luma_to_f32_array(luma);
     let mut w0_opt: Option<Vec<f32>> = None;
     let mut w1_opt: Option<Vec<f32>> = None;
@@ -1898,21 +1943,39 @@ pub fn analyze_wavelet_multiscale(
             }
         }
     }
+    Some((w0_opt?, w1_opt?))
+}
 
-    let (Some(w0), Some(w1)) = (w0_opt, w1_opt) else {
-        return MultiScaleNoiseResult {
-            width: w,
-            height: h,
-            signed_map: vec![0.0; len],
-            global_median_s0: 0.0,
-            global_median_s1: 0.0,
-            global_scale_ratio: 0.0,
-            max_anomaly_sigma: 0.0,
-            edge_overlap: 0.0,
-            total_blocks: 0,
-            masked_blocks: 0,
-        };
+fn analyze_wavelet_multiscale_with_layers(
+    luma: &GrayImage,
+    w0: &[f32],
+    w1: &[f32],
+    block_size: usize,
+    stride: usize,
+    max_clipped_fraction: f32,
+    emit_full_signed_map: bool,
+) -> (MultiScaleNoiseResult, MultiScaleTileGrid) {
+    let (w, h) = luma.dimensions();
+    let wi = w as usize;
+    let hi = h as usize;
+    let len = wi.saturating_mul(hi);
+    let empty_grid = MultiScaleTileGrid {
+        signed_norm: Vec::new(),
+        tile_w: 0,
+        tile_h: 0,
+        cell_px: 0,
+        norm_denom: MIN_ZSCORE_FLOOR,
     };
+
+    if block_size == 0
+        || wi < block_size
+        || hi < block_size
+        || len == 0
+        || w0.len() < len
+        || w1.len() < len
+    {
+        return (empty_multiscale_result(w, h, 0, 0), empty_grid);
+    }
 
     let eff_stride = stride.clamp(1, block_size);
     let win_h = (hi.saturating_sub(block_size)) / eff_stride + 1;
@@ -1960,8 +2023,8 @@ pub fn analyze_wavelet_multiscale(
 
                     buf0.clear();
                     buf1.clear();
-                    collect_slice_window(&w0, wi, y0, x0, block_size, buf0);
-                    collect_slice_window(&w1, wi, y0, x0, block_size, buf1);
+                    collect_slice_window(w0, wi, y0, x0, block_size, buf0);
+                    collect_slice_window(w1, wi, y0, x0, block_size, buf1);
 
                     let s0 = mad_sigma(buf0);
                     let s1 = mad_sigma(buf1);
@@ -1994,18 +2057,7 @@ pub fn analyze_wavelet_multiscale(
     }
 
     if all_s0.is_empty() {
-        return MultiScaleNoiseResult {
-            width: w,
-            height: h,
-            signed_map: vec![0.0; len],
-            global_median_s0: 0.0,
-            global_median_s1: 0.0,
-            global_scale_ratio: 0.0,
-            max_anomaly_sigma: 0.0,
-            edge_overlap: 0.0,
-            total_blocks,
-            masked_blocks,
-        };
+        return (empty_multiscale_result(w, h, total_blocks, masked_blocks), empty_grid);
     }
 
     let global_median_s0 = median_in_place(&mut all_s0);
@@ -2068,14 +2120,24 @@ pub fn analyze_wavelet_multiscale(
 
     // Floor normalization at 2.5 sigma so uniform authentic images stay calm and unhighlighted.
     let norm_denom = max_anomaly_sigma.max(MIN_ZSCORE_FLOOR);
-    let tile_abs_norm: Vec<f32> =
-        tile_scores.iter().map(|&v| (v.abs() / norm_denom).clamp(0.0, 1.0)).collect();
+    let inv_norm = 1.0_f32 / norm_denom;
+    let signed_norm: Vec<f32> = tile_scores
+        .iter()
+        .map(|&v| {
+            let s = v * inv_norm;
+            if s.is_finite() { s.clamp(-1.0, 1.0) } else { 0.0 }
+        })
+        .collect();
+    let tile_abs_norm: Vec<f32> = signed_norm.iter().map(|&v| v.abs()).collect();
     let edge_map = compute_tile_edge_magnitude_map(luma, tile_w, tile_h, eff_stride);
     let edge_overlap = continuous_tanimoto(&edge_map, &tile_abs_norm);
-    let signed_map =
-        upscale_signed_grid(&tile_scores, tile_w, tile_h, norm_denom, eff_stride, w, h);
+    let signed_map = if emit_full_signed_map {
+        upscale_signed_grid(&tile_scores, tile_w, tile_h, norm_denom, eff_stride, w, h)
+    } else {
+        Vec::new()
+    };
 
-    MultiScaleNoiseResult {
+    let result = MultiScaleNoiseResult {
         width: w,
         height: h,
         signed_map,
@@ -2086,7 +2148,9 @@ pub fn analyze_wavelet_multiscale(
         edge_overlap,
         total_blocks,
         masked_blocks,
-    }
+    };
+    let grid = MultiScaleTileGrid { signed_norm, tile_w, tile_h, cell_px: eff_stride, norm_denom };
+    (result, grid)
 }
 
 // ============================================================================
@@ -2135,22 +2199,10 @@ pub fn analyze_residual_spectrum(
     let block = block_size.max(16);
 
     if wi < block || hi < block || wi == 0 || hi == 0 {
-        return ResidualSpectrumResult {
-            heatmap: GrayImage::from_pixel(w, h, Luma([0])),
-            spectrum_map: GrayImage::from_pixel(32, 32, Luma([0])),
-            peak_ratio: 1.0,
-            grid_score: 1.0,
-            max_deviation: 0.0,
-            z_score_map: Vec::new(),
-            map_width: 0,
-            map_height: 0,
-            map_cell_px: 0,
-            total_blocks: 0,
-            masked_blocks: 0,
-        };
+        return empty_spectrum_result(w, h);
     }
 
-    // 1. Pre-filter low-frequency scene content using level-0 À Trous B3-spline detail layer w_0.
+    // Pre-filter low-frequency scene content using level-0 À Trous B3-spline detail layer w_0.
     let arr = luma_to_f32_array(luma);
     let w0 = ATrousTransform::from_luma_array(arr, 1, Kernel::B3SplineKernel)
         .next()
@@ -2160,31 +2212,50 @@ pub fn analyze_residual_spectrum(
         })
         .unwrap_or_default();
 
-    if w0.len() < wi.saturating_mul(hi) {
-        return ResidualSpectrumResult {
-            heatmap: GrayImage::from_pixel(w, h, Luma([0])),
-            spectrum_map: GrayImage::from_pixel(32, 32, Luma([0])),
-            peak_ratio: 1.0,
-            grid_score: 1.0,
-            max_deviation: 0.0,
-            z_score_map: Vec::new(),
-            map_width: 0,
-            map_height: 0,
-            map_cell_px: 0,
-            total_blocks: 0,
-            masked_blocks: 0,
-        };
+    analyze_residual_spectrum_with_w0(luma, &w0, block_size, stride, max_clipped_fraction)
+}
+
+fn empty_spectrum_result(w: u32, h: u32) -> ResidualSpectrumResult {
+    ResidualSpectrumResult {
+        heatmap: GrayImage::from_pixel(w, h, Luma([0])),
+        spectrum_map: GrayImage::from_pixel(32, 32, Luma([0])),
+        peak_ratio: 1.0,
+        grid_score: 1.0,
+        max_deviation: 0.0,
+        z_score_map: Vec::new(),
+        map_width: 0,
+        map_height: 0,
+        map_cell_px: 0,
+        total_blocks: 0,
+        masked_blocks: 0,
+    }
+}
+
+fn analyze_residual_spectrum_with_w0(
+    luma: &GrayImage,
+    w0: &[f32],
+    block_size: usize,
+    stride: usize,
+    max_clipped_fraction: f32,
+) -> ResidualSpectrumResult {
+    let (w, h) = luma.dimensions();
+    let wi = w as usize;
+    let hi = h as usize;
+    let block = block_size.max(16);
+
+    if wi < block || hi < block || wi == 0 || hi == 0 || w0.len() < wi.saturating_mul(hi) {
+        return empty_spectrum_result(w, h);
     }
 
     let clipped_sat = build_clipped_integral(luma);
     let sat_w = wi.saturating_add(1);
     let max_clipped_limit = max_clipped_fraction.clamp(0.0, 1.0);
 
-    // 2. Global Welch-averaged 2D DCT-II spectrum of w_0 (compact corner inset + global metrics).
+    // 1. Global Welch-averaged 2D DCT-II spectrum of w_0 (compact corner inset + global metrics).
     let (spectrum_map, peak_ratio, grid_score) =
-        compute_global_residual_spectrum(&w0, wi, hi, &clipped_sat, sat_w, max_clipped_limit);
+        compute_global_residual_spectrum(w0, wi, hi, &clipped_sat, sat_w, max_clipped_limit);
 
-    // 3. Spatial local-periodicity heatmap via sliding Hann-windowed 2D DCT-II over w_0.
+    // 2. Spatial local-periodicity heatmap via sliding Hann-windowed 2D DCT-II over w_0.
     // Auto-scale stride slightly on very large images so window count stays responsive.
     let auto_min_stride = ((wi.max(hi) / 256).saturating_mul(8)).min(block);
     let eff_stride = stride.max(auto_min_stride).clamp(1, block);
@@ -2222,7 +2293,7 @@ pub fn analyze_residual_spectrum(
                         continue;
                     }
 
-                    fill_windowed_tile(&w0, wi, x0, y0, block, &hann, tile);
+                    fill_windowed_tile(w0, wi, x0, y0, block, &hann, tile);
                     dct2_2d_in_place(tile, block, &*dct, col_buf);
                     let score = local_periodicity_score(tile, block, &grid_bins, ac_buf);
                     row_out.push(Some(score));
@@ -2687,6 +2758,499 @@ fn dct2_2d_in_place(
             }
         }
     }
+}
+
+// ============================================================================
+// Multi-Detector Consensus Fusion
+// ============================================================================
+
+/// Configuration for multi-detector forensic consensus fusion.
+#[derive(Debug, Clone, Copy)]
+pub struct ConsensusConfig {
+    /// Block size in `HH` samples for hardened noise analysis.
+    pub noise_block_size: usize,
+    /// Stride in `HH` samples for hardened noise analysis.
+    pub noise_stride: usize,
+    /// Block size in source pixels for multi-scale wavelet analysis.
+    pub multiscale_block_size: usize,
+    /// Stride in source pixels for multi-scale wavelet analysis.
+    pub multiscale_stride: usize,
+    /// Window size in source pixels for local periodicity analysis.
+    pub spectrum_block_size: usize,
+    /// Stride in source pixels for local periodicity analysis.
+    pub spectrum_stride: usize,
+    /// Maximum clipped (`0` or `255`) pixel fraction allowed in unmasked windows.
+    pub max_clipped_fraction: f32,
+    /// Clone detection settings (honors `illumination_invariant`).
+    pub clone_config: CloneDetectionConfig,
+    /// Normalized `[0.0, 1.0]` threshold above which a detector marks a tile active.
+    pub active_threshold: f32,
+}
+
+impl Default for ConsensusConfig {
+    fn default() -> Self {
+        Self {
+            noise_block_size: DEFAULT_NOISE_BLOCK_SIZE,
+            noise_stride: DEFAULT_HARDENED_STRIDE,
+            multiscale_block_size: DEFAULT_MULTISCALE_BLOCK_SIZE,
+            multiscale_stride: DEFAULT_MULTISCALE_STRIDE,
+            spectrum_block_size: DEFAULT_SPECTRUM_BLOCK_SIZE,
+            spectrum_stride: DEFAULT_SPECTRUM_STRIDE,
+            max_clipped_fraction: DEFAULT_MAX_CLIPPED_FRACTION,
+            clone_config: CloneDetectionConfig::default(),
+            active_threshold: DEFAULT_CONSENSUS_THRESHOLD,
+        }
+    }
+}
+
+/// Pairwise Continuous Tanimoto and Sorensen-Dice agreement between two detector maps.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct DetectorAgreement {
+    pub tanimoto: f32,
+    pub dice: f32,
+}
+
+/// Pairwise spatial agreement scores across active detectors in a consensus run.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ConsensusAgreement {
+    pub noise_multiscale: DetectorAgreement,
+    pub noise_spectrum: DetectorAgreement,
+    pub multiscale_spectrum: DetectorAgreement,
+    /// Populated when clone detection identifies at least one cluster.
+    pub clone_noise: Option<DetectorAgreement>,
+    /// Populated when clone detection identifies at least one cluster.
+    pub clone_multiscale: Option<DetectorAgreement>,
+    /// Populated when clone detection identifies at least one cluster.
+    pub clone_spectrum: Option<DetectorAgreement>,
+    /// Mean Continuous Tanimoto across significant pairwise comparisons.
+    pub mean_tanimoto: f32,
+    /// Mean Sorensen-Dice across significant pairwise comparisons.
+    pub mean_dice: f32,
+}
+
+/// Output of multi-detector consensus fusion combining Noise Hardened, Wavelet Multi-Scale,
+/// Residual Spectrum, and Clone Patch evidence on a common tile grid.
+#[derive(Debug, Clone)]
+pub struct ConsensusResult {
+    /// Source image width in pixels.
+    pub width: u32,
+    /// Source image height in pixels.
+    pub height: u32,
+    /// Common fusion grid width in tiles.
+    pub grid_width: usize,
+    /// Common fusion grid height in tiles.
+    pub grid_height: usize,
+    /// Source image pixels represented by one tile side.
+    pub cell_px: usize,
+    /// Per-tile count of detectors voting active (`0..=4`).
+    pub support_count: Vec<u8>,
+    /// Per-tile corroborated strength in `[0.0, 1.0]` (`0.0` where fewer than 2 detectors agree).
+    pub corroborated_map: Vec<f32>,
+    /// Per-tile maximum single-detector evidence in `[0.0, 1.0]`.
+    pub max_single_map: Vec<f32>,
+    /// Sign of the multi-scale anomaly per tile (`-1` smooth/upscaled, `0`, `+1` sharp/noisy).
+    pub multiscale_sign: Vec<i8>,
+    /// Fraction of fusion tiles corroborated by 2+ independent detectors.
+    pub corroborated_ratio: f32,
+    /// Maximum detector support count observed on any tile (`0..=4`).
+    pub max_support: u8,
+    /// Pairwise agreement metrics across detectors.
+    pub agreement: ConsensusAgreement,
+    /// Underlying detector summary metrics.
+    pub noise_max_z: f32,
+    pub noise_edge_overlap: f32,
+    pub multiscale_max_sigma: f32,
+    pub multiscale_edge_overlap: f32,
+    pub spectrum_map: GrayImage,
+    pub spectrum_peak_ratio: f32,
+    pub spectrum_grid_score: f32,
+    pub spectrum_max_z: f32,
+    pub clone_clusters: usize,
+    pub clone_affected_ratio: f32,
+    pub illum_invariant: bool,
+    pub masked_blocks: usize,
+    pub total_blocks: usize,
+}
+
+/// Runs Noise Hardened, Wavelet Multi-Scale, Residual Spectrum, and Clone Patch detectors,
+/// sharing one À Trous `w_0`/`w_1` decomposition between the full-resolution wavelet detectors
+/// and fusing their outputs on a common tile grid.
+#[must_use]
+pub fn analyze_consensus(luma: &GrayImage, config: ConsensusConfig) -> ConsensusResult {
+    let (w, h) = luma.dimensions();
+    let wi = w as usize;
+    let hi = h as usize;
+    let empty_spectrum = GrayImage::from_pixel(32, 32, Luma([0]));
+
+    if wi == 0 || hi == 0 {
+        return ConsensusResult {
+            width: w,
+            height: h,
+            grid_width: 0,
+            grid_height: 0,
+            cell_px: 0,
+            support_count: Vec::new(),
+            corroborated_map: Vec::new(),
+            max_single_map: Vec::new(),
+            multiscale_sign: Vec::new(),
+            corroborated_ratio: 0.0,
+            max_support: 0,
+            agreement: ConsensusAgreement::default(),
+            noise_max_z: 0.0,
+            noise_edge_overlap: 0.0,
+            multiscale_max_sigma: 0.0,
+            multiscale_edge_overlap: 0.0,
+            spectrum_map: empty_spectrum,
+            spectrum_peak_ratio: 1.0,
+            spectrum_grid_score: 1.0,
+            spectrum_max_z: 0.0,
+            clone_clusters: 0,
+            clone_affected_ratio: 0.0,
+            illum_invariant: config.clone_config.illumination_invariant,
+            masked_blocks: 0,
+            total_blocks: 0,
+        };
+    }
+
+    // 1. Single shared À Trous B3-spline decomposition for full-res wavelet + spectrum detectors.
+    let (ms_res, ms_grid, spec_res) = if let Some((w0, w1)) = extract_atrous_w0_w1(luma) {
+        let (ms_r, ms_g) = analyze_wavelet_multiscale_with_layers(
+            luma,
+            &w0,
+            &w1,
+            config.multiscale_block_size,
+            config.multiscale_stride,
+            config.max_clipped_fraction,
+            false,
+        );
+        let spec_r = analyze_residual_spectrum_with_w0(
+            luma,
+            &w0,
+            config.spectrum_block_size,
+            config.spectrum_stride,
+            config.max_clipped_fraction,
+        );
+        // Drop w0 and w1 here before running noise and clone detectors.
+        (ms_r, ms_g, spec_r)
+    } else {
+        let empty_grid = MultiScaleTileGrid {
+            signed_norm: Vec::new(),
+            tile_w: 0,
+            tile_h: 0,
+            cell_px: 0,
+            norm_denom: MIN_ZSCORE_FLOOR,
+        };
+        (empty_multiscale_result(w, h, 0, 0), empty_grid, empty_spectrum_result(w, h))
+    };
+
+    // 2. Run Noise Hardened (Haar HH) and Clone Patch (downscaled working buffer).
+    let noise_res = analyze_noise_hardened(
+        luma,
+        config.noise_block_size,
+        config.noise_stride,
+        config.max_clipped_fraction,
+    );
+    let clone_res = analyze_clone_patches(luma, config.clone_config);
+
+    // 3. Choose the finest available tile grid as the common fusion space.
+    let (grid_w, grid_h, cell_px) = if noise_res.map_width > 0 && noise_res.map_height > 0 {
+        (noise_res.map_width, noise_res.map_height, noise_res.map_cell_px.max(1))
+    } else if ms_grid.tile_w > 0 && ms_grid.tile_h > 0 {
+        (ms_grid.tile_w, ms_grid.tile_h, ms_grid.cell_px.max(1))
+    } else if spec_res.map_width > 0 && spec_res.map_height > 0 {
+        (spec_res.map_width, spec_res.map_height, spec_res.map_cell_px.max(1))
+    } else {
+        let fallback_cell = 8usize;
+        (wi.div_ceil(fallback_cell), hi.div_ceil(fallback_cell), fallback_cell)
+    };
+    let tile_count = grid_w.saturating_mul(grid_h);
+
+    let noise_map = resample_grid_bilinear(
+        &noise_res.z_score_map,
+        noise_res.map_width,
+        noise_res.map_height,
+        noise_res.map_cell_px,
+        grid_w,
+        grid_h,
+        cell_px,
+    );
+    let ms_signed = resample_grid_bilinear(
+        &ms_grid.signed_norm,
+        ms_grid.tile_w,
+        ms_grid.tile_h,
+        ms_grid.cell_px,
+        grid_w,
+        grid_h,
+        cell_px,
+    );
+    let ms_abs: Vec<f32> = ms_signed.iter().map(|&v| v.abs()).collect();
+    let spec_map = resample_grid_bilinear(
+        &spec_res.z_score_map,
+        spec_res.map_width,
+        spec_res.map_height,
+        spec_res.map_cell_px,
+        grid_w,
+        grid_h,
+        cell_px,
+    );
+    let clone_map = if clone_res.clusters.is_empty() {
+        vec![0.0_f32; tile_count]
+    } else {
+        downsample_clone_mask_to_grid(&clone_res.label_mask, wi, hi, grid_w, grid_h, cell_px)
+    };
+
+    // 4. Pairwise agreement between continuous normalized detector maps.
+    let pair = |a: &[f32], b: &[f32]| DetectorAgreement {
+        tanimoto: continuous_tanimoto(a, b),
+        dice: dice_similarity(a, b),
+    };
+    let noise_sig = noise_res.max_z_score >= CONSENSUS_MIN_PEAK_Z;
+    let ms_sig = ms_res.max_anomaly_sigma >= CONSENSUS_MIN_PEAK_Z;
+    let spec_sig = spec_res.max_deviation >= CONSENSUS_MIN_PEAK_Z;
+    let clone_sig = !clone_res.clusters.is_empty();
+
+    let noise_multiscale = pair(&noise_map, &ms_abs);
+    let noise_spectrum = pair(&noise_map, &spec_map);
+    let multiscale_spectrum = pair(&ms_abs, &spec_map);
+    let clone_noise = clone_sig.then(|| pair(&clone_map, &noise_map));
+    let clone_multiscale = clone_sig.then(|| pair(&clone_map, &ms_abs));
+    let clone_spectrum = clone_sig.then(|| pair(&clone_map, &spec_map));
+
+    let mut active_pairs = Vec::with_capacity(6);
+    if noise_sig && ms_sig {
+        active_pairs.push(noise_multiscale);
+    }
+    if noise_sig && spec_sig {
+        active_pairs.push(noise_spectrum);
+    }
+    if ms_sig && spec_sig {
+        active_pairs.push(multiscale_spectrum);
+    }
+    if noise_sig && let Some(p) = clone_noise {
+        active_pairs.push(p);
+    }
+    if ms_sig && let Some(p) = clone_multiscale {
+        active_pairs.push(p);
+    }
+    if spec_sig && let Some(p) = clone_spectrum {
+        active_pairs.push(p);
+    }
+    let (mean_tanimoto, mean_dice) = if active_pairs.is_empty() {
+        (0.0, 0.0)
+    } else {
+        let count = active_pairs.len() as f32;
+        (
+            active_pairs.iter().map(|p| p.tanimoto).sum::<f32>() / count,
+            active_pairs.iter().map(|p| p.dice).sum::<f32>() / count,
+        )
+    };
+    let agreement = ConsensusAgreement {
+        noise_multiscale,
+        noise_spectrum,
+        multiscale_spectrum,
+        clone_noise,
+        clone_multiscale,
+        clone_spectrum,
+        mean_tanimoto,
+        mean_dice,
+    };
+
+    // 5. Fuse per-tile corroboration using peak + per-tile z-score gates to suppress noise tails.
+    let active_thr = config.active_threshold.clamp(0.05, 0.95);
+    let noise_denom = noise_res.max_z_score.max(MIN_ZSCORE_FLOOR);
+    let ms_denom = ms_grid.norm_denom.max(MIN_ZSCORE_FLOOR);
+    let spec_denom = spec_res.max_deviation.max(MIN_ZSCORE_FLOOR);
+
+    let mut support_count = Vec::with_capacity(tile_count);
+    let mut corroborated_map = Vec::with_capacity(tile_count);
+    let mut max_single_map = Vec::with_capacity(tile_count);
+    let mut multiscale_sign = Vec::with_capacity(tile_count);
+    let mut corroborated_tiles = 0_usize;
+    let mut max_support = 0_u8;
+
+    for idx in 0..tile_count {
+        let nv = noise_map.get(idx).copied().unwrap_or(0.0);
+        let mv_signed = ms_signed.get(idx).copied().unwrap_or(0.0);
+        let mv = mv_signed.abs();
+        let sv = spec_map.get(idx).copied().unwrap_or(0.0);
+        let cv = clone_map.get(idx).copied().unwrap_or(0.0);
+
+        let n_active = noise_sig && nv >= active_thr && (nv * noise_denom) >= CONSENSUS_MIN_TILE_Z;
+        let m_active = ms_sig && mv >= active_thr && (mv * ms_denom) >= CONSENSUS_MIN_TILE_Z;
+        let s_active = spec_sig && sv >= active_thr && (sv * spec_denom) >= CONSENSUS_MIN_TILE_Z;
+        let c_active = clone_sig && cv >= active_thr;
+
+        let mut count = 0_u8;
+        let mut active_sum = 0.0_f32;
+        if n_active {
+            count = count.saturating_add(1);
+            active_sum += nv;
+        }
+        if m_active {
+            count = count.saturating_add(1);
+            active_sum += mv;
+        }
+        if s_active {
+            count = count.saturating_add(1);
+            active_sum += sv;
+        }
+        if c_active {
+            count = count.saturating_add(1);
+            active_sum += cv;
+        }
+
+        if count > max_support {
+            max_support = count;
+        }
+        let max_one = nv.max(mv).max(sv).max(cv);
+        max_single_map.push(max_one);
+        support_count.push(count);
+        multiscale_sign.push(if mv_signed < -active_thr {
+            -1
+        } else if mv_signed > active_thr {
+            1
+        } else {
+            0
+        });
+
+        if count >= 2 {
+            corroborated_tiles = corroborated_tiles.saturating_add(1);
+            let mean_active = active_sum / f32::from(count);
+            let weight = (f32::from(count) / 3.0).min(1.0);
+            corroborated_map.push((mean_active * (0.55 + 0.45 * weight)).clamp(0.0, 1.0));
+        } else {
+            corroborated_map.push(0.0);
+        }
+    }
+
+    let corroborated_ratio =
+        if tile_count > 0 { corroborated_tiles as f32 / tile_count as f32 } else { 0.0 };
+
+    ConsensusResult {
+        width: w,
+        height: h,
+        grid_width: grid_w,
+        grid_height: grid_h,
+        cell_px,
+        support_count,
+        corroborated_map,
+        max_single_map,
+        multiscale_sign,
+        corroborated_ratio,
+        max_support,
+        agreement,
+        noise_max_z: noise_res.max_z_score,
+        noise_edge_overlap: noise_res.edge_overlap,
+        multiscale_max_sigma: ms_res.max_anomaly_sigma,
+        multiscale_edge_overlap: ms_res.edge_overlap,
+        spectrum_map: spec_res.spectrum_map,
+        spectrum_peak_ratio: spec_res.peak_ratio,
+        spectrum_grid_score: spec_res.grid_score,
+        spectrum_max_z: spec_res.max_deviation,
+        clone_clusters: clone_res.clusters.len(),
+        clone_affected_ratio: clone_res.affected_ratio,
+        illum_invariant: config.clone_config.illumination_invariant,
+        masked_blocks: noise_res.masked_blocks,
+        total_blocks: noise_res.total_blocks,
+    }
+}
+
+/// Bilinearly resamples a tile-resolution grid onto `(dst_w, dst_h)` at `dst_cell` pixels/tile.
+fn resample_grid_bilinear(
+    src: &[f32],
+    src_w: usize,
+    src_h: usize,
+    src_cell: usize,
+    dst_w: usize,
+    dst_h: usize,
+    dst_cell: usize,
+) -> Vec<f32> {
+    let dst_len = dst_w.saturating_mul(dst_h);
+    if dst_len == 0 || src_w == 0 || src_h == 0 || src_cell == 0 || src.is_empty() {
+        return vec![0.0; dst_len];
+    }
+    if src_w == dst_w && src_h == dst_h && src_cell == dst_cell && src.len() >= dst_len {
+        return src.get(..dst_len).unwrap_or(src).to_vec();
+    }
+
+    let max_sx = (src_w.saturating_sub(1)) as f32;
+    let max_sy = (src_h.saturating_sub(1)) as f32;
+    let ratio = dst_cell as f32 / src_cell as f32;
+    let sample = |x: usize, y: usize| -> f32 {
+        src.get(y.saturating_mul(src_w).saturating_add(x)).copied().unwrap_or(0.0)
+    };
+
+    let mut out = Vec::with_capacity(dst_len);
+    for dy in 0..dst_h {
+        let sy = (((dy as f32) + 0.5) * ratio - 0.5).clamp(0.0, max_sy);
+        let y0 = sy.floor() as usize;
+        let y1 = y0.saturating_add(1).min(src_h.saturating_sub(1));
+        let fy = sy - y0 as f32;
+        for dx in 0..dst_w {
+            let sx = (((dx as f32) + 0.5) * ratio - 0.5).clamp(0.0, max_sx);
+            let x0 = sx.floor() as usize;
+            let x1 = x0.saturating_add(1).min(src_w.saturating_sub(1));
+            let fx = sx - x0 as f32;
+
+            let v00 = sample(x0, y0);
+            let v10 = sample(x1, y0);
+            let v01 = sample(x0, y1);
+            let v11 = sample(x1, y1);
+            let top = v00 + (v10 - v00) * fx;
+            let bot = v01 + (v11 - v01) * fx;
+            out.push(top + (bot - top) * fy);
+        }
+    }
+    out
+}
+
+/// Computes per-tile fraction `[0.0, 1.0]` of non-zero pixels from a full-res clone label mask.
+fn downsample_clone_mask_to_grid(
+    mask: &[u8],
+    img_w: usize,
+    img_h: usize,
+    grid_w: usize,
+    grid_h: usize,
+    cell_px: usize,
+) -> Vec<f32> {
+    let tile_count = grid_w.saturating_mul(grid_h);
+    if tile_count == 0 || img_w == 0 || img_h == 0 || cell_px == 0 || mask.is_empty() {
+        return vec![0.0; tile_count];
+    }
+
+    let mut out = Vec::with_capacity(tile_count);
+    for gy in 0..grid_h {
+        let y0 = gy.saturating_mul(cell_px).min(img_h);
+        let y1 = if gy.saturating_add(1) == grid_h {
+            img_h
+        } else {
+            y0.saturating_add(cell_px).min(img_h)
+        };
+        for gx in 0..grid_w {
+            let x0 = gx.saturating_mul(cell_px).min(img_w);
+            let x1 = if gx.saturating_add(1) == grid_w {
+                img_w
+            } else {
+                x0.saturating_add(cell_px).min(img_w)
+            };
+            let mut flagged = 0_usize;
+            let mut total = 0_usize;
+            for y in y0..y1 {
+                let row_start = y.saturating_mul(img_w).saturating_add(x0);
+                let seg_len = x1.saturating_sub(x0);
+                if let Some(seg) = mask.get(row_start..row_start.saturating_add(seg_len)) {
+                    for &v in seg {
+                        if v != 0 {
+                            flagged = flagged.saturating_add(1);
+                        }
+                        total = total.saturating_add(1);
+                    }
+                }
+            }
+            out.push(if total > 0 { flagged as f32 / total as f32 } else { 0.0 });
+        }
+    }
+    out
 }
 
 /// Computes a scalar local-periodicity signature from one `n x n` 2D DCT-II tile.
@@ -3397,5 +3961,92 @@ mod tests {
             m_spliced.edge_overlap
         );
         assert!(h_flat.edge_overlap.is_finite() && (0.0..=1.0).contains(&h_flat.edge_overlap));
+    }
+
+    #[test]
+    fn consensus_corroborates_splice_and_stays_calm_on_uniform_noise() {
+        // Uniform noise image: peak z-scores stay below CONSENSUS_MIN_PEAK_Z -> zero corroboration.
+        let clean = make_noisy_image(256, 256, 128, 8, 0x7F4A_7C15);
+        let res_clean = analyze_consensus(&clean, ConsensusConfig::default());
+        assert_eq!(res_clean.grid_width * res_clean.grid_height, res_clean.support_count.len());
+        assert_eq!(res_clean.corroborated_ratio, 0.0);
+        assert!(res_clean.max_support <= 1);
+        assert_eq!(res_clean.agreement.clone_noise, None);
+
+        // Noisy image with a 64x64 flat+periodic splice in the center: noise, multi-scale, and
+        // spectrum detectors all fire inside the splice region.
+        let mut spliced = make_noisy_image(256, 256, 128, 14, 0x1122_3344);
+        for y in 96..160u32 {
+            for x in 96..160u32 {
+                let periodic = if x % 8 == 0 || y % 8 == 0 { 16 } else { 0 };
+                spliced.put_pixel(x, y, Luma([(128 + periodic).clamp(0, 255) as u8]));
+            }
+        }
+        let res_spliced = analyze_consensus(&spliced, ConsensusConfig::default());
+        assert!(
+            res_spliced.corroborated_ratio > 0.01 && res_spliced.max_support >= 2,
+            "expected corroborated splice: ratio={:.4}, max_support={}, n_z={:.2}, m_z={:.2}, s_z={:.2}",
+            res_spliced.corroborated_ratio,
+            res_spliced.max_support,
+            res_spliced.noise_max_z,
+            res_spliced.multiscale_max_sigma,
+            res_spliced.spectrum_max_z
+        );
+        assert!(
+            res_spliced.agreement.mean_tanimoto > 0.15 && res_spliced.agreement.mean_dice > 0.25,
+            "expected positive agreement: tanimoto={:.3}, dice={:.3}",
+            res_spliced.agreement.mean_tanimoto,
+            res_spliced.agreement.mean_dice
+        );
+        assert!(res_spliced.agreement.mean_tanimoto <= res_spliced.agreement.mean_dice + 1e-5);
+    }
+
+    #[test]
+    fn consensus_propagates_clone_illumination_invariant_flag() {
+        let mut img = GrayImage::new(256, 256);
+        let mut rng = XorShift32(0x4242_1337);
+        for y in 0..256u32 {
+            for x in 0..256u32 {
+                let wave = (((x * 7 + y * 5) % 40) as i32) - 20;
+                let v = (115 + wave + rng.signed_noise(22)).clamp(10, 245) as u8;
+                img.put_pixel(x, y, Luma([v]));
+            }
+        }
+        // Copy a 48x48 patch with +35 brightness shift (invisible to raw clone, caught when illum-invariant).
+        for dy in 0..48u32 {
+            for dx in 0..48u32 {
+                let src = i32::from(img.get_pixel(24 + dx, 40 + dy)[0]);
+                img.put_pixel(152 + dx, 148 + dy, Luma([(src + 35).clamp(0, 255) as u8]));
+            }
+        }
+
+        let res_raw = analyze_consensus(
+            &img,
+            ConsensusConfig {
+                clone_config: CloneDetectionConfig {
+                    illumination_invariant: false,
+                    ..CloneDetectionConfig::default()
+                },
+                ..ConsensusConfig::default()
+            },
+        );
+        let res_illum = analyze_consensus(
+            &img,
+            ConsensusConfig {
+                clone_config: CloneDetectionConfig {
+                    illumination_invariant: true,
+                    ..CloneDetectionConfig::default()
+                },
+                ..ConsensusConfig::default()
+            },
+        );
+
+        assert!(!res_raw.illum_invariant);
+        assert!(res_illum.illum_invariant);
+        assert!(
+            res_illum.clone_clusters > 0 && res_illum.clone_affected_ratio > 0.0,
+            "expected illum-invariant consensus to detect relit clone"
+        );
+        assert!(res_illum.agreement.clone_noise.is_some());
     }
 }
