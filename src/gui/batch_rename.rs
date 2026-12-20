@@ -307,6 +307,7 @@ pub(super) struct BatchRenameState {
     next_seq: u64,
     pub(super) tag_prefixes: [String; TAG_COUNT],
     pub(super) marked_prefix: String,
+    pub(super) saved_prefixes: Vec<String>,
     pub(super) include_space_marked: bool,
     pub(super) rules: BatchRenameRules,
     pub(super) dialog_open: bool,
@@ -346,11 +347,17 @@ impl Default for BatchRenameState {
 impl BatchRenameState {
     #[must_use]
     pub(super) fn new() -> Self {
+        Self::with_saved_prefixes(Vec::new())
+    }
+
+    #[must_use]
+    pub(super) fn with_saved_prefixes(saved_prefixes: Vec<String>) -> Self {
         Self {
             tags: HashMap::new(),
             next_seq: 0,
             tag_prefixes: std::array::from_fn(|_| String::new()),
             marked_prefix: String::new(),
+            saved_prefixes,
             include_space_marked: false,
             rules: BatchRenameRules::default(),
             dialog_open: false,
@@ -372,6 +379,25 @@ impl BatchRenameState {
             thumb_req_tx: None,
             thumb_res_rx: None,
         }
+    }
+
+    #[must_use]
+    pub(super) fn is_prefix_saved(&self, raw: &str) -> bool {
+        crate::configs::normalize_rename_prefix(raw)
+            .is_ok_and(|norm| self.saved_prefixes.contains(&norm))
+    }
+
+    #[must_use]
+    pub(super) fn has_unsaved_row_prefixes(&self, include_marked: bool) -> bool {
+        let mut iter = self
+            .tag_prefixes
+            .iter()
+            .map(String::as_str)
+            .chain(include_marked.then_some(self.marked_prefix.as_str()));
+        iter.any(|raw| {
+            crate::configs::normalize_rename_prefix(raw)
+                .is_ok_and(|norm| !self.saved_prefixes.contains(&norm))
+        })
     }
 
     #[must_use]

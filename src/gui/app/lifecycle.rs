@@ -100,6 +100,7 @@ impl GuiApp {
         let initial_stack_enabled = state.view_mode && persisted_stack_raw;
         let saved_searches = ctx.saved_searches.clone();
         let initial_move_dirs = ctx.gui_config.normalized_move_dirs();
+        let initial_rename_prefixes = ctx.rename_config.normalized_prefixes();
         let ratings_cache = ctx.get_all_ratings().unwrap_or_else(|e| {
             eprintln!("[WARN-DB] Failed to load ratings: {e}");
             HashMap::new()
@@ -214,7 +215,9 @@ impl GuiApp {
             pair_diff: crate::gui::pair_diff::PairDiffState::new(),
             forensics: crate::gui::forensics::ForensicsState::new(),
             shadow_enhance: crate::gui::shadow_enhance::ShadowEnhanceState::new(),
-            batch_rename: crate::gui::batch_rename::BatchRenameState::new(),
+            batch_rename: crate::gui::batch_rename::BatchRenameState::with_saved_prefixes(
+                initial_rename_prefixes,
+            ),
             alt_tag_mode: crate::gui::alt_modes::AltTagMode::default(),
             move_buckets: crate::gui::alt_modes::MoveBucketsState::new(initial_move_dirs),
             ratings_cache,

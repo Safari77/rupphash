@@ -25,12 +25,13 @@ use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize, Zeroizing};
 
 pub use crate::configs::{
-    ConfigError, GroupingConfig, GuiConfig, HdrConfig, PaletteConfig, PaletteSort,
+    ConfigError, GroupingConfig, GuiConfig, HdrConfig, PaletteConfig, PaletteSort, RenameConfig,
 };
 use crate::{
     configs::{
         load_or_init_config, save_grouping_config as save_grouping_cfg,
         save_gui_config as save_gui_cfg, save_map_selection as save_map_sel,
+        save_rename_config as save_rename_cfg,
     },
     image_features::ImageFeatures,
 };
@@ -475,6 +476,7 @@ pub struct AppContext {
     pub meta_key: [u8; 32],
     pub grouping_config: GroupingConfig,
     pub gui_config: GuiConfig,
+    pub rename_config: RenameConfig,
     pub locations: HashMap<String, Point<f64>>,
     pub map_providers: HashMap<String, String>,
     pub selected_provider: String,
@@ -807,6 +809,7 @@ impl AppContext {
             meta_key,
             grouping_config: loaded.grouping,
             gui_config: loaded.gui,
+            rename_config: loaded.rename,
             locations: loaded.locations,
             map_providers: loaded.map_providers,
             selected_provider: loaded.selected_provider,
@@ -837,6 +840,7 @@ impl AppContext {
             meta_key,
             grouping_config: GroupingConfig::default(),
             gui_config: GuiConfig::default(),
+            rename_config: RenameConfig::default(),
             locations: HashMap::new(),
             map_providers: HashMap::new(),
             selected_provider: String::new(),
@@ -2188,6 +2192,14 @@ impl AppContext {
     /// Returns [`DbError`] if the config cannot be read, parsed, or written.
     pub fn save_grouping_config(&self, grouping_config: &GroupingConfig) -> Result<(), DbError> {
         Ok(save_grouping_cfg(grouping_config)?)
+    }
+
+    /// Persist updated batch rename settings to `phdupes.toml`.
+    ///
+    /// # Errors
+    /// Returns [`DbError`] if the config cannot be read, parsed, or written.
+    pub fn save_rename_config(&self, rename_config: &RenameConfig) -> Result<(), DbError> {
+        Ok(save_rename_cfg(rename_config)?)
     }
 }
 

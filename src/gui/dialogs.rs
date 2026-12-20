@@ -3312,6 +3312,9 @@ fn render_batch_rename_dialog(app: &mut GuiApp, ctx: &egui::Context) {
         Vec<std::path::PathBuf>,
     )> = None;
     let mut thumb_to_request: Option<std::path::PathBuf> = None;
+    let mut save_single_prefix: Option<String> = None;
+    let mut save_all_prefixes = false;
+    let mut delete_saved_prefix: Option<String> = None;
 
     let tag_counts = app.batch_rename.tag_counts();
     let marked_only_count = app
@@ -3349,7 +3352,7 @@ fn render_batch_rename_dialog(app: &mut GuiApp, ctx: &egui::Context) {
         .show(ctx, |ui| {
             ui.label(
                 egui::RichText::new(
-                    "Session-only rules (not saved to phdupes.toml). Tag files with Alt+1..5 (Alt+0 clears) or Ctrl+A for bulk tag.",
+                    "Session-only rules (save reusable prefixes to phdupes.toml below). Tag files with Alt+1..5 (Alt+0 clears) or Ctrl+A for bulk tag.",
                 )
                 .small()
                 .weak(),
@@ -3511,10 +3514,27 @@ fn render_batch_rename_dialog(app: &mut GuiApp, ctx: &egui::Context) {
 
             // --- 2. Category Tag Prefixes ([1]..[5] + optional [M]) ---
             // Full-width horizontal rows so each prefix TextEdit spans the entire remaining row width.
+            let include_marked_for_save =
+                marked_only_count > 0 && app.batch_rename.include_space_marked;
+            let has_unsaved_prefixes =
+                app.batch_rename.has_unsaved_row_prefixes(include_marked_for_save);
             ui.horizontal_wrapped(|ui| {
                 ui.strong("Category Prefixes");
                 ui.add_space(8.0);
                 ui.checkbox(&mut app.batch_rename.show_unused_tags, "Show all tags [1..5]");
+                ui.add_space(8.0);
+                if ui
+                    .add_enabled(
+                        has_unsaved_prefixes,
+                        egui::Button::new("Save all to phdupes.toml"),
+                    )
+                    .on_hover_text(
+                        "Save all non-empty category prefixes into [rename].prefixes in phdupes.toml",
+                    )
+                    .clicked()
+                {
+                    save_all_prefixes = true;
+                }
                 ui.add_space(10.0);
                 ui.label(
                     egui::RichText::new("Tokens: {date}  {year}  {ym}  {dir}  {camera}")
@@ -3524,6 +3544,10 @@ fn render_batch_rename_dialog(app: &mut GuiApp, ctx: &egui::Context) {
             });
             ui.add_space(4.0);
 
+            let saved_prefixes_snapshot = app.batch_rename.saved_prefixes.clone();
+            let mut selected_preset: Option<(RenameBucket, String)> = None;
+            let picker_col_w = 72.0;
+            let save_col_w = 48.0;
             let clear_col_w = 56.0;
             for tag in 1..=TAG_COUNT as u8 {
                 let count = tag
@@ -3552,10 +3576,14 @@ fn render_batch_rename_dialog(app: &mut GuiApp, ctx: &egui::Context) {
                     );
 
                     let spacing = ui.spacing().item_spacing.x;
-                    let edit_w = (ui.available_width() - clear_col_w - spacing).max(160.0);
-                    if let Some(prefix_buf) =
-                        app.batch_rename.prefix_for_bucket_mut(RenameBucket::Tag(tag))
-                    {
+                    let edit_w = (ui.available_width()
+                        - picker_col_w
+                        - save_col_w
+                        - clear_col_w
+                        - spacing * 3.0)
+                        .max(140.0);
+                    let bucket = RenameBucket::Tag(tag);
+                    if let Some(prefix_buf) = app.batch_rename.prefix_for_bucket_mut(bucket) {
                         let resp = ui.add(
                             egui::TextEdit::singleline(prefix_buf)
                                 .hint_text(format!("prefix for tag {tag}..."))
@@ -3565,6 +3593,51 @@ fn render_batch_rename_dialog(app: &mut GuiApp, ctx: &egui::Context) {
                             resp.request_focus();
                             app.batch_rename.focus_requested = true;
                         }
+                    }
+
+                    ui.push_id(("rename_preset_picker", tag), |ui| {
+                        ui.add_enabled_ui(!saved_prefixes_snapshot.is_empty(), |ui| {
+                            let menu_resp = ui.menu_button("Presets", |ui| {
+                                egui::ScrollArea::vertical().max_height(240.0).show(ui, |ui| {
+                                    for preset in &saved_prefixes_snapshot {
+                                        ui.horizontal(|ui| {
+                                            if ui.button(preset).clicked() {
+                                                selected_preset = Some((bucket, preset.clone()));
+                                                ui.close();
+                                            }
+                                            if ui
+                                                .small_button("×")
+                                                .on_hover_text("Remove from phdupes.toml")
+                                                .clicked()
+                                            {
+                                                delete_saved_prefix = Some(preset.clone());
+                                            }
+                                        });
+                                    }
+                                });
+                            });
+                            if saved_prefixes_snapshot.is_empty() {
+                                menu_resp.response.on_disabled_hover_text(
+                                    "No saved prefixes in [rename].prefixes yet",
+                                );
+                            }
+                        });
+                    });
+
+                    let current_raw = app.batch_rename.prefix_for_bucket(bucket).to_string();
+                    let already_saved = app.batch_rename.is_prefix_saved(&current_raw);
+                    let can_save = !current_raw.trim().is_empty() && !already_saved;
+                    let save_btn = ui.add_enabled(
+                        can_save,
+                        egui::Button::new("Save").min_size(egui::vec2(save_col_w, 20.0)),
+                    );
+                    let save_hover = if already_saved {
+                        "Already saved in phdupes.toml"
+                    } else {
+                        "Save prefix to [rename].prefixes in phdupes.toml"
+                    };
+                    if save_btn.on_hover_text(save_hover).clicked() {
+                        save_single_prefix = Some(current_raw);
                     }
 
                     let clear_btn = ui.add_enabled(
@@ -3589,15 +3662,81 @@ fn render_batch_rename_dialog(app: &mut GuiApp, ctx: &egui::Context) {
                     );
                     let marked_enabled = app.batch_rename.include_space_marked;
                     let spacing = ui.spacing().item_spacing.x;
-                    let edit_w = (ui.available_width() - clear_col_w - spacing).max(160.0);
+                    let edit_w = (ui.available_width()
+                        - picker_col_w
+                        - save_col_w
+                        - clear_col_w
+                        - spacing * 3.0)
+                        .max(140.0);
                     ui.add_enabled(
                         marked_enabled,
                         egui::TextEdit::singleline(&mut app.batch_rename.marked_prefix)
                             .hint_text("prefix for [M] marked...")
                             .desired_width(edit_w),
                     );
+
+                    ui.push_id("rename_preset_picker_marked", |ui| {
+                        ui.add_enabled_ui(
+                            marked_enabled && !saved_prefixes_snapshot.is_empty(),
+                            |ui| {
+                                let menu_resp = ui.menu_button("Presets", |ui| {
+                                    egui::ScrollArea::vertical().max_height(240.0).show(
+                                        ui,
+                                        |ui| {
+                                            for preset in &saved_prefixes_snapshot {
+                                                ui.horizontal(|ui| {
+                                                    if ui.button(preset).clicked() {
+                                                        selected_preset = Some((
+                                                            RenameBucket::Marked,
+                                                            preset.clone(),
+                                                        ));
+                                                        ui.close();
+                                                    }
+                                                    if ui
+                                                        .small_button("×")
+                                                        .on_hover_text("Remove from phdupes.toml")
+                                                        .clicked()
+                                                    {
+                                                        delete_saved_prefix = Some(preset.clone());
+                                                    }
+                                                });
+                                            }
+                                        },
+                                    );
+                                });
+                                if saved_prefixes_snapshot.is_empty() {
+                                    menu_resp.response.on_disabled_hover_text(
+                                        "No saved prefixes in [rename].prefixes yet",
+                                    );
+                                }
+                            },
+                        );
+                    });
+
+                    let current_raw = app.batch_rename.marked_prefix.clone();
+                    let already_saved = app.batch_rename.is_prefix_saved(&current_raw);
+                    let can_save = marked_enabled && !current_raw.trim().is_empty() && !already_saved;
+                    let save_btn = ui.add_enabled(
+                        can_save,
+                        egui::Button::new("Save").min_size(egui::vec2(save_col_w, 20.0)),
+                    );
+                    let save_hover = if already_saved {
+                        "Already saved in phdupes.toml"
+                    } else {
+                        "Save prefix to [rename].prefixes in phdupes.toml"
+                    };
+                    if save_btn.on_hover_text(save_hover).clicked() {
+                        save_single_prefix = Some(current_raw);
+                    }
+
                     ui.add_space(clear_col_w);
                 });
+            }
+
+            if let Some((bucket, preset)) = selected_preset
+                && let Some(buf) = app.batch_rename.prefix_for_bucket_mut(bucket)
+            {
+                *buf = preset;
             }
 
             // Recompute live plan after any rule or prefix edit above.
@@ -4297,6 +4436,15 @@ fn render_batch_rename_dialog(app: &mut GuiApp, ctx: &egui::Context) {
 
     if reset_manual_order {
         app.batch_rename.manual_order_overrides.clear();
+    }
+    if let Some(raw) = save_single_prefix {
+        app.save_rename_prefix_to_config(&raw);
+    }
+    if save_all_prefixes {
+        app.save_all_rename_prefixes_to_config();
+    }
+    if let Some(prefix) = delete_saved_prefix {
+        app.delete_saved_rename_prefix(&prefix);
     }
     if let Some((bucket, rep_path, delta, cur_order)) = nudge_row_order {
         app.batch_rename.nudge_unit_order(bucket, &rep_path, delta, &cur_order);

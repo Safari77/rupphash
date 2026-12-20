@@ -104,6 +104,17 @@
       "type": "string",
       "pattern": "^(0[xX])?[0-9a-fA-F]{64}$"
     },
+    "rename": {
+      "description": "Batch rename preferences and reusable category prefix presets (`[rename]`).",
+      "allOf": [
+        {
+          "$ref": "#/definitions/RenameConfig"
+        }
+      ],
+      "default": {
+        "prefixes": []
+      }
+    },
     "saved_searches": {
       "description": "Reusable smart search presets shown in the GUI `Ctrl+F` search dialog (`[saved_searches]`).",
       "type": "object",
@@ -447,6 +458,23 @@
           "minItems": 2
         }
       ]
+    },
+    "RenameConfig": {
+      "description": "Batch rename preferences (`[rename]`).",
+      "type": "object",
+      "properties": {
+        "prefixes": {
+          "description": "Reusable category prefix presets offered in the Batch Rename dialog (unlimited).\nSupports `{date}`, `{year}`, `{ym}`, `{dir}`, and `{camera}` tokens.",
+          "type": "array",
+          "default": [],
+          "items": {
+            "description": "Reusable category prefix preset for Batch Rename. Supports {date}, {year}, {ym}, {dir}, and {camera} tokens; cannot contain path separators.",
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      },
+      "additionalProperties": false
     },
     "SavedSearch": {
       "description": "Reusable smart search preset persisted under `[saved_searches]` in `phdupes.toml`.",

@@ -233,6 +233,104 @@ impl GuiApp {
         }
     }
 
+    /// Save a single category prefix into `[rename].prefixes` in `phdupes.toml`.
+    pub(in crate::gui) fn save_rename_prefix_to_config(&mut self, raw: &str) {
+        let norm = match crate::configs::normalize_rename_prefix(raw) {
+            Ok(p) => p,
+            Err(msg) => {
+                self.set_status(msg, true);
+                return;
+            },
+        };
+        if self.batch_rename.saved_prefixes.contains(&norm) {
+            self.set_status(format!("Prefix \"{norm}\" is already saved in phdupes.toml."), false);
+            return;
+        }
+        let mut next = self.batch_rename.saved_prefixes.clone();
+        next.push(norm.clone());
+        match self.ctx.save_rename_config(&crate::configs::RenameConfig { prefixes: next.clone() })
+        {
+            Ok(()) => {
+                self.batch_rename.saved_prefixes = next;
+                self.set_status(format!("Saved prefix \"{norm}\" to phdupes.toml."), false);
+            },
+            Err(e) => {
+                self.set_status(format!("Failed to save prefix: {e}"), true);
+            },
+        }
+    }
+
+    /// Merge all non-empty category prefixes from the Batch Rename dialog into `[rename].prefixes`.
+    pub(in crate::gui) fn save_all_rename_prefixes_to_config(&mut self) {
+        let mut next = self.batch_rename.saved_prefixes.clone();
+        let mut added = 0usize;
+
+        let candidates = self.batch_rename.tag_prefixes.iter().map(String::as_str).chain(
+            self.batch_rename
+                .include_space_marked
+                .then_some(self.batch_rename.marked_prefix.as_str()),
+        );
+
+        for raw in candidates {
+            if raw.trim().is_empty() {
+                continue;
+            }
+            let norm = match crate::configs::normalize_rename_prefix(raw) {
+                Ok(p) => p,
+                Err(msg) => {
+                    self.set_status(msg, true);
+                    return;
+                },
+            };
+            if !next.contains(&norm) {
+                next.push(norm);
+                added = added.saturating_add(1);
+            }
+        }
+
+        if added == 0 {
+            self.set_status(
+                "All current category prefixes are already saved in phdupes.toml.".to_string(),
+                false,
+            );
+            return;
+        }
+
+        match self.ctx.save_rename_config(&crate::configs::RenameConfig { prefixes: next.clone() })
+        {
+            Ok(()) => {
+                self.batch_rename.saved_prefixes = next;
+                self.set_status(format!("Saved {added} prefix(es) to phdupes.toml."), false);
+            },
+            Err(e) => {
+                self.set_status(format!("Failed to save prefixes: {e}"), true);
+            },
+        }
+    }
+
+    /// Remove a saved category prefix from `[rename].prefixes` in `phdupes.toml`.
+    pub(in crate::gui) fn delete_saved_rename_prefix(&mut self, prefix: &str) {
+        let mut next = self.batch_rename.saved_prefixes.clone();
+        let before = next.len();
+        next.retain(|p| p != prefix);
+        if next.len() == before {
+            return;
+        }
+        match self.ctx.save_rename_config(&crate::configs::RenameConfig { prefixes: next.clone() })
+        {
+            Ok(()) => {
+                self.batch_rename.saved_prefixes = next;
+                self.set_status(
+                    format!("Removed saved prefix \"{prefix}\" from phdupes.toml."),
+                    false,
+                );
+            },
+            Err(e) => {
+                self.set_status(format!("Failed to update phdupes.toml: {e}"), true);
+            },
+        }
+    }
+
     /// Execute queued Move bucket operations `[1..=5]`, sync GUI state, and record `Ctrl+Z` undo.
     pub(in crate::gui) fn perform_batch_move_buckets(&mut self) {
         let mut by_slot: HashMap<u8, Vec<PathBuf>> = HashMap::new();

@@ -69,6 +69,10 @@ external_editor = "darktable {path}"
 # Predefined destination directories for Alt+[1-5] Move mode (up to 5 slots).
 move_dirs = ["/photos/selects", "/photos/edit", "/photos/archive", "", ""]
 
+[rename]
+# Reusable category prefix presets offered in the Batch Rename dialog (unlimited).
+prefixes = ["{date}_portrait", "landscape", "macro"]
+
 [saved_searches."Golden Hour 4+"]
 filename = ""
 exif = "SunAltitude:-3-3"

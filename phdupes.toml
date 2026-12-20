@@ -153,6 +153,13 @@ exif_tags = [
     "DerivedCountry",
 ]
 
+# Batch rename preferences and reusable category prefix presets (`[rename]`).
+[rename]
+# Unlimited list of saved category prefix presets offered in the Batch Rename
+# dialog's `Presets` picker. Supports `{date}`, `{year}`, `{ym}`, `{dir}`, and
+# `{camera}` tokens; cannot contain path separators. Default: []
+prefixes = ["{date}_portrait", "landscape", "macro"]
+
 # Named reference GPS coordinates used for distance and bearing search queries
 # (e.g. `near:home:10km`). Supports both `{ lat = ..., lon = ... }` and
 # `[lon, lat]` (note longitude-first order in the array form).

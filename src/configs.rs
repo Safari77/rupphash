@@ -8,6 +8,7 @@ use std::{
 };
 
 use geo::Point;
+use icu_normalizer::ComposingNormalizer;
 use schemars::{JsonSchema, Schema, SchemaGenerator, generate::SchemaSettings, json_schema};
 use serde::{Deserialize, Serialize};
 use tempfile::NamedTempFile;
@@ -140,6 +141,27 @@ impl JsonSchema for ExifTagItemSchema {
             "type": "string",
             "minLength": 1,
             "description": "EXIF or derived tag name displayed in the GUI metadata sidebar (run `phdupes --show-exif-tags` for supported names)."
+        })
+    }
+}
+
+/// Inline schema marker for `[rename].prefixes` array items (Taplo array-key hover).
+struct RenamePrefixItemSchema;
+
+impl JsonSchema for RenamePrefixItemSchema {
+    fn inline_schema() -> bool {
+        true
+    }
+
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        std::borrow::Cow::Borrowed("RenamePrefixItem")
+    }
+
+    fn json_schema(_gen: &mut SchemaGenerator) -> Schema {
+        json_schema!({
+            "type": "string",
+            "minLength": 1,
+            "description": "Reusable category prefix preset for Batch Rename. Supports {date}, {year}, {ym}, {dir}, and {camera} tokens; cannot contain path separators."
         })
     }
 }
@@ -622,6 +644,50 @@ impl Default for GuiConfig {
     }
 }
 
+/// Batch rename preferences (`[rename]`).
+#[derive(Debug, Default, Serialize, Deserialize, Clone, PartialEq, Eq, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct RenameConfig {
+    /// Reusable category prefix presets offered in the Batch Rename dialog (unlimited).
+    /// Supports `{date}`, `{year}`, `{ym}`, `{dir}`, and `{camera}` tokens.
+    #[serde(default)]
+    #[schemars(with = "Vec<RenamePrefixItemSchema>")]
+    pub prefixes: Vec<String>,
+}
+
+/// NFC-normalize, trim, and validate a Batch Rename category prefix preset.
+///
+/// # Errors
+/// Returns an error message if the normalized prefix is empty or contains path separators (`/` or `\`) or NUL.
+pub fn normalize_rename_prefix(raw: &str) -> Result<String, String> {
+    let normalizer = ComposingNormalizer::new_nfc();
+    let nfc = normalizer.normalize(raw);
+    let trimmed = nfc.trim();
+    if trimmed.is_empty() {
+        return Err("Prefix cannot be empty.".to_string());
+    }
+    if trimmed.contains('/') || trimmed.contains('\\') || trimmed.contains('\0') {
+        return Err("Prefix cannot contain path separators or NUL characters.".to_string());
+    }
+    Ok(trimmed.to_string())
+}
+
+impl RenameConfig {
+    /// Returns NFC-normalized, trimmed, valid, deduplicated prefixes in original order.
+    #[must_use]
+    pub fn normalized_prefixes(&self) -> Vec<String> {
+        let mut out = Vec::with_capacity(self.prefixes.len());
+        for raw in &self.prefixes {
+            if let Ok(norm) = normalize_rename_prefix(raw)
+                && !out.contains(&norm)
+            {
+                out.push(norm);
+            }
+        }
+        out
+    }
+}
+
 /// Reusable smart search preset persisted under `[saved_searches]` in `phdupes.toml`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
@@ -682,6 +748,9 @@ pub struct Config {
     /// Desktop GUI appearance, rendering, and workflow preferences.
     #[serde(default)]
     gui: GuiConfig,
+    /// Batch rename preferences and reusable category prefix presets (`[rename]`).
+    #[serde(default)]
+    rename: RenameConfig,
     /// Named reference GPS coordinates used for distance/bearing search queries (`[locations]`).
     #[serde(default)]
     locations: HashMap<String, LocationOption>,
@@ -739,6 +808,7 @@ pub struct LoadedConfig {
     pub db_size_mb: u32,
     pub grouping: GroupingConfig,
     pub gui: GuiConfig,
+    pub rename: RenameConfig,
     pub locations: HashMap<String, Point<f64>>,
     pub map_providers: HashMap<String, String>,
     pub selected_provider: String,
@@ -883,6 +953,7 @@ pub fn load_or_init_config() -> Result<LoadedConfig, ConfigError> {
             db_size_mb: DEFAULT_DB_SIZE_MB,
             grouping: GroupingConfig::default(),
             gui: GuiConfig::default(),
+            rename: RenameConfig::default(),
             locations: HashMap::new(),
             map_providers: default_map_providers(),
             selected_provider: Some("OpenStreetMap".to_string()),
@@ -913,6 +984,7 @@ pub fn load_or_init_config() -> Result<LoadedConfig, ConfigError> {
         db_size_mb: cfg.db_size_mb,
         grouping: mem::take(&mut cfg.grouping),
         gui: mem::take(&mut cfg.gui),
+        rename: mem::take(&mut cfg.rename),
         locations,
         map_providers,
         selected_provider,
@@ -998,6 +1070,28 @@ pub fn save_saved_searches(
     save_saved_searches_at(&config_path, saved_searches)
 }
 
+fn save_rename_config_at(
+    config_path: &Path,
+    rename_config: &RenameConfig,
+) -> Result<(), ConfigError> {
+    if config_path.exists() {
+        let content = Zeroizing::new(fs::read_to_string(config_path)?);
+        let mut cfg: Config = toml::from_str(&content)
+            .map_err(|source| ConfigError::TomlParse { path: config_path.to_path_buf(), source })?;
+        cfg.rename = RenameConfig { prefixes: rename_config.normalized_prefixes() };
+        write_config(config_path, &cfg)?;
+    } else {
+        eprintln!("[DEBUG-DB] Config file does not exist at {:?}", config_path);
+    }
+    Ok(())
+}
+
+pub fn save_rename_config(rename_config: &RenameConfig) -> Result<(), ConfigError> {
+    let config_dir = dirs::config_dir().ok_or(ConfigError::NoConfigDir)?;
+    let config_path = config_dir.join(CONFIG_FILE_NAME);
+    save_rename_config_at(&config_path, rename_config)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1027,6 +1121,7 @@ mod tests {
             db_size_mb: DEFAULT_DB_SIZE_MB,
             grouping: GroupingConfig::default(),
             gui: GuiConfig::default(),
+            rename: RenameConfig::default(),
             locations: HashMap::new(),
             map_providers: default_map_providers(),
             selected_provider: Some("OpenStreetMap".to_string()),
@@ -1077,6 +1172,7 @@ extensions = ["png", "jpg"]
             db_size_mb: DEFAULT_DB_SIZE_MB,
             grouping: GroupingConfig::default(),
             gui: GuiConfig::default(),
+            rename: RenameConfig::default(),
             locations: HashMap::new(),
             map_providers: default_map_providers(),
             selected_provider: Some("OpenStreetMap".to_string()),
@@ -1110,6 +1206,7 @@ extensions = ["png", "jpg"]
             db_size_mb: DEFAULT_DB_SIZE_MB,
             grouping: GroupingConfig::default(),
             gui: GuiConfig::default(),
+            rename: RenameConfig::default(),
             locations: HashMap::new(),
             map_providers: default_map_providers(),
             selected_provider: Some("OpenStreetMap".to_string()),
@@ -1155,6 +1252,67 @@ extensions = ["png", "jpg"]
         assert!(cfg.locations.contains_key("studio"));
         assert!(cfg.map_providers.contains_key("OpenStreetMap"));
         assert!(cfg.saved_searches.contains_key("Golden Hour 4+"));
+        assert!(!cfg.rename.prefixes.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn rename_prefixes_normalize_nfc_dedupe_and_roundtrip() -> Result<(), Box<dyn std::error::Error>>
+    {
+        // NFD "cafe\u{0301}" normalizes to NFC "caf\u{00e9}" and deduplicates against it.
+        assert_eq!(normalize_rename_prefix("  cafe\u{0301}  ").unwrap(), "caf\u{00e9}");
+        assert!(normalize_rename_prefix("   ").is_err());
+        assert!(normalize_rename_prefix("bad/prefix").is_err());
+        assert!(normalize_rename_prefix("bad\\prefix").is_err());
+        assert!(normalize_rename_prefix("bad\0prefix").is_err());
+
+        let rename = RenameConfig {
+            prefixes: vec![
+                "  cafe\u{0301} ".to_string(),
+                "{date}_portrait".to_string(),
+                "caf\u{00e9}".to_string(),
+                "   ".to_string(),
+                "bad/path".to_string(),
+                "landscape".to_string(),
+                "macro".to_string(),
+                "street".to_string(),
+                "wildlife".to_string(),
+                "family".to_string(),
+            ],
+        };
+        let normalized = rename.normalized_prefixes();
+        assert_eq!(
+            normalized,
+            vec![
+                "caf\u{00e9}",
+                "{date}_portrait",
+                "landscape",
+                "macro",
+                "street",
+                "wildlife",
+                "family",
+            ]
+        );
+
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("phdupes.toml");
+        let cfg = Config {
+            master_key: "ef".repeat(32),
+            db_size_mb: DEFAULT_DB_SIZE_MB,
+            grouping: GroupingConfig::default(),
+            gui: GuiConfig::default(),
+            rename: RenameConfig::default(),
+            locations: HashMap::new(),
+            map_providers: default_map_providers(),
+            selected_provider: Some("OpenStreetMap".to_string()),
+            saved_searches: HashMap::new(),
+        };
+        write_config(&path, &cfg)?;
+        save_rename_config_at(&path, &rename)?;
+
+        let reloaded: Config = toml::from_str(&fs::read_to_string(&path)?)?;
+        assert_eq!(reloaded.master_key, "ef".repeat(32));
+        assert_eq!(reloaded.rename.prefixes, normalized);
         Ok(())
     }
 
