@@ -90,8 +90,15 @@ pub(in crate::gui) fn update_file_metadata(
     // Persist to database if we found the file and something changed
     if let Some((unique_file_id, gps_pos, exif_timestamp, changed)) = found_info {
         if changed && let Some(ref db_tx) = app.db_tx {
-            // Build ImageFeatures from the data we have
-            let mut features = ImageFeatures::new(w, h);
+            // Preserve existing EXIF and derived tags (such as PDQ quality) when updating metadata.
+            let mut features = app
+                .ctx
+                .get_features(&content_hash)
+                .ok()
+                .flatten()
+                .unwrap_or_else(|| ImageFeatures::new(w, h));
+            features.width = w;
+            features.height = h;
 
             // Add orientation if not default
             if orientation != 1 {

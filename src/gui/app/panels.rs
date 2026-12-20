@@ -1179,8 +1179,10 @@ impl GuiApp {
                                         .color(egui::Color32::from_rgb(90, 220, 255)),
                                 );
                             }
-                            if let Some((_, is_best)) = sharp_badge_opt {
-                                let col = if is_best {
+                            if let Some((ref label, is_best)) = sharp_badge_opt {
+                                let col = if label.ends_with('!') {
+                                    egui::Color32::from_rgb(255, 195, 90)
+                                } else if is_best {
                                     egui::Color32::from_rgb(110, 245, 145)
                                 } else {
                                     egui::Color32::from_rgb(145, 200, 235)

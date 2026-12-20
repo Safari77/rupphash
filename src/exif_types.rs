@@ -196,6 +196,7 @@ pub fn tag_id_to_name(tag_id: u16) -> Option<&'static str> {
         TAG_DERIVED_SUN_ALTITUDE => "SunAltitude",
         TAG_DERIVED_TIMEZONE => "Timezone",
         TAG_DERIVED_TIMESTAMP => "Timestamp",
+        TAG_DERIVED_PDQ_QUALITY => "PdqQuality",
         _ => return None,
     })
 }
@@ -250,6 +251,7 @@ pub fn name_to_tag_id(name: &str) -> Option<u16> {
         "sunaltitude" | "derivedsunaltitude" => TAG_DERIVED_SUN_ALTITUDE,
         "timezone" | "tz" | "derivedtimezone" => TAG_DERIVED_TIMEZONE,
         "timestamp" | "derivedtimestamp" => TAG_DERIVED_TIMESTAMP,
+        "pdqquality" | "derivedpdqquality" => TAG_DERIVED_PDQ_QUALITY,
         _ => return None,
     })
 }

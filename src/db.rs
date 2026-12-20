@@ -587,8 +587,8 @@ pub fn create_feature_update(
     Some((Some((meta_key, content_hash)), None, Some((content_hash, features)), None, None))
 }
 
-/// Create a `DbUpdate` for caching on-demand PDQ hash and DCT coefficients without
-/// overwriting existing `ImageFeatures` metadata.
+/// Create a `DbUpdate` for caching on-demand PDQ hash and DCT coefficients, optionally updating
+/// `ImageFeatures` (e.g., to persist `TAG_DERIVED_PDQ_QUALITY`).
 #[must_use]
 pub fn create_pdq_hash_update(
     meta_key_secret: &[u8; 32],
@@ -597,6 +597,7 @@ pub fn create_pdq_hash_update(
     content_hash: [u8; 32],
     pdqhash: [u8; 32],
     coefficients: Vec<f32>,
+    features: Option<ImageFeatures>,
 ) -> Option<DbUpdate> {
     let metadata = fs::metadata(path).ok()?;
     let meta_key = compute_meta_key_from_metadata(meta_key_secret, &metadata, unique_file_id);
@@ -604,7 +605,7 @@ pub fn create_pdq_hash_update(
     Some((
         Some((meta_key, content_hash)),
         Some((content_hash, HashValue::PdqHash(pdqhash))),
-        None,
+        features.map(|f| (content_hash, f)),
         Some((content_hash, CachedCoefficients { coefficients })),
         None,
     ))

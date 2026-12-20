@@ -3042,17 +3042,27 @@ pub fn compute_pdq_for_file(
     let dihedral_hashes =
         if need_dihedral { Some(features.generate_dihedral_hashes()) } else { None };
 
-    if let Some(tx) = db_tx
-        && let Some(update) = create_pdq_hash_update(
+    if let Some(tx) = db_tx {
+        let mut img_features = ctx
+            .get_features(&content_hash)
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| ImageFeatures::new(img.width(), img.height()));
+        img_features.insert_tag(
+            crate::exif_types::TAG_DERIVED_PDQ_QUALITY,
+            crate::exif_types::ExifValue::Short(quality_100),
+        );
+        if let Some(update) = create_pdq_hash_update(
             &ctx.meta_key,
             path,
             unique_file_id,
             content_hash,
             pdqhash,
             features.coefficients.to_vec(),
-        )
-    {
-        let _ = tx.send(update);
+            Some(img_features),
+        ) {
+            let _ = tx.send(update);
+        }
     }
 
     PdqHashResult {

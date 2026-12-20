@@ -6,12 +6,24 @@ use std::{
 };
 
 use eframe::egui;
+use image::{GrayImage, Luma};
+use ndarray::Array2;
+use rupphash::{
+    forensics::{haar_hh_subband, mad_sigma},
+    image_dwt::{ATrousTransform, Kernel, WaveletLayerBuffer},
+};
 
 const ANALYSIS_MAX_SIDE: u32 = 1600;
 const TRACK_MAX_SIDE: usize = 192;
 const MAX_SHIFT_FRAC: f32 = 0.15;
 const MIN_NCC_CONFIDENCE: f32 = 0.25;
 const MIN_ROI_FRAC: f32 = 0.04;
+const MIN_HF_ROI_SIDE: usize = 32;
+const HF_NOISE_EPS: f32 = 0.25;
+const HF_NOISE_RATIO_WARN: f32 = 1.8;
+const HF_NOISE_MIN_SIGMA: f32 = 2.0;
+const HF_SCALE_RATIO_WARN: f32 = 1.6;
+const HF_SCALE_MIN_RATIO: f32 = 0.85;
 
 /// Normalized ROI coordinates in `[0.0, 1.0]` relative to the visually oriented image.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -311,6 +323,25 @@ pub(super) fn track_roi_ncc(
     (roi.translated(shift_x, shift_y), best_score)
 }
 
+/// Reason a frame's ROI was flagged for suspicious high-frequency energy relative to group peers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum HfWarningReason {
+    ElevatedNoise,
+    Oversharpened,
+    Both,
+}
+
+impl HfWarningReason {
+    #[must_use]
+    pub(super) const fn label(self) -> &'static str {
+        match self {
+            Self::ElevatedNoise => "Elevated HF noise vs peers",
+            Self::Oversharpened => "Possible oversharpening vs peers",
+            Self::Both => "Elevated HF noise & oversharpening vs peers",
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(super) struct SharpnessEntry {
     pub raw_variance: f32,
@@ -320,6 +351,109 @@ pub(super) struct SharpnessEntry {
     pub ncc_confidence: f32,
     pub is_manual: bool,
     pub is_anchor: bool,
+    pub roi_noise_sigma: f32,
+    pub roi_hf_ratio: f32,
+    pub hf_noise_warning: Option<HfWarningReason>,
+}
+
+/// Computes ROI-scoped Haar `HH` `mad_sigma` and À Trous `(s0 + eps) / (s1 + eps)` ratio.
+/// Returns `None` when the cropped ROI is smaller than `MIN_HF_ROI_SIDE` on either axis.
+#[must_use]
+fn analyze_roi_hf(gray: &GrayBuf, roi: NormRoi) -> Option<(f32, f32)> {
+    if gray.width < MIN_HF_ROI_SIDE || gray.height < MIN_HF_ROI_SIDE {
+        return None;
+    }
+    let roi = roi.clamped();
+    let x0 = ((roi.x0 * gray.width as f32).floor() as usize).min(gray.width.saturating_sub(1));
+    let y0 = ((roi.y0 * gray.height as f32).floor() as usize).min(gray.height.saturating_sub(1));
+    let x1 = ((roi.x1 * gray.width as f32).ceil() as usize).clamp(x0, gray.width);
+    let y1 = ((roi.y1 * gray.height as f32).ceil() as usize).clamp(y0, gray.height);
+    let cw = x1.saturating_sub(x0);
+    let ch = y1.saturating_sub(y0);
+    if cw < MIN_HF_ROI_SIDE || ch < MIN_HF_ROI_SIDE {
+        return None;
+    }
+
+    let len = cw.saturating_mul(ch);
+    let mut u8_crop = Vec::with_capacity(len);
+    let mut f32_crop = Vec::with_capacity(len);
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let v = gray.get(x, y);
+            f32_crop.push(v);
+            u8_crop.push(v.round().clamp(0.0, 255.0) as u8);
+        }
+    }
+
+    let crop_img = GrayImage::from_raw(cw as u32, ch as u32, u8_crop)
+        .unwrap_or_else(|| GrayImage::from_pixel(cw as u32, ch as u32, Luma([0])));
+    let hh = haar_hh_subband(&crop_img);
+    let mut hh_vals: Vec<f32> = hh.iter().copied().collect();
+    let noise_sigma = mad_sigma(&mut hh_vals);
+
+    let arr = Array2::from_shape_vec((ch, cw), f32_crop).ok()?;
+    let mut s0 = 0.0_f32;
+    let mut s1 = 0.0_f32;
+    for layer in ATrousTransform::from_luma_array(arr, 2, Kernel::B3SplineKernel) {
+        if let Some(scale) = layer.pixel_scale {
+            let WaveletLayerBuffer::Grayscale { data } = layer.buffer;
+            let mut vals: Vec<f32> = data.iter().copied().collect();
+            let sigma = mad_sigma(&mut vals);
+            match scale {
+                0 => s0 = sigma,
+                1 => s1 = sigma,
+                _ => {},
+            }
+        }
+    }
+
+    let hf_ratio = (s0 + HF_NOISE_EPS) / (s1 + HF_NOISE_EPS);
+    Some((noise_sigma, hf_ratio))
+}
+
+fn lower_median(values: &mut [f32]) -> Option<f32> {
+    if values.is_empty() {
+        return None;
+    }
+    values.sort_by(f32::total_cmp);
+    values.get((values.len() - 1) / 2).copied()
+}
+
+/// Flags frames whose ROI noise floor or `w_0 / w_1` ratio stands out relative to group peers.
+/// Uses the lower median so 2-frame duplicate pairs compare against the cleaner frame.
+fn apply_hf_warnings(entries: &mut HashMap<PathBuf, SharpnessEntry>) {
+    let mut noises = Vec::with_capacity(entries.len());
+    let mut ratios = Vec::with_capacity(entries.len());
+    for entry in entries.values() {
+        if entry.roi_hf_ratio > 0.0 {
+            noises.push(entry.roi_noise_sigma);
+            ratios.push(entry.roi_hf_ratio);
+        }
+    }
+    if noises.len() < 2 {
+        return;
+    }
+    let (Some(base_noise), Some(base_ratio)) =
+        (lower_median(&mut noises), lower_median(&mut ratios))
+    else {
+        return;
+    };
+
+    for entry in entries.values_mut() {
+        if entry.roi_hf_ratio <= 0.0 {
+            continue;
+        }
+        let high_noise = entry.roi_noise_sigma > base_noise * HF_NOISE_RATIO_WARN
+            && entry.roi_noise_sigma > HF_NOISE_MIN_SIGMA;
+        let oversharpened = entry.roi_hf_ratio > base_ratio * HF_SCALE_RATIO_WARN
+            && entry.roi_hf_ratio > HF_SCALE_MIN_RATIO;
+        entry.hf_noise_warning = match (high_noise, oversharpened) {
+            (true, true) => Some(HfWarningReason::Both),
+            (true, false) => Some(HfWarningReason::ElevatedNoise),
+            (false, true) => Some(HfWarningReason::Oversharpened),
+            (false, false) => None,
+        };
+    }
 }
 
 struct SharpnessJob {
@@ -444,6 +578,8 @@ impl SharpnessState {
                         (job.anchor_roi.clamped(), 0.0, false)
                     };
                     let var = laplacian_variance(gray, effective_roi);
+                    let (roi_noise_sigma, roi_hf_ratio) =
+                        analyze_roi_hf(gray, effective_roi).unwrap_or((0.0, 0.0));
                     if var > max_var {
                         max_var = var;
                     }
@@ -457,6 +593,9 @@ impl SharpnessState {
                             ncc_confidence,
                             is_manual,
                             is_anchor,
+                            roi_noise_sigma,
+                            roi_hf_ratio,
+                            hf_noise_warning: None,
                         },
                     );
                 }
@@ -480,6 +619,7 @@ impl SharpnessState {
                 {
                     entry.is_sharpest = true;
                 }
+                apply_hf_warnings(&mut raw_map);
 
                 let notify = job.ctx.clone();
                 if res_tx
@@ -571,10 +711,11 @@ impl SharpnessState {
     #[must_use]
     pub fn badge_for(&self, path: &Path) -> Option<(String, bool)> {
         let e = self.entry_for(path)?;
+        let warn = if e.hf_noise_warning.is_some() { "!" } else { "" };
         let label = if e.is_sharpest {
-            format!("★{}", e.relative_score)
+            format!("★{}{warn}", e.relative_score)
         } else {
-            format!("{}", e.relative_score)
+            format!("{}{warn}", e.relative_score)
         };
         Some((label, e.is_sharpest))
     }
@@ -742,6 +883,19 @@ impl SharpnessState {
                                 turn_off = true;
                             }
                         });
+                        if let Some(ref e) = entry
+                            && let Some(reason) = e.hf_noise_warning
+                        {
+                            ui.label(
+                                egui::RichText::new(format!("⚠ {}", reason.label()))
+                                    .small()
+                                    .color(egui::Color32::from_rgb(255, 195, 90)),
+                            )
+                            .on_hover_text(format!(
+                                "ROI HH σ={:.2}, w₀/w₁={:.2}. Variance may reflect noise or sharpening halos rather than optical focus.",
+                                e.roi_noise_sigma, e.roi_hf_ratio
+                            ));
+                        }
                         ui.label(
                             egui::RichText::new(
                                 "Drag: move ROI (or draw new outside box) · Shift+drag: pan zoomed image",
@@ -838,5 +992,155 @@ mod tests {
         let tracked_cy = (tracked.y0 + tracked.y1) * 0.5 * h as f32;
         assert!((tracked_cx - 74.0).abs() <= 2.5, "tracked_cx={tracked_cx}");
         assert!((tracked_cy - 58.0).abs() <= 2.5, "tracked_cy={tracked_cy}");
+    }
+
+    #[test]
+    fn hf_warning_flags_noisy_winner_and_leaves_clean_sharp_unflagged() {
+        let clean = synthetic_checkerboard(128, 128, false);
+        let soft = synthetic_checkerboard(128, 128, true);
+        let mut noisy = soft.clone();
+        let mut seed = 0xCAFE_BABEu32;
+        for px in &mut noisy.data {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let n = ((seed >> 16) % 61) as f32 - 30.0;
+            *px = (*px + n).clamp(0.0, 255.0);
+        }
+
+        let roi = NormRoi { x0: 0.2, y0: 0.2, x1: 0.8, y1: 0.8 };
+        let (clean_sigma, clean_ratio) = analyze_roi_hf(&clean, roi).unwrap_or((0.0, 0.0));
+        let (soft_sigma, soft_ratio) = analyze_roi_hf(&soft, roi).unwrap_or((0.0, 0.0));
+        let (noisy_sigma, noisy_ratio) = analyze_roi_hf(&noisy, roi).unwrap_or((0.0, 0.0));
+
+        let make_entry = |sigma: f32, ratio: f32, var: f32| SharpnessEntry {
+            raw_variance: var,
+            relative_score: 0,
+            is_sharpest: false,
+            effective_roi: roi,
+            ncc_confidence: 1.0,
+            is_manual: false,
+            is_anchor: false,
+            roi_noise_sigma: sigma,
+            roi_hf_ratio: ratio,
+            hf_noise_warning: None,
+        };
+
+        // Clean sharp vs blurred: neither should warn.
+        let mut sharp_vs_soft = HashMap::new();
+        sharp_vs_soft.insert(
+            PathBuf::from("clean.jpg"),
+            make_entry(clean_sigma, clean_ratio, laplacian_variance(&clean, roi)),
+        );
+        sharp_vs_soft.insert(
+            PathBuf::from("soft.jpg"),
+            make_entry(soft_sigma, soft_ratio, laplacian_variance(&soft, roi)),
+        );
+        apply_hf_warnings(&mut sharp_vs_soft);
+        assert_eq!(
+            sharp_vs_soft.get(&PathBuf::from("clean.jpg")).and_then(|e| e.hf_noise_warning),
+            None,
+            "clean sharp flagged vs soft: clean=({clean_sigma:.2},{clean_ratio:.2}) soft=({soft_sigma:.2},{soft_ratio:.2})"
+        );
+
+        // Noisy vs clean: noisy frame gets flagged for elevated HF noise.
+        let mut noisy_vs_clean = HashMap::new();
+        noisy_vs_clean.insert(
+            PathBuf::from("clean.jpg"),
+            make_entry(clean_sigma, clean_ratio, laplacian_variance(&clean, roi)),
+        );
+        noisy_vs_clean.insert(
+            PathBuf::from("noisy.jpg"),
+            make_entry(noisy_sigma, noisy_ratio, laplacian_variance(&noisy, roi)),
+        );
+        apply_hf_warnings(&mut noisy_vs_clean);
+        assert!(
+            matches!(
+                noisy_vs_clean.get(&PathBuf::from("noisy.jpg")).and_then(|e| e.hf_noise_warning),
+                Some(HfWarningReason::ElevatedNoise | HfWarningReason::Both)
+            ),
+            "expected noisy warning: clean=({clean_sigma:.2},{clean_ratio:.2}) noisy=({noisy_sigma:.2},{noisy_ratio:.2})"
+        );
+        assert_eq!(
+            noisy_vs_clean.get(&PathBuf::from("clean.jpg")).and_then(|e| e.hf_noise_warning),
+            None
+        );
+    }
+
+    #[test]
+    fn hf_warning_flags_oversharpened_halo_frame() {
+        // Textured scene with subtle grain so MAD scales are non-degenerate, plus an
+        // unsharp-masked oversharpened twin.
+        let w = 128usize;
+        let h = 128usize;
+        let mut base = vec![100.0f32; w * h];
+        let mut seed = 0x51A7_E991u32;
+        for y in 0..h {
+            for x in 0..w {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let grain = ((seed >> 16) % 9) as f32 - 4.0;
+                let wave = (x as f32 * 0.25).sin() * 22.0 + (y as f32 * 0.22).cos() * 22.0;
+                let block = if ((x / 8) + (y / 8)).is_multiple_of(2) { 25.0 } else { -25.0 };
+                if let Some(slot) = base.get_mut(y * w + x) {
+                    *slot = (128.0 + wave + block + grain).clamp(0.0, 255.0);
+                }
+            }
+        }
+        let soft_buf = {
+            let mut out = base.clone();
+            for y in 1..h - 1 {
+                for x in 1..w - 1 {
+                    let g = |xx: usize, yy: usize| base.get(yy * w + xx).copied().unwrap_or(128.0);
+                    let avg =
+                        (g(x, y) + g(x - 1, y) + g(x + 1, y) + g(x, y - 1) + g(x, y + 1)) / 5.0;
+                    if let Some(slot) = out.get_mut(y * w + x) {
+                        *slot = avg;
+                    }
+                }
+            }
+            GrayBuf { width: w, height: h, data: out }
+        };
+        let over_buf = {
+            let mut out = base.clone();
+            for y in 1..h - 1 {
+                for x in 1..w - 1 {
+                    let g = |xx: usize, yy: usize| base.get(yy * w + xx).copied().unwrap_or(128.0);
+                    let lap = 4.0 * g(x, y) - g(x - 1, y) - g(x + 1, y) - g(x, y - 1) - g(x, y + 1);
+                    if let Some(slot) = out.get_mut(y * w + x) {
+                        *slot = (g(x, y) + 1.8 * lap).clamp(0.0, 255.0);
+                    }
+                }
+            }
+            GrayBuf { width: w, height: h, data: out }
+        };
+
+        let roi = NormRoi { x0: 0.15, y0: 0.15, x1: 0.85, y1: 0.85 };
+        let (soft_s, soft_r) = analyze_roi_hf(&soft_buf, roi).unwrap_or((0.0, 0.0));
+        let (over_s, over_r) = analyze_roi_hf(&over_buf, roi).unwrap_or((0.0, 0.0));
+        assert!(
+            over_r > soft_r * HF_SCALE_RATIO_WARN,
+            "expected oversharpened w0/w1 ratio ({over_r:.2}) > {HF_SCALE_RATIO_WARN}x soft ({soft_r:.2}); sigmas=({over_s:.2},{soft_s:.2})"
+        );
+        let mut entries = HashMap::new();
+        let make = |s: f32, r: f32| SharpnessEntry {
+            raw_variance: 1.0,
+            relative_score: 0,
+            is_sharpest: false,
+            effective_roi: roi,
+            ncc_confidence: 1.0,
+            is_manual: false,
+            is_anchor: false,
+            roi_noise_sigma: s,
+            roi_hf_ratio: r,
+            hf_noise_warning: None,
+        };
+        entries.insert(PathBuf::from("soft.jpg"), make(soft_s, soft_r));
+        entries.insert(PathBuf::from("over.jpg"), make(over_s, over_r));
+        apply_hf_warnings(&mut entries);
+        assert!(
+            matches!(
+                entries.get(&PathBuf::from("over.jpg")).and_then(|e| e.hf_noise_warning),
+                Some(HfWarningReason::Oversharpened | HfWarningReason::Both)
+            ),
+            "expected oversharpening warning: over=({over_s:.2},{over_r:.2}) soft=({soft_s:.2},{soft_r:.2})"
+        );
     }
 }

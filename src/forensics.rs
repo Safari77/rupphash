@@ -4049,4 +4049,35 @@ mod tests {
         );
         assert!(res_illum.agreement.clone_noise.is_some());
     }
+
+    #[test]
+    fn clone_descriptor_perturbation_boundary_probe() {
+        // Textured background with a 48x48 copied patch subjected to moderate JPEG-like
+        // quantization (step 8) plus additive uniform noise (+/-6).
+        let mut img = GrayImage::new(256, 256);
+        let mut rng = XorShift32(0x600D_F00D);
+        for y in 0..256u32 {
+            for x in 0..256u32 {
+                let wave = (((x * 7 + y * 5) % 40) as i32) - 20;
+                let v = (120 + wave + rng.signed_noise(22)).clamp(10, 245) as u8;
+                img.put_pixel(x, y, Luma([v]));
+            }
+        }
+        let mut p_rng = XorShift32(0x1357_9BDF);
+        for dy in 0..48u32 {
+            for dx in 0..48u32 {
+                let src = i32::from(img.get_pixel(24 + dx, 40 + dy)[0]);
+                let quant = ((src + 4) / 8) * 8;
+                let perturbed = (quant + p_rng.signed_noise(6)).clamp(0, 255) as u8;
+                img.put_pixel(152 + dx, 148 + dy, Luma([perturbed]));
+            }
+        }
+
+        let res_default = analyze_clone_patches(&img, CloneDetectionConfig::default());
+        assert!(
+            !res_default.clusters.is_empty(),
+            "clone detector missed quantized+noisy clone under default LEX_SEARCH_WINDOW={LEX_SEARCH_WINDOW} (textured_blocks={})",
+            res_default.textured_blocks
+        );
+    }
 }
