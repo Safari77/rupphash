@@ -7,4 +7,5 @@ pub mod image_dwt;
 pub mod image_features;
 pub mod pdqhash;
 pub mod position;
+pub mod similarity;
 pub mod wavelet_shadow;

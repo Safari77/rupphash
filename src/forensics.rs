@@ -11,10 +11,10 @@
 //!    overlapping sliding windows (default stride `4` over `16x16` `HH` blocks) for sharper
 //!    localization along irregular splice boundaries.
 //! 3. **Wavelet Multi-Scale Noise & Upscaling Inconsistency**: decomposes full-resolution luma via
-//!    the shift-invariant À Trous B3-spline wavelet transform (`w_0`, `w_1`, `w_2`), computes
-//!    per-window robust MAD noise floors and scale ratios `sigma(w_0) / sigma(w_1)` with
-//!    saturation masking, and builds a signed anomaly map distinguishing smoothed/upscaled/inpainted
-//!    regions from sharpened/noisy regions.
+//!    the shift-invariant À Trous B3-spline wavelet transform (`w_0` and `w_1`, with low-pass
+//!    residual `c_2`), computes per-window robust MAD noise floors and scale ratios
+//!    `sigma(w_0) / sigma(w_1)` with saturation masking, and builds a signed anomaly map
+//!    distinguishing smoothed/upscaled/inpainted regions from sharpened/noisy regions.
 //! 4. **Pre-Filtered Residual Spectrum & Local Periodicity**: strips low-frequency scene content
 //!    with À Trous `w_0`, computes a Welch-averaged 2D DCT-II residual spectrum via `rustdct` to
 //!    expose periodic artifacts (8x8 JPEG grids, resampling peaks, checkerboard artifacts), and
@@ -33,7 +33,10 @@ use ndarray::Array2;
 use rayon::prelude::*;
 use rustdct::DctPlanner;
 
-use crate::image_dwt::{ATrousTransform, Kernel, WaveletLayerBuffer};
+use crate::{
+    image_dwt::{ATrousTransform, Kernel, WaveletLayerBuffer},
+    similarity::continuous_tanimoto,
+};
 
 /// Default block side in the `HH` subband (`16x16` `HH` samples = `32x32` source pixels).
 pub const DEFAULT_NOISE_BLOCK_SIZE: usize = 16;
@@ -63,16 +66,37 @@ const NORMAL_MAD_SCALE: f32 = 0.6745;
 /// Epsilon below which maximum deviation is treated as uniform zero.
 const DEVIATION_EPSILON: f32 = 1e-6;
 
+/// Minimum robust z-score normalization denominator so uniform images stay calm.
+const MIN_ZSCORE_FLOOR: f32 = 2.5;
+
+/// Minimum MAD-scaled dispersion floor (in sigma units) for noise z-scores.
+const MIN_NOISE_SCALE_FLOOR: f32 = 0.25;
+
+/// Minimum tile-mean Sobel magnitude normalization floor so flat images yield zero edge energy.
+const MIN_EDGE_NORM_FLOOR: f32 = 8.0;
+
 /// Output of the Mahdian & Saic local noise inconsistency detector.
 #[derive(Debug, Clone)]
 pub struct NoiseAnalysisResult {
-    /// 8-bit grayscale deviation heatmap upscaled to the original source image dimensions.
-    /// Brighter pixels indicate larger absolute deviation `|sigma - median_sigma|`.
+    /// 8-bit grayscale robust z-score heatmap upscaled to the original source image dimensions.
+    /// Brighter pixels indicate larger robust deviation from the global median noise level.
     pub heatmap: GrayImage,
     /// Global baseline median noise standard deviation across all unmasked windows.
     pub global_median_sigma: f32,
-    /// Maximum absolute deviation `max(|sigma - median_sigma|)` across all unmasked windows.
+    /// Maximum raw absolute deviation `max(|sigma - median_sigma|)` across all unmasked tiles.
     pub max_deviation: f32,
+    /// Maximum robust MAD-scaled z-score across all unmasked tiles.
+    pub max_z_score: f32,
+    /// Continuous tile-grid anomaly scores normalized to `[0.0, 1.0]` with floor `2.5` sigma.
+    pub z_score_map: Vec<f32>,
+    /// Width of `z_score_map` in tiles.
+    pub map_width: usize,
+    /// Height of `z_score_map` in tiles.
+    pub map_height: usize,
+    /// Source image pixels represented by one tile side.
+    pub map_cell_px: usize,
+    /// Continuous Tanimoto overlap between tile-aligned Sobel edge energy and `z_score_map`.
+    pub edge_overlap: f32,
     /// Total number of analysis windows evaluated.
     pub total_blocks: usize,
     /// Number of windows excluded by saturation masking (`0` in standard mode).
@@ -227,6 +251,12 @@ pub fn analyze_noise_standard(luma: &GrayImage, block_size: usize) -> NoiseAnaly
             heatmap: GrayImage::from_pixel(w, h, Luma([0])),
             global_median_sigma: 0.0,
             max_deviation: 0.0,
+            max_z_score: 0.0,
+            z_score_map: Vec::new(),
+            map_width: 0,
+            map_height: 0,
+            map_cell_px: 0,
+            edge_overlap: 0.0,
             total_blocks: 0,
             masked_blocks: 0,
         };
@@ -235,24 +265,41 @@ pub fn analyze_noise_standard(luma: &GrayImage, block_size: usize) -> NoiseAnaly
     let mut all_sigmas: Vec<f32> = sigma_map.iter().copied().collect();
     let global_median_sigma = median_in_place(&mut all_sigmas);
 
-    let mut deviations = Vec::with_capacity(total_blocks);
+    let mut centered: Vec<f32> = sigma_map.iter().map(|&s| s - global_median_sigma).collect();
+    let robust_scale = mad_sigma(&mut centered).max(MIN_NOISE_SCALE_FLOOR);
+
+    let mut z_scores = Vec::with_capacity(total_blocks);
     let mut max_deviation = 0.0_f32;
+    let mut max_z_score = 0.0_f32;
     for &sigma in &sigma_map {
         let dev = (sigma - global_median_sigma).abs();
         if dev > max_deviation {
             max_deviation = dev;
         }
-        deviations.push(dev);
+        let z = dev / robust_scale;
+        if z > max_z_score {
+            max_z_score = z;
+        }
+        z_scores.push(z);
     }
 
+    let norm_denom = max_z_score.max(MIN_ZSCORE_FLOOR);
+    let z_score_map = normalize_grid(&z_scores, norm_denom);
     let src_block = block_size.saturating_mul(2).max(1);
-    let heatmap =
-        upscale_deviation_grid(&deviations, grid_w, grid_h, max_deviation, src_block, w, h);
+    let heatmap = upscale_deviation_grid(&z_scores, grid_w, grid_h, norm_denom, src_block, w, h);
+    let edge_map = compute_tile_edge_magnitude_map(luma, grid_w, grid_h, src_block);
+    let edge_overlap = continuous_tanimoto(&edge_map, &z_score_map);
 
     NoiseAnalysisResult {
         heatmap,
         global_median_sigma,
         max_deviation,
+        max_z_score,
+        z_score_map,
+        map_width: grid_w,
+        map_height: grid_h,
+        map_cell_px: src_block,
+        edge_overlap,
         total_blocks,
         masked_blocks: 0,
     }
@@ -282,6 +329,12 @@ pub fn analyze_noise_hardened(
             heatmap: GrayImage::from_pixel(w, h, Luma([0])),
             global_median_sigma: 0.0,
             max_deviation: 0.0,
+            max_z_score: 0.0,
+            z_score_map: Vec::new(),
+            map_width: 0,
+            map_height: 0,
+            map_cell_px: 0,
+            edge_overlap: 0.0,
             total_blocks: 0,
             masked_blocks: 0,
         };
@@ -347,12 +400,20 @@ pub fn analyze_noise_hardened(
             heatmap: GrayImage::from_pixel(w, h, Luma([0])),
             global_median_sigma: 0.0,
             max_deviation: 0.0,
+            max_z_score: 0.0,
+            z_score_map: Vec::new(),
+            map_width: 0,
+            map_height: 0,
+            map_cell_px: 0,
+            edge_overlap: 0.0,
             total_blocks,
             masked_blocks,
         };
     }
 
     let global_median_sigma = median_in_place(&mut valid_sigmas);
+    let mut centered: Vec<f32> = valid_sigmas.iter().map(|&s| s - global_median_sigma).collect();
+    let robust_scale = mad_sigma(&mut centered).max(MIN_NOISE_SCALE_FLOOR);
 
     // Accumulate overlapping unmasked window deviations onto a stride-resolution tile grid.
     let tiles_per_block = block_size.div_ceil(eff_stride);
@@ -386,20 +447,41 @@ pub fn analyze_noise_hardened(
         }
     }
 
-    let mut tile_devs = Vec::with_capacity(tile_count);
+    let mut tile_z = Vec::with_capacity(tile_count);
     let mut max_deviation = 0.0_f32;
+    let mut max_z_score = 0.0_f32;
     for (&sum, &cnt) in dev_sum.iter().zip(dev_cnt.iter()) {
         let avg = if cnt > 0 { sum / (cnt as f32) } else { 0.0 };
         if avg > max_deviation {
             max_deviation = avg;
         }
-        tile_devs.push(avg);
+        let z = avg / robust_scale;
+        if z > max_z_score {
+            max_z_score = z;
+        }
+        tile_z.push(z);
     }
 
+    let norm_denom = max_z_score.max(MIN_ZSCORE_FLOOR);
+    let z_score_map = normalize_grid(&tile_z, norm_denom);
     let src_tile = eff_stride.saturating_mul(2).max(1);
-    let heatmap = upscale_deviation_grid(&tile_devs, tile_w, tile_h, max_deviation, src_tile, w, h);
+    let heatmap = upscale_deviation_grid(&tile_z, tile_w, tile_h, norm_denom, src_tile, w, h);
+    let edge_map = compute_tile_edge_magnitude_map(luma, tile_w, tile_h, src_tile);
+    let edge_overlap = continuous_tanimoto(&edge_map, &z_score_map);
 
-    NoiseAnalysisResult { heatmap, global_median_sigma, max_deviation, total_blocks, masked_blocks }
+    NoiseAnalysisResult {
+        heatmap,
+        global_median_sigma,
+        max_deviation,
+        max_z_score,
+        z_score_map,
+        map_width: tile_w,
+        map_height: tile_h,
+        map_cell_px: src_tile,
+        edge_overlap,
+        total_blocks,
+        masked_blocks,
+    }
 }
 
 /// Normalizes a deviation grid against `max_deviation` into `[0, 255]` and upscales each grid cell
@@ -1761,6 +1843,9 @@ pub struct MultiScaleNoiseResult {
     pub global_scale_ratio: f32,
     /// Maximum absolute robust anomaly z-score observed across unmasked tiles.
     pub max_anomaly_sigma: f32,
+    /// Continuous Tanimoto overlap between tile-aligned Sobel edge energy and normalized
+    /// absolute multi-scale anomaly scores.
+    pub edge_overlap: f32,
     /// Total number of sliding windows evaluated.
     pub total_blocks: usize,
     /// Number of windows excluded by saturation masking.
@@ -1769,9 +1854,9 @@ pub struct MultiScaleNoiseResult {
 
 /// Runs shift-invariant À Trous multi-scale noise & upscaling/inpainting inconsistency analysis.
 ///
-/// Decomposes full-resolution luma into À Trous B3-spline layers `w_0`, `w_1`, and `w_2`, then
-/// evaluates per-window robust MAD noise floors and the scale ratio `sigma(w_0) / sigma(w_1)`
-/// across saturation-masked sliding windows.
+/// Decomposes full-resolution luma into À Trous B3-spline layers `w_0` and `w_1` (plus low-pass
+/// residual `c_2`), then evaluates per-window robust MAD noise floors and the scale ratio
+/// `sigma(w_0) / sigma(w_1)` across saturation-masked sliding windows.
 #[must_use]
 pub fn analyze_wavelet_multiscale(
     luma: &GrayImage,
@@ -1793,6 +1878,7 @@ pub fn analyze_wavelet_multiscale(
             global_median_s1: 0.0,
             global_scale_ratio: 0.0,
             max_anomaly_sigma: 0.0,
+            edge_overlap: 0.0,
             total_blocks: 0,
             masked_blocks: 0,
         };
@@ -1822,6 +1908,7 @@ pub fn analyze_wavelet_multiscale(
             global_median_s1: 0.0,
             global_scale_ratio: 0.0,
             max_anomaly_sigma: 0.0,
+            edge_overlap: 0.0,
             total_blocks: 0,
             masked_blocks: 0,
         };
@@ -1915,6 +2002,7 @@ pub fn analyze_wavelet_multiscale(
             global_median_s1: 0.0,
             global_scale_ratio: 0.0,
             max_anomaly_sigma: 0.0,
+            edge_overlap: 0.0,
             total_blocks,
             masked_blocks,
         };
@@ -1979,7 +2067,11 @@ pub fn analyze_wavelet_multiscale(
     }
 
     // Floor normalization at 2.5 sigma so uniform authentic images stay calm and unhighlighted.
-    let norm_denom = max_anomaly_sigma.max(2.5);
+    let norm_denom = max_anomaly_sigma.max(MIN_ZSCORE_FLOOR);
+    let tile_abs_norm: Vec<f32> =
+        tile_scores.iter().map(|&v| (v.abs() / norm_denom).clamp(0.0, 1.0)).collect();
+    let edge_map = compute_tile_edge_magnitude_map(luma, tile_w, tile_h, eff_stride);
+    let edge_overlap = continuous_tanimoto(&edge_map, &tile_abs_norm);
     let signed_map =
         upscale_signed_grid(&tile_scores, tile_w, tile_h, norm_denom, eff_stride, w, h);
 
@@ -1991,6 +2083,7 @@ pub fn analyze_wavelet_multiscale(
         global_median_s1,
         global_scale_ratio,
         max_anomaly_sigma,
+        edge_overlap,
         total_blocks,
         masked_blocks,
     }
@@ -2013,6 +2106,14 @@ pub struct ResidualSpectrumResult {
     pub grid_score: f32,
     /// Maximum local periodicity anomaly z-score across unmasked spatial tiles.
     pub max_deviation: f32,
+    /// Continuous tile-grid anomaly scores normalized to `[0.0, 1.0]` with floor `2.5` sigma.
+    pub z_score_map: Vec<f32>,
+    /// Width of `z_score_map` in tiles.
+    pub map_width: usize,
+    /// Height of `z_score_map` in tiles.
+    pub map_height: usize,
+    /// Source image pixels represented by one tile side.
+    pub map_cell_px: usize,
     /// Total spatial sliding windows evaluated.
     pub total_blocks: usize,
     /// Number of spatial windows excluded by saturation masking.
@@ -2040,6 +2141,10 @@ pub fn analyze_residual_spectrum(
             peak_ratio: 1.0,
             grid_score: 1.0,
             max_deviation: 0.0,
+            z_score_map: Vec::new(),
+            map_width: 0,
+            map_height: 0,
+            map_cell_px: 0,
             total_blocks: 0,
             masked_blocks: 0,
         };
@@ -2062,6 +2167,10 @@ pub fn analyze_residual_spectrum(
             peak_ratio: 1.0,
             grid_score: 1.0,
             max_deviation: 0.0,
+            z_score_map: Vec::new(),
+            map_width: 0,
+            map_height: 0,
+            map_cell_px: 0,
             total_blocks: 0,
             masked_blocks: 0,
         };
@@ -2142,6 +2251,10 @@ pub fn analyze_residual_spectrum(
             peak_ratio,
             grid_score,
             max_deviation: 0.0,
+            z_score_map: Vec::new(),
+            map_width: 0,
+            map_height: 0,
+            map_cell_px: 0,
             total_blocks,
             masked_blocks,
         };
@@ -2192,7 +2305,8 @@ pub fn analyze_residual_spectrum(
         tile_devs.push(avg);
     }
 
-    let norm_denom = max_deviation.max(2.5);
+    let norm_denom = max_deviation.max(MIN_ZSCORE_FLOOR);
+    let z_score_map = normalize_grid(&tile_devs, norm_denom);
     let heatmap = upscale_deviation_grid(&tile_devs, tile_w, tile_h, norm_denom, eff_stride, w, h);
 
     ResidualSpectrumResult {
@@ -2201,6 +2315,10 @@ pub fn analyze_residual_spectrum(
         peak_ratio,
         grid_score,
         max_deviation,
+        z_score_map,
+        map_width: tile_w,
+        map_height: tile_h,
+        map_cell_px: eff_stride,
         total_blocks,
         masked_blocks,
     }
@@ -2326,6 +2444,109 @@ fn compute_global_residual_spectrum(
         .unwrap_or_else(|| GrayImage::from_pixel(tile_n as u32, tile_n as u32, Luma([0])));
 
     (spectrum_map, peak_ratio, grid_score)
+}
+
+/// Normalizes non-negative tile scores into `[0.0, 1.0]` using `norm_denom`.
+fn normalize_grid(values: &[f32], norm_denom: f32) -> Vec<f32> {
+    if norm_denom <= DEVIATION_EPSILON || !norm_denom.is_finite() {
+        return vec![0.0; values.len()];
+    }
+    let inv_denom = 1.0_f32 / norm_denom;
+    values
+        .iter()
+        .map(|&v| {
+            let scaled = v * inv_denom;
+            if scaled.is_finite() { scaled.clamp(0.0, 1.0) } else { 0.0 }
+        })
+        .collect()
+}
+
+/// Computes a tile-aligned normalized `[0.0, 1.0]` Sobel edge-magnitude map directly from `luma`
+/// without allocating a full-resolution float buffer.
+///
+/// Trailing edge tiles extend to the image boundary to match `upscale_deviation_grid`.
+fn compute_tile_edge_magnitude_map(
+    luma: &GrayImage,
+    grid_w: usize,
+    grid_h: usize,
+    cell_px: usize,
+) -> Vec<f32> {
+    let tile_count = grid_w.saturating_mul(grid_h);
+    let (w_u32, h_u32) = luma.dimensions();
+    let w = w_u32 as usize;
+    let h = h_u32 as usize;
+    if tile_count == 0 || w == 0 || h == 0 || cell_px == 0 {
+        return vec![0.0; tile_count];
+    }
+
+    let raw = luma.as_raw();
+    let max_x = w.saturating_sub(1);
+    let max_y = h.saturating_sub(1);
+    let sample = |x: usize, y: usize| -> f32 {
+        let cx = x.min(max_x);
+        let cy = y.min(max_y);
+        f32::from(raw.get(cy.saturating_mul(w).saturating_add(cx)).copied().unwrap_or(0))
+    };
+
+    let rows: Vec<Vec<f32>> = (0..grid_h)
+        .into_par_iter()
+        .map(|gy| {
+            let y0 = gy.saturating_mul(cell_px).min(h);
+            let y1 =
+                if gy.saturating_add(1) == grid_h { h } else { y0.saturating_add(cell_px).min(h) };
+            let mut row_out = Vec::with_capacity(grid_w);
+
+            for gx in 0..grid_w {
+                let x0 = gx.saturating_mul(cell_px).min(w);
+                let x1 = if gx.saturating_add(1) == grid_w {
+                    w
+                } else {
+                    x0.saturating_add(cell_px).min(w)
+                };
+
+                let mut sum = 0.0_f64;
+                let mut cnt = 0_usize;
+                for y in y0..y1 {
+                    let ym = y.saturating_sub(1);
+                    let yp = y.saturating_add(1);
+                    for x in x0..x1 {
+                        let xm = x.saturating_sub(1);
+                        let xp = x.saturating_add(1);
+
+                        let tl = sample(xm, ym);
+                        let tc = sample(x, ym);
+                        let tr = sample(xp, ym);
+                        let ml = sample(xm, y);
+                        let mr = sample(xp, y);
+                        let bl = sample(xm, yp);
+                        let bc = sample(x, yp);
+                        let br = sample(xp, yp);
+
+                        let grad_x = (tr - tl) + 2.0 * (mr - ml) + (br - bl);
+                        let grad_y = (bl + 2.0 * bc + br) - (tl + 2.0 * tc + tr);
+                        sum += f64::from((grad_x * grad_x + grad_y * grad_y).sqrt());
+                        cnt = cnt.saturating_add(1);
+                    }
+                }
+                row_out.push(if cnt > 0 { (sum / (cnt as f64)) as f32 } else { 0.0 });
+            }
+            row_out
+        })
+        .collect();
+
+    let mut tile_means = Vec::with_capacity(tile_count);
+    let mut max_mag = 0.0_f32;
+    for row in rows {
+        for mag in row {
+            if mag > max_mag {
+                max_mag = mag;
+            }
+            tile_means.push(mag);
+        }
+    }
+
+    let norm_denom = max_mag.max(MIN_EDGE_NORM_FLOOR);
+    normalize_grid(&tile_means, norm_denom)
 }
 
 #[inline]
@@ -3033,5 +3254,148 @@ mod tests {
             "flat/gradient/horizon image should have 0 illumination-invariant clone clusters"
         );
         assert_eq!(res.affected_ratio, 0.0);
+    }
+
+    #[test]
+    fn noise_detectors_stay_calm_on_uniform_noisy_image() {
+        // Tiny uniform noise ripples stay strongly attenuated by the scale and 2.5 sigma floors.
+        let subtle = make_noisy_image(256, 256, 128, 1, 0x7F4A_7C15);
+        let subtle_std = analyze_noise_standard(&subtle, DEFAULT_NOISE_BLOCK_SIZE);
+        let subtle_hard = analyze_noise_hardened(
+            &subtle,
+            DEFAULT_NOISE_BLOCK_SIZE,
+            DEFAULT_HARDENED_STRIDE,
+            DEFAULT_MAX_CLIPPED_FRACTION,
+        );
+        let subtle_max_std = subtle_std.heatmap.as_raw().iter().copied().max().unwrap_or(0);
+        let subtle_max_hard = subtle_hard.heatmap.as_raw().iter().copied().max().unwrap_or(0);
+        assert!(
+            subtle_max_std < 120 && subtle_max_hard < 120,
+            "subtle uniform noise stretched: std={subtle_max_std} hard={subtle_max_hard}"
+        );
+
+        // Moderate uniform noise stays below the 3.5 sigma alarm threshold with calm mean output.
+        let img = make_noisy_image(256, 256, 128, 8, 0x7F4A_7C15);
+        let res_std = analyze_noise_standard(&img, DEFAULT_NOISE_BLOCK_SIZE);
+        let res_hard = analyze_noise_hardened(
+            &img,
+            DEFAULT_NOISE_BLOCK_SIZE,
+            DEFAULT_HARDENED_STRIDE,
+            DEFAULT_MAX_CLIPPED_FRACTION,
+        );
+
+        let mean_std: f32 = res_std.heatmap.as_raw().iter().map(|&p| f32::from(p)).sum::<f32>()
+            / (res_std.heatmap.as_raw().len() as f32);
+        let mean_hard: f32 = res_hard.heatmap.as_raw().iter().map(|&p| f32::from(p)).sum::<f32>()
+            / (res_hard.heatmap.as_raw().len() as f32);
+        assert!(
+            res_std.max_z_score < 3.5
+                && res_hard.max_z_score < 3.5
+                && mean_std < 100.0
+                && mean_hard < 100.0,
+            "uniform noise not calm: std(mean={mean_std:.1}, max_z={:.2}) hard(mean={mean_hard:.1}, max_z={:.2})",
+            res_std.max_z_score,
+            res_hard.max_z_score
+        );
+        assert_eq!(res_std.z_score_map.len(), res_std.map_width * res_std.map_height);
+        assert_eq!(res_hard.z_score_map.len(), res_hard.map_width * res_hard.map_height);
+        assert!(res_std.z_score_map.iter().all(|&v| v.is_finite() && (0.0..=1.0).contains(&v)));
+        assert!(res_hard.z_score_map.iter().all(|&v| v.is_finite() && (0.0..=1.0).contains(&v)));
+    }
+
+    #[test]
+    fn residual_spectrum_exposes_normalized_z_score_map() {
+        let mut spliced = make_noisy_image(256, 256, 128, 12, 0x2468_ACE0);
+        for y in 96..160u32 {
+            for x in 96..160u32 {
+                let periodic = if x % 8 == 0 || y % 8 == 0 { 16 } else { -2 };
+                let b = i32::from(spliced.get_pixel(x, y)[0]);
+                spliced.put_pixel(x, y, Luma([(b + periodic).clamp(0, 255) as u8]));
+            }
+        }
+
+        let res = analyze_residual_spectrum(
+            &spliced,
+            DEFAULT_SPECTRUM_BLOCK_SIZE,
+            DEFAULT_SPECTRUM_STRIDE,
+            DEFAULT_MAX_CLIPPED_FRACTION,
+        );
+
+        assert_eq!(res.z_score_map.len(), res.map_width * res.map_height);
+        assert!(res.map_width > 0 && res.map_height > 0 && res.map_cell_px > 0);
+        assert!(res.z_score_map.iter().all(|&v| v.is_finite() && (0.0..=1.0).contains(&v)));
+        let max_z_norm = res.z_score_map.iter().copied().fold(0.0_f32, f32::max);
+        let max_heat_norm =
+            f32::from(res.heatmap.as_raw().iter().copied().max().unwrap_or(0)) / 255.0;
+        assert!(
+            (max_z_norm - max_heat_norm).abs() <= 0.02,
+            "z_score_map peak ({max_z_norm:.3}) diverged from heatmap ({max_heat_norm:.3})"
+        );
+    }
+
+    #[test]
+    fn edge_overlap_distinguishes_sharp_edges_from_interior_splice() {
+        // High-contrast diagonal and 2px grid strokes on low-noise background so Haar HH and w_0
+        // actually fire on real edge structure (pure axis-aligned bars produce zero HH residual).
+        let edged = GrayImage::from_fn(256, 256, |x, y| {
+            let in_patch = (80..176).contains(&x) && (80..176).contains(&y);
+            let stroke = in_patch && (((x + y) % 6 < 2) || (x % 8 < 2 && y % 4 < 2));
+            Luma([if stroke { 240 } else { 40 }])
+        });
+
+        // Uniform noise image with an interior smooth flat splice (low interior edge energy).
+        let mut spliced = make_noisy_image(256, 256, 128, 12, 0xBEEF_CAFE);
+        for y in 64..192u32 {
+            for x in 64..192u32 {
+                spliced.put_pixel(x, y, Luma([128]));
+            }
+        }
+
+        let flat = GrayImage::from_pixel(128, 128, Luma([128]));
+
+        let h_edged = analyze_noise_hardened(
+            &edged,
+            DEFAULT_NOISE_BLOCK_SIZE,
+            DEFAULT_HARDENED_STRIDE,
+            DEFAULT_MAX_CLIPPED_FRACTION,
+        );
+        let h_spliced = analyze_noise_hardened(
+            &spliced,
+            DEFAULT_NOISE_BLOCK_SIZE,
+            DEFAULT_HARDENED_STRIDE,
+            DEFAULT_MAX_CLIPPED_FRACTION,
+        );
+        let h_flat = analyze_noise_hardened(
+            &flat,
+            DEFAULT_NOISE_BLOCK_SIZE,
+            DEFAULT_HARDENED_STRIDE,
+            DEFAULT_MAX_CLIPPED_FRACTION,
+        );
+        let m_edged = analyze_wavelet_multiscale(
+            &edged,
+            DEFAULT_MULTISCALE_BLOCK_SIZE,
+            DEFAULT_MULTISCALE_STRIDE,
+            DEFAULT_MAX_CLIPPED_FRACTION,
+        );
+        let m_spliced = analyze_wavelet_multiscale(
+            &spliced,
+            DEFAULT_MULTISCALE_BLOCK_SIZE,
+            DEFAULT_MULTISCALE_STRIDE,
+            DEFAULT_MAX_CLIPPED_FRACTION,
+        );
+
+        assert!(
+            h_edged.edge_overlap > h_spliced.edge_overlap,
+            "hardened edge_overlap: edged={:.3} vs spliced={:.3}",
+            h_edged.edge_overlap,
+            h_spliced.edge_overlap
+        );
+        assert!(
+            m_edged.edge_overlap > m_spliced.edge_overlap,
+            "multiscale edge_overlap: edged={:.3} vs spliced={:.3}",
+            m_edged.edge_overlap,
+            m_spliced.edge_overlap
+        );
+        assert!(h_flat.edge_overlap.is_finite() && (0.0..=1.0).contains(&h_flat.edge_overlap));
     }
 }

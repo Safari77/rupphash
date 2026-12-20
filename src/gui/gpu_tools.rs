@@ -900,6 +900,8 @@ pub(super) fn render_gpu_tools_hud(
                                     super::forensics::ForensicsSummary::Noise {
                                         global_median_sigma,
                                         max_deviation,
+                                        max_z_score,
+                                        edge_overlap,
                                         masked_blocks,
                                         total_blocks,
                                         elapsed_ms,
@@ -911,6 +913,25 @@ pub(super) fn render_gpu_tools_hud(
                                             .size(10.0)
                                             .family(egui::FontFamily::Monospace)
                                             .color(egui::Color32::LIGHT_GRAY),
+                                        );
+                                        let high_edge = edge_overlap >= 0.55;
+                                        ui.label(
+                                            egui::RichText::new(format!(
+                                                "Max z: {max_z_score:.1}σ · Edge overlap: {:.0}%",
+                                                edge_overlap * 100.0
+                                            ))
+                                            .size(9.5)
+                                            .family(egui::FontFamily::Monospace)
+                                            .color(if high_edge {
+                                                egui::Color32::from_rgb(255, 195, 110)
+                                            } else if max_z_score >= 3.5 {
+                                                egui::Color32::from_rgb(255, 160, 110)
+                                            } else {
+                                                egui::Color32::from_rgb(150, 235, 160)
+                                            }),
+                                        )
+                                        .on_hover_text(
+                                            "Continuous Tanimoto overlap between Sobel edge energy and noise anomaly map. High overlap often reflects sharp edges or text.",
                                         );
                                         if masked_blocks > 0 && total_blocks > 0 {
                                             let pct = (masked_blocks as f32 / total_blocks as f32)
@@ -936,6 +957,7 @@ pub(super) fn render_gpu_tools_hud(
                                         global_median_s1,
                                         scale_ratio,
                                         max_anomaly_sigma,
+                                        edge_overlap,
                                         masked_blocks,
                                         total_blocks,
                                         elapsed_ms,
@@ -948,17 +970,24 @@ pub(super) fn render_gpu_tools_hud(
                                             .family(egui::FontFamily::Monospace)
                                             .color(egui::Color32::LIGHT_GRAY),
                                         );
+                                        let high_edge = edge_overlap >= 0.55;
                                         ui.label(
                                             egui::RichText::new(format!(
-                                                "Max anomaly: {max_anomaly_sigma:.1}σ"
+                                                "Max: {max_anomaly_sigma:.1}σ · Edge overlap: {:.0}%",
+                                                edge_overlap * 100.0
                                             ))
                                             .size(9.5)
                                             .family(egui::FontFamily::Monospace)
-                                            .color(if max_anomaly_sigma >= 3.5 {
+                                            .color(if high_edge {
                                                 egui::Color32::from_rgb(255, 195, 110)
+                                            } else if max_anomaly_sigma >= 3.5 {
+                                                egui::Color32::from_rgb(255, 160, 110)
                                             } else {
                                                 egui::Color32::from_rgb(150, 235, 160)
                                             }),
+                                        )
+                                        .on_hover_text(
+                                            "Continuous Tanimoto overlap between Sobel edge energy and absolute multi-scale anomaly scores. High overlap often reflects sharp edges or text.",
                                         );
                                         if masked_blocks > 0 && total_blocks > 0 {
                                             let pct = (masked_blocks as f32 / total_blocks as f32)

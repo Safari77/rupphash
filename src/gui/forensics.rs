@@ -94,6 +94,8 @@ pub(super) enum ForensicsSummary {
     Noise {
         global_median_sigma: f32,
         max_deviation: f32,
+        max_z_score: f32,
+        edge_overlap: f32,
         masked_blocks: usize,
         total_blocks: usize,
         elapsed_ms: u64,
@@ -103,6 +105,7 @@ pub(super) enum ForensicsSummary {
         global_median_s1: f32,
         scale_ratio: f32,
         max_anomaly_sigma: f32,
+        edge_overlap: f32,
         masked_blocks: usize,
         total_blocks: usize,
         elapsed_ms: u64,
@@ -388,6 +391,8 @@ fn forensics_worker_loop(
                 let summary = ForensicsSummary::Noise {
                     global_median_sigma: res.global_median_sigma,
                     max_deviation: res.max_deviation,
+                    max_z_score: res.max_z_score,
+                    edge_overlap: res.edge_overlap,
                     masked_blocks: res.masked_blocks,
                     total_blocks: res.total_blocks,
                     elapsed_ms,
@@ -406,6 +411,8 @@ fn forensics_worker_loop(
                 let summary = ForensicsSummary::Noise {
                     global_median_sigma: res.global_median_sigma,
                     max_deviation: res.max_deviation,
+                    max_z_score: res.max_z_score,
+                    edge_overlap: res.edge_overlap,
                     masked_blocks: res.masked_blocks,
                     total_blocks: res.total_blocks,
                     elapsed_ms,
@@ -426,6 +433,7 @@ fn forensics_worker_loop(
                     global_median_s1: res.global_median_s1,
                     scale_ratio: res.global_scale_ratio,
                     max_anomaly_sigma: res.max_anomaly_sigma,
+                    edge_overlap: res.edge_overlap,
                     masked_blocks: res.masked_blocks,
                     total_blocks: res.total_blocks,
                     elapsed_ms,
