@@ -1869,7 +1869,7 @@ pub(super) fn handle_dialogs(
                         ui.monospace("  ISO:1600-              → ISO >= 1600");
                         ui.monospace("  FocalLength:50-85      → Focal length 50-85mm");
                         ui.monospace("  DistanceFrom:home:1-5  → Distance from home [km]");
-                        ui.monospace("    ([locations] [home] in phdupes.conf)");
+                        ui.monospace("    ([locations] [home] in phdupes.toml)");
                         ui.monospace(
                             "  DistanceLonLat:-3:39:4 → Distance from lon:-3 lat:39 0-4 km",
                         );
@@ -1911,7 +1911,7 @@ pub(super) fn handle_dialogs(
 
                 ui.add_space(6.0);
 
-                // --- Saved Smart Filters ([saved_searches] in phdupes.conf) ---
+                // --- Saved Smart Filters ([saved_searches] in phdupes.toml) ---
                 ui.group(|ui| {
                     ui.label(egui::RichText::new("⭐ Saved Smart Filters").strong());
                     let mut load_preset: Option<crate::configs::SavedSearch> = None;
@@ -2377,7 +2377,7 @@ pub(super) fn handle_dialogs(
 
                 ui.separator();
                 ui.horizontal(|ui| {
-                    if ui.button("Save as Default (phdupes.conf)").clicked() {
+                    if ui.button("Save as Default (phdupes.toml)").clicked() {
                         save_defaults = true;
                     }
                     if ui.button("Close (Esc)").clicked() {
@@ -2418,7 +2418,7 @@ pub(super) fn handle_dialogs(
                 match app.ctx.save_grouping_config(&updated) {
                     Ok(()) => {
                         app.set_status(
-                            "Saved grouping sort defaults to phdupes.conf".to_string(),
+                            "Saved grouping sort defaults to phdupes.toml".to_string(),
                             false,
                         );
                     },
@@ -3349,7 +3349,7 @@ fn render_batch_rename_dialog(app: &mut GuiApp, ctx: &egui::Context) {
         .show(ctx, |ui| {
             ui.label(
                 egui::RichText::new(
-                    "Session-only rules (not saved to phdupes.conf). Tag files with Alt+1..5 (Alt+0 clears) or Ctrl+A for bulk tag.",
+                    "Session-only rules (not saved to phdupes.toml). Tag files with Alt+1..5 (Alt+0 clears) or Ctrl+A for bulk tag.",
                 )
                 .small()
                 .weak(),

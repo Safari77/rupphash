@@ -216,14 +216,14 @@ impl GuiApp {
         }
     }
 
-    /// Persist the 5 Move bucket directories into `phdupes.conf`.
+    /// Persist the 5 Move bucket directories into `phdupes.toml`.
     pub(in crate::gui) fn save_move_dirs_to_config(&mut self) {
         let mut updated = self.ctx.gui_config.clone();
         updated.move_dirs = Some(self.move_buckets.dirs.to_vec());
         match crate::configs::save_gui_config(&updated) {
             Ok(()) => {
                 self.set_status(
-                    "Saved Move bucket directories to phdupes.conf.".to_string(),
+                    "Saved Move bucket directories to phdupes.toml.".to_string(),
                     false,
                 );
             },

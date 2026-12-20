@@ -2166,7 +2166,7 @@ impl AppContext {
         Some(arr)
     }
 
-    /// Persist the selected map provider to `phdupes.conf`.
+    /// Persist the selected map provider to `phdupes.toml`.
     ///
     /// # Errors
     /// Returns [`DbError`] if the config cannot be read, parsed, or written.
@@ -2174,7 +2174,7 @@ impl AppContext {
         Ok(save_map_sel(provider_name)?)
     }
 
-    /// Persist updated GUI settings to `phdupes.conf`.
+    /// Persist updated GUI settings to `phdupes.toml`.
     ///
     /// # Errors
     /// Returns [`DbError`] if the config cannot be read, parsed, or written.
@@ -2182,7 +2182,7 @@ impl AppContext {
         Ok(save_gui_cfg(gui_config)?)
     }
 
-    /// Persist updated grouping/sorting settings to `phdupes.conf`.
+    /// Persist updated grouping/sorting settings to `phdupes.toml`.
     ///
     /// # Errors
     /// Returns [`DbError`] if the config cannot be read, parsed, or written.

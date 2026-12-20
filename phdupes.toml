@@ -1,7 +1,7 @@
 # phdupes sample configuration template
 #
-# At runtime, `phdupes` reads and updates `<config_dir>/phdupes.conf`
-# (e.g. `~/.config/phdupes.conf` on Linux) and auto-generates a random
+# At runtime, `phdupes` reads and updates `<config_dir>/phdupes.toml`
+# (e.g. `~/.config/phdupes.toml` on Linux) and auto-generates a random
 # `master_key` on first run.
 #
 # This `.toml` template is validated against `schema/config.schema.json`

@@ -22,7 +22,7 @@ Fast Rust duplicate image detector, EXIF/geospatial metadata indexer, and GPU-ac
   - **Virtualized right-panel Thumbnail Grid (`9`)**: fills the central panel with lazy LRU-cached thumbnails, adjustable tile size, duplicate-group scope toggle, mark/tag/move/rating/sharpness badges, double-click or `Enter` to open full view, middle-click to toggle Mark, and **Shift+hover full-resolution fit-to-panel preview** (shows the cached thumbnail immediately while the viewer loader decodes full resolution).
   - **`Alt+[1-5]` mode bar (top of left panel)**: click or press `` Alt+` `` to cycle between **Rename** (session category tags + `R`/`Shift+R` batch rename & `Ctrl+A` bulk tag), **Move** (5 editable preset destination buckets from `[gui] move_dirs` with preview/confirm via `M` or `Ctrl+Shift+M`), and **Rate** (persistent 1–5 star ratings stored encrypted in `redb` keyed by BLAKE3 `content_hash`, displayed after the timestamp on each file's metadata line).
   - **Daily-driver context menu & unified Undo**: right-click menu includes **Copy image** (8/10/16-bit buffers), **Reveal in file manager**, and **Open with external app** (`[gui] external_editor`, replacing `{path}` or appending the path); `Ctrl+Z` undoes whichever undoable batch rename or move (single, stack, or Move buckets) happened most recently.
-  - **Smart Search filter-in-place & saved presets**: `Ctrl+F` supports filtering the file list in-place (`Esc` restores the full list), minimum star rating filtering (`1★+`–`5★+`), derived `PdqQuality` queries (persisted automatically during on-demand PDQ hashing), and reusable `[saved_searches]` presets persisted in `phdupes.conf`.
+  - **Smart Search filter-in-place & saved presets**: `Ctrl+F` supports filtering the file list in-place (`Esc` restores the full list), minimum star rating filtering (`1★+`–`5★+`), derived `PdqQuality` queries (persisted automatically during on-demand PDQ hashing), and reusable `[saved_searches]` presets persisted in `phdupes.toml`.
   - **Image forensics (`6`)**: noise anomaly detection with MAD-scaled z-score floors (`2.5σ`) and Sobel edge-overlap diagnostics (`Max z` and `Edge overlap` in the HUD to distinguish real interior splices from sharp edges), wavelet multi-scale, residual spectrum, illumination-invariant clone-patch detection, and a multi-detector **Consensus** mode combining all four detectors via a shared single-pass À Trous wavelet transform with pairwise Tanimoto/Dice agreement and color-coded corroboration overlays.
 
 ```bash
@@ -42,12 +42,12 @@ phdupes --view-flatten --shuffle --slideshow 5 --3dlut film.cube /path/to/photos
 - **Perceptual & exact hashing**: Native Rust PDQ hash with 8-way dihedral symmetry (rotations/flips) and Multi-Index Hashing (`MIHIndex`) for fast Hamming-distance clustering, alongside 16-bit pixel hashing and whole-file BLAKE3.
 - **Broad image, HDR & RAW support**: Standard formats, animated GIF/WebP, HEIC/HEIF/AVIF (`libheif-rs`), JPEG XL (`jxl-oxide`), JPEG 2000 & PDF (`hayro`), OpenEXR/HDR/QOI, and camera RAW (`rsraw`/LibRaw: NEF, DNG, CR2, CR3, ARW, ORF, RW2, RAF, etc.).
 - **Color-managed GPU pipeline (`egui` + `wgpu`)**: 10-bit/16-bit deep-color textures (`Rgb10a2` / `Rgba16`), `cICP`/ICC detection with ITU-R BT.2390 HDR-to-SDR tone mapping (PQ/HLG, BT.2020/Display-P3 to BT.709), GPU-applied 3D `.cube` LUTs, `wgpu` slideshow transitions, Oklab histogram & k-means palette overlay, and configurable background preloading.
-- **Encrypted metadata cache**: Embedded native Rust `redb` database encrypted with XChaCha20Poly1305 (`phdupes.conf`), storing cached hashes/features (including persisted `PdqQuality` without overwriting existing EXIF/derived tags), ignored entries, and 1–5 star ratings (`phdupes_ratings`, keyed by BLAKE3 `content_hash`), backed by memory-bounded multithreaded scanning and enrichment.
+- **Encrypted metadata cache**: Embedded native Rust `redb` database encrypted with XChaCha20Poly1305 (`phdupes.toml`), storing cached hashes/features (including persisted `PdqQuality` without overwriting existing EXIF/derived tags), ignored entries, and 1–5 star ratings (`phdupes_ratings`, keyed by BLAKE3 `content_hash`), backed by memory-bounded multithreaded scanning and enrichment.
 - **Forensics & pair-diff similarity metrics**: Shared `rupphash::similarity` metrics (Continuous Tanimoto, Weighted Jaccard, Dice, Binary Tanimoto) and OKLab `ColorDescriptor` power multi-detector forensics Consensus fusion, edge-overlap diagnostics, dihedral/NCC-aligned A/B pair diffing, and EXIF metadata Jaccard comparison.
 - **EXIF & geospatial search**: Indexed full-text, range, and regex queries over EXIF tags and derived fields — country/subdivision (`country-boundaries`), timezone (`tzf-rs`), distance/bearing from saved locations, and solar altitude/azimuth (`solar-positioning`) — paired with an interactive GPS map (`walkers`) and path optimization (Z-order / nearest-neighbor + 2-opt).
 - **Live filesystem integration**: Directory watching (`notify`) in `--view` mode, `FileId`-based selection and cache preservation across external renames, automatic retry when unreadable files become readable, and `dirfd`-based TOCTOU-safe moves.
 
-## Configuration (`phdupes.conf` & `phdupes.toml`)
+## Configuration (`phdupes.toml`)
 
 See [phdupes.toml](phdupes.toml) for a complete, commented configuration template covering every option, default, valid range, and CLI override.
 
@@ -87,7 +87,7 @@ tmp=$(mktemp -p .) && cargo run --bin phdupes -- --show-keys > "$tmp" && mv -f "
 
 ## GPS Map
 
-Configure raster tile providers in `phdupes.conf`:
+Configure raster tile providers in `phdupes.toml`:
 
 ```toml
 [map_providers]
@@ -153,7 +153,7 @@ curl -s 'https://api.github.com/repos/be5invis/Sarasa-Gothic/releases/latest' | 
 fc-query --format='%{index}: %{family} %{style}\n' Sarasa-Regular.ttc | pcre2grep 'Sarasa (Term|UI) SC'
 ```
 
-Configure in `phdupes.conf`:
+Configure in `phdupes.toml`:
 
 ```toml
 [gui]

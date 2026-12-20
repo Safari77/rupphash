@@ -289,7 +289,7 @@ pub struct GuiApp {
 
     // RAW + companion (JPEG/HEIC/JXL) stacking (view / view-flatten mode)
     pub(super) stack_state: crate::gui::stacking::StackState,
-    // Persisted preference saved to phdupes.conf on exit (updated only on explicit K toggle)
+    // Persisted preference saved to phdupes.toml on exit (updated only on explicit K toggle)
     pub(super) stack_raw_persisted: bool,
 
     // Timeline / Date Scrubber state (view / view-flatten mode)

@@ -418,7 +418,7 @@ impl GuiApp {
         self.set_status("Cleared search filter.".to_string(), false);
     }
 
-    /// Save the current search form into `[saved_searches]` in `phdupes.conf`.
+    /// Save the current search form into `[saved_searches]` in `phdupes.toml`.
     pub(in crate::gui) fn save_current_search_preset(&mut self, name: &str) {
         let trimmed = name.trim();
         if trimmed.is_empty() {
@@ -436,7 +436,7 @@ impl GuiApp {
         match crate::configs::save_saved_searches(&self.saved_searches) {
             Ok(()) => {
                 self.search_save_name.clear();
-                self.set_status(format!("Saved filter \"{trimmed}\" to phdupes.conf."), false);
+                self.set_status(format!("Saved filter \"{trimmed}\" to phdupes.toml."), false);
             },
             Err(e) => {
                 self.set_status(format!("Failed to save filter: {e}"), true);
@@ -444,7 +444,7 @@ impl GuiApp {
         }
     }
 
-    /// Remove a saved smart search preset and persist `[saved_searches]` to `phdupes.conf`.
+    /// Remove a saved smart search preset and persist `[saved_searches]` to `phdupes.toml`.
     pub(in crate::gui) fn delete_saved_search_preset(&mut self, name: &str) {
         if self.saved_searches.remove(name).is_none() {
             return;
@@ -454,7 +454,7 @@ impl GuiApp {
                 self.set_status(format!("Deleted saved filter \"{name}\"."), false);
             },
             Err(e) => {
-                self.set_status(format!("Failed to update phdupes.conf: {e}"), true);
+                self.set_status(format!("Failed to update phdupes.toml: {e}"), true);
             },
         }
     }

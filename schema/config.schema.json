@@ -1,7 +1,7 @@
 {
   "$schema": "http://json-schema.org/draft-07/schema#",
   "title": "Config",
-  "description": "Top-level `phdupes` configuration file (`phdupes.conf` / `phdupes.toml`).",
+  "description": "Top-level `phdupes` configuration file (`phdupes.toml`).",
   "type": "object",
   "properties": {
     "db_size_mb": {
@@ -449,7 +449,7 @@
       ]
     },
     "SavedSearch": {
-      "description": "Reusable smart search preset persisted under `[saved_searches]` in `phdupes.conf`.",
+      "description": "Reusable smart search preset persisted under `[saved_searches]` in `phdupes.toml`.",
       "type": "object",
       "properties": {
         "exif": {

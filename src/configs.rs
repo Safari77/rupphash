@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use tempfile::NamedTempFile;
 use zeroize::{Zeroize, Zeroizing};
 
-pub const CONFIG_FILE_NAME: &str = "phdupes.conf";
+pub const CONFIG_FILE_NAME: &str = "phdupes.toml";
 pub const DEFAULT_DB_SIZE_MB: u32 = 2048;
 
 /// Supported camera RAW file extensions (lowercase, without leading dot).
@@ -389,7 +389,7 @@ impl GroupSortOrder {
     /// Comma-separated list of valid CLI/TOML names for help and validation errors.
     pub const VALID_NAMES: &'static str = "distance (default), resolution-desc, resolution, date-desc, date, size-desc, size, count-desc, count, name-natural, name-natural-desc";
 
-    /// Canonical kebab-case identifier used in CLI flags and `phdupes.conf`.
+    /// Canonical kebab-case identifier used in CLI flags and `phdupes.toml`.
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -516,7 +516,7 @@ impl Default for GroupingConfig {
 
 /// Desktop GUI appearance, rendering, and workflow settings (`[gui]`).
 // `#[serde(default)]` at the struct level ensures that when a `[gui]` section
-// exists in `phdupes.conf` with only a subset of keys specified, any omitted
+// exists in `phdupes.toml` with only a subset of keys specified, any omitted
 // fields are populated from `GuiConfig::default()` rather than `Option::None`.
 #[derive(Debug, Serialize, Deserialize, Clone, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
@@ -622,7 +622,7 @@ impl Default for GuiConfig {
     }
 }
 
-/// Reusable smart search preset persisted under `[saved_searches]` in `phdupes.conf`.
+/// Reusable smart search preset persisted under `[saved_searches]` in `phdupes.toml`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct SavedSearch {
@@ -665,7 +665,7 @@ impl From<LocationOption> for Point<f64> {
     }
 }
 
-/// Top-level `phdupes` configuration file (`phdupes.conf` / `phdupes.toml`).
+/// Top-level `phdupes` configuration file (`phdupes.toml`).
 #[derive(Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
@@ -794,7 +794,7 @@ pub fn decode_master_key(hex_str: &str) -> Result<[u8; 32], String> {
     Ok(arr)
 }
 
-/// Load existing `phdupes.conf` or initialize a new one with a random master key.
+/// Load existing `phdupes.toml` or initialize a new one with a random master key.
 pub fn load_or_init_config() -> Result<LoadedConfig, ConfigError> {
     let config_dir = dirs::config_dir().ok_or(ConfigError::NoConfigDir)?;
     fs::create_dir_all(&config_dir)?;
@@ -1021,7 +1021,7 @@ mod tests {
     #[test]
     fn write_config_handles_relative_filename_without_parent() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("phdupes.conf");
+        let path = dir.path().join("phdupes.toml");
         let cfg = Config {
             master_key: "00".repeat(32),
             db_size_mb: DEFAULT_DB_SIZE_MB,
@@ -1071,7 +1071,7 @@ extensions = ["png", "jpg"]
 
         // Saving updated grouping config preserves master_key and persists sort settings.
         let dir = tempfile::tempdir()?;
-        let path = dir.path().join("phdupes.conf");
+        let path = dir.path().join("phdupes.toml");
         let initial = Config {
             master_key: "ab".repeat(32),
             db_size_mb: DEFAULT_DB_SIZE_MB,
@@ -1104,7 +1104,7 @@ extensions = ["png", "jpg"]
     #[test]
     fn saved_searches_toml_roundtrip() -> Result<(), Box<dyn std::error::Error>> {
         let dir = tempfile::tempdir()?;
-        let path = dir.path().join("phdupes.conf");
+        let path = dir.path().join("phdupes.toml");
         let cfg = Config {
             master_key: "cd".repeat(32),
             db_size_mb: DEFAULT_DB_SIZE_MB,

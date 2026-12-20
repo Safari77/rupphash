@@ -174,7 +174,7 @@ pub(super) enum NumberingScope {
     PerTagAndDir,
 }
 
-/// Session-only formatting and numbering rules (never persisted to `phdupes.conf`).
+/// Session-only formatting and numbering rules (never persisted to `phdupes.toml`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct BatchRenameRules {
     pub(super) stem_mode: StemMode,

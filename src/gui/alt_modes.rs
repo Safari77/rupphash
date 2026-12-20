@@ -338,7 +338,7 @@ pub(super) fn render_move_buckets_dialog(
         .show(ctx, |ui| {
             ui.label(
                 egui::RichText::new(
-                    "Edit target directories for slots [1]..[5]. Changes apply immediately this session; click \"Save to phdupes.conf\" to persist.",
+                    "Edit target directories for slots [1]..[5]. Changes apply immediately this session; click \"Save to phdupes.toml\" to persist.",
                 )
                 .small()
                 .color(egui::Color32::from_gray(190)),
@@ -448,7 +448,7 @@ pub(super) fn render_move_buckets_dialog(
                 );
             }
             ui.horizontal(|ui| {
-                if ui.button("Save dirs to phdupes.conf").clicked() {
+                if ui.button("Save dirs to phdupes.toml").clicked() {
                     action.save_dirs = true;
                 }
                 let can_exec = total_queued > 0 && invalid_queued_slots.is_empty();

@@ -312,17 +312,17 @@ struct Cli {
     #[arg(long)]
     sort: Option<String>,
 
-    /// Sort order for duplicate groups themselves (overrides `[grouping].group_sort` in phdupes.conf): distance (default), resolution-desc, resolution, date-desc, date, size-desc, size, count-desc, count, name-natural, name-natural-desc
+    /// Sort order for duplicate groups themselves (overrides `[grouping].group_sort` in phdupes.toml): distance (default), resolution-desc, resolution, date-desc, date, size-desc, size, count-desc, count, name-natural, name-natural-desc
     #[arg(
         long,
-        help = "Sort order for duplicate groups themselves (overrides [grouping].group_sort in phdupes.conf): distance (default), resolution-desc, resolution, date-desc, date, size-desc, size, count-desc, count, name-natural, name-natural-desc"
+        help = "Sort order for duplicate groups themselves (overrides [grouping].group_sort in phdupes.toml): distance (default), resolution-desc, resolution, date-desc, date, size-desc, size, count-desc, count, name-natural, name-natural-desc"
     )]
     group_sort: Option<String>,
 
-    /// Place bit-/pixel-identical duplicate groups ahead of perceptual-only groups (overrides `[grouping].identical_first` in phdupes.conf)
+    /// Place bit-/pixel-identical duplicate groups ahead of perceptual-only groups (overrides `[grouping].identical_first` in phdupes.toml)
     #[arg(
         long,
-        help = "Place bit-/pixel-identical duplicate groups ahead of perceptual-only groups (overrides [grouping].identical_first in phdupes.conf)"
+        help = "Place bit-/pixel-identical duplicate groups ahead of perceptual-only groups (overrides [grouping].identical_first in phdupes.toml)"
     )]
     identical_first: Option<bool>,
 
@@ -804,7 +804,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         for (name, desc) in scanner::get_supported_exif_tags() {
             println!("{name:<25} {desc}");
         }
-        println!("\nExample configuration in phdupes.conf:");
+        println!("\nExample configuration in phdupes.toml:");
         println!("[gui]");
         println!(
             "exif_tags = [\"Make\", \"Model\", \"LensModel\", \"ExposureTime\", \"FNumber\", \"ISO\"]"
@@ -1186,7 +1186,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             lower
         } else {
             eprintln!(
-                "Warning: ignoring invalid [grouping].file_sort '{cfg_sort}' in phdupes.conf; using 'name'."
+                "Warning: ignoring invalid [grouping].file_sort '{cfg_sort}' in phdupes.toml; using 'name'."
             );
             "name".to_string()
         }

@@ -21,7 +21,7 @@
 
 ## Repository Layout
 
-- **Library (`rupphash`, `src/lib.rs`)**: reusable core modules — `configs` (`phdupes.conf` / `phdupes.toml` loading/saving, Draft-07 `JsonSchema`, drift tests), `pdqhash`, `hamminghash`, `image_features`, `exif_types`, `exif_extract`, `position`, `similarity`, `color_descriptor`, `forensics`, `image_dwt`, `wavelet_shadow`.
+- **Library (`rupphash`, `src/lib.rs`)**: reusable core modules — `configs` (`phdupes.toml` loading/saving, Draft-07 `JsonSchema`, drift tests), `pdqhash`, `hamminghash`, `image_features`, `exif_types`, `exif_extract`, `position`, `similarity`, `color_descriptor`, `forensics`, `image_dwt`, `wavelet_shadow`.
 - **Main binary (`phdupes`, `src/phdupes.rs`)**: `clap` CLI, encrypted `redb` cache (`db.rs`), scanner/grouping (`scanner.rs`), search index (`search_index.rs`), keybindings registry (`keybindings.rs`), HDR/RAW/fileops helpers, `ratatui` TUI (`ui.rs`), and `egui`/`wgpu` GUI (`src/gui/`, with `GuiApp` split under `src/gui/app/` and decoding/rendering under `src/gui/image/`).
 - **Helper binaries**: `gen_schema` (`src/bin/gen_schema.rs`), `phash_test` (`src/phash_test.rs`), `position_test` (`src/position_test.rs`).
 - **Non-obvious paths**:
