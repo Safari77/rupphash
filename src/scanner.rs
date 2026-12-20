@@ -21,6 +21,7 @@ use sysinfo::System;
 use walkdir::WalkDir;
 use zune_jpeg::JpegDecoder as ZuneDecoder;
 
+pub use crate::configs::RAW_EXTS;
 use crate::{
     FileMetadata, GroupInfo, GroupStatus,
     configs::GroupSortOrder,
@@ -44,11 +45,6 @@ use crate::{
     raw_exif::dms_to_decimal,
     system_time_to_timestamp,
 };
-
-pub const RAW_EXTS: &[&str] = &[
-    "nef", "dng", "cr2", "cr3", "arw", "orf", "rw2", "raf", "kdc", "dcr", "pef", "x3f", "srf",
-    "3fr",
-];
 
 const IMAGE_EXTS: &[&str] = &[
     "dds", "exr", "ff", "hdr", "ico", "pnm", "qoi", "gif", "jpg", "jpeg", "png", "webp", "bmp",
@@ -2101,22 +2097,7 @@ impl Ord for NaturalSortKey {
 }
 
 /// Valid CLI/config file sort order names (shared by view mode and duplicate within-group sorting).
-pub const VALID_FILE_SORTS: &[&str] = &[
-    "name",
-    "name-desc",
-    "name-natural",
-    "name-natural-desc",
-    "date",
-    "date-desc",
-    "size",
-    "size-desc",
-    "resolution",
-    "resolution-desc",
-    "random",
-    "exif-date",
-    "exif-date-desc",
-    "location",
-];
+pub use crate::configs::VALID_FILE_SORTS;
 
 #[inline]
 fn resolution_pixels(res: Option<(u32, u32)>) -> Option<u64> {

@@ -34,7 +34,7 @@ struct DepInfo {
     source: Option<String>,
 }
 
-mod configs;
+pub(crate) use rupphash::configs;
 mod db;
 mod fileops;
 mod gui;

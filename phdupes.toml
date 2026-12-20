@@ -1,0 +1,179 @@
+# phdupes sample configuration template
+#
+# At runtime, `phdupes` reads and updates `<config_dir>/phdupes.conf`
+# (e.g. `~/.config/phdupes.conf` on Linux) and auto-generates a random
+# `master_key` on first run.
+#
+# This `.toml` template is validated against `schema/config.schema.json`
+# via `.taplo.toml` (Taplo) and `tombi.toml` (Tombi).
+
+# Required. 32-byte XChaCha20Poly1305 encryption key for the `redb` cache
+# encoded as 64 hexadecimal characters (optional `0x` prefix).
+# Replace with your own random 32-byte key (or let `phdupes` generate one on
+# first run). Changing this key renders an existing encrypted cache unreadable.
+master_key = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
+# Maximum in-memory `redb` cache size in MiB.
+# Range: >= 1 | Default: 2048
+db_size_mb = 2048
+
+# Active raster tile provider name (must match a key in `[map_providers]`).
+# Default: "OpenStreetMap"
+selected_provider = "OpenStreetMap"
+
+[grouping]
+# When false, merge duplicate groups containing files with the same directory
+# and filename stem (e.g. camera RAW + companion JPEG pairs).
+# Default: true
+ignore_same_stem = true
+
+# Priority-ordered list of lowercase file extensions (without leading dot)
+# used as a tie-breaker when sorting files within a duplicate group.
+# Default: ["jpg", "jpeg", "nef", "dng", "cr2", "cr3", "arw", "orf", "rw2",
+#           "raf", "kdc", "dcr", "pef", "x3f", "srf", "3fr"]
+extensions = [
+    "jpg",
+    "jpeg",
+    "nef",
+    "dng",
+    "cr2",
+    "cr3",
+    "arw",
+    "orf",
+    "rw2",
+    "raf",
+    "kdc",
+    "dcr",
+    "pef",
+    "x3f",
+    "srf",
+    "3fr",
+]
+
+# Ordering applied across duplicate groups themselves.
+# Valid values: "distance", "resolution-desc", "resolution", "date-desc",
+#               "date", "size-desc", "size", "count-desc", "count",
+#               "name-natural", "name-natural-desc"
+# Default: "distance" | CLI override: --group-sort <ORDER>
+group_sort = "distance"
+
+# List duplicate groups containing bit- or pixel-identical images ahead of
+# perceptual-only groups.
+# Default: true | CLI override: --identical-first <true|false>
+identical_first = true
+
+# Optional default within-group file sort order.
+# Valid values: "name", "name-desc", "name-natural", "name-natural-desc",
+#               "date", "date-desc", "size", "size-desc", "resolution",
+#               "resolution-desc", "random", "exif-date", "exif-date-desc",
+#               "location"
+# Default: unset (falls back to "name") | CLI override: --sort <ORDER>
+file_sort = "name"
+
+[gui]
+# Optional path to a monospace font file (.ttf, .otf, or .ttc) for metadata
+# and overlays. Default: built-in / embedded font.
+# font_monospace = "/usr/share/fonts/misc/Sarasa/Sarasa-Regular.ttc"
+
+# Optional path to a proportional UI font file (.ttf, .otf, or .ttc).
+# Default: built-in / embedded font.
+# font_ui = "/usr/share/fonts/misc/Sarasa/Sarasa-Regular.ttc"
+
+# UI font/DPI scale multiplier.
+# Range: >= 0.1 | Default: 1.0
+font_scale = 1.0
+
+# Optional comma-separated CJK orthography preference for TTC face selection.
+# Default: "j,sc,tc,hc,k,cl"
+# font_orthography = "j,sc"
+
+# Number of dominant colors extracted for the Oklab k-means palette overlay.
+# Range: 1..=25 (clamped on load) | Default: 5
+dominant_colors = 5
+
+# Chroma weight multiplier for dominant color palette extraction.
+# Range: >= 0.0 | Default: 1.0
+saturation_bias = 1.0
+
+# Sort order for the dominant color palette swatches.
+# Valid values: "luminance", "hue" | Default: "luminance"
+palette_sort = "luminance"
+
+# Number of adjacent images to preload in the background.
+# Range: >= 0 | Default: 10
+preload_count = 10
+
+# Initial GUI window width in physical pixels.
+# Range: >= 1 | Default: 1280
+width = 1280
+
+# Initial GUI window height in physical pixels.
+# Range: >= 1 | Default: 720
+height = 720
+
+# Left sidebar panel width in logical points.
+# Range: >= 160.0 | Default: 450.0
+panel_width = 450.0
+
+# Display GPS coordinates as decimal degrees instead of DMS.
+# Default: true
+decimal_coords = true
+
+# Target display peak luminance in nits for ITU-R BT.2390 HDR-to-SDR tone
+# mapping (100.0 = strict SDR reference; 203.0 = BT.2408 HDR reference white).
+# Range: >= 1.0 | Default: 203.0
+sdr_peak_nits = 203.0
+
+# Stack camera RAW + companion (JPEG/HEIC/JXL) pairs into one entry in
+# `--view` and `--view-flatten` modes.
+# Default: false | CLI override: --stack-raw
+stack_raw = false
+
+# Optional external viewer/editor command invoked from the right-click context
+# menu. Replaces `{path}` with the file path, or appends the path when omitted.
+# Default: unset
+external_editor = "darktable {path}"
+
+# Predefined destination directories for `Alt+[1-5]` Move mode (up to 5 slots).
+# Empty strings leave individual slots unassigned. Default: unset
+move_dirs = ["/photos/selects", "/photos/edit", "/photos/archive", "", ""]
+
+# Ordered list of EXIF and derived tag names displayed in the GUI metadata
+# sidebar. Run `phdupes --show-exif-tags` for all supported tag names.
+exif_tags = [
+    "Make",
+    "Model",
+    "LensModel",
+    "DateTimeOriginal",
+    "ExposureTime",
+    "FNumber",
+    "ISO",
+    "FocalLength",
+    "ExposureBias",
+    "DerivedCountry",
+]
+
+# Named reference GPS coordinates used for distance and bearing search queries
+# (e.g. `near:home:10km`). Supports both `{ lat = ..., lon = ... }` and
+# `[lon, lat]` (note longitude-first order in the array form).
+[locations]
+home = { lat = 60.1699, lon = 24.9384 }
+studio = [24.9384, 60.1699]
+
+# Raster tile provider URL templates (`{z}`, `{x}`, `{y}`) for the GUI GPS map.
+[map_providers]
+OpenStreetMap = "https://tile.openstreetmap.org/{z}/{x}/{y}.png"
+"Local Martin" = "http://localhost:3000/rpc/tiles/{z}/{x}/{y}"
+
+# Reusable smart search presets shown in the GUI `Ctrl+F` search dialog.
+[saved_searches."Golden Hour 4+"]
+# Filename substring or regex query. Default: ""
+filename = ""
+# EXIF and derived attribute query string. Default: ""
+exif = "SunAltitude:-3-3"
+# Combine multiple search terms with logical OR instead of AND. Default: false
+or_mode = false
+# Minimum star rating filter (0 = any, 1..=5 = 1★+ through 5★+). Default: 0
+min_rating = 4
+# Filter the active view list in-place instead of jumping between matches. Default: false
+filter_in_place = true

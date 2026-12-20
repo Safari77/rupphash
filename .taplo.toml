@@ -1,0 +1,12 @@
+[[rule]]
+include = [
+    "phdupes.toml",
+    "**/phdupes.toml",
+    "**/*.phdupes.toml",
+    "phdupes.conf",
+    "**/phdupes.conf",
+]
+
+[rule.schema]
+path = "schema/config.schema.json"
+enabled = true

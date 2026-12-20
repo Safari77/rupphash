@@ -8,14 +8,208 @@ use std::{
 };
 
 use geo::Point;
+use schemars::{JsonSchema, Schema, SchemaGenerator, generate::SchemaSettings, json_schema};
 use serde::{Deserialize, Serialize};
 use tempfile::NamedTempFile;
 use zeroize::{Zeroize, Zeroizing};
 
-use crate::scanner::RAW_EXTS;
+pub const CONFIG_FILE_NAME: &str = "phdupes.conf";
+pub const DEFAULT_DB_SIZE_MB: u32 = 2048;
 
-pub(crate) const CONFIG_FILE_NAME: &str = "phdupes.conf";
-pub(crate) const DEFAULT_DB_SIZE_MB: u32 = 2048;
+/// Supported camera RAW file extensions (lowercase, without leading dot).
+pub const RAW_EXTS: &[&str] = &[
+    "nef", "dng", "cr2", "cr3", "arw", "orf", "rw2", "raf", "kdc", "dcr", "pef", "x3f", "srf",
+    "3fr",
+];
+
+/// Valid CLI/config file sort order names (shared by view mode and duplicate within-group sorting).
+pub const VALID_FILE_SORTS: &[&str] = &[
+    "name",
+    "name-desc",
+    "name-natural",
+    "name-natural-desc",
+    "date",
+    "date-desc",
+    "size",
+    "size-desc",
+    "resolution",
+    "resolution-desc",
+    "random",
+    "exif-date",
+    "exif-date-desc",
+    "location",
+];
+
+/// Inline schema marker for the 32-byte hex `master_key`.
+struct MasterKeySchema;
+
+impl JsonSchema for MasterKeySchema {
+    fn inline_schema() -> bool {
+        true
+    }
+
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        std::borrow::Cow::Borrowed("MasterKey")
+    }
+
+    fn json_schema(_gen: &mut SchemaGenerator) -> Schema {
+        json_schema!({
+            "type": "string",
+            "pattern": "^(0[xX])?[0-9a-fA-F]{64}$",
+            "description": "32-byte XChaCha20Poly1305 database encryption key encoded as 64 hexadecimal characters (optional 0x prefix)."
+        })
+    }
+}
+
+/// Inline schema marker for `[grouping].file_sort` values.
+struct FileSortSchema;
+
+impl JsonSchema for FileSortSchema {
+    fn inline_schema() -> bool {
+        true
+    }
+
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        std::borrow::Cow::Borrowed("FileSortOrder")
+    }
+
+    fn json_schema(_gen: &mut SchemaGenerator) -> Schema {
+        json_schema!({
+            "type": "string",
+            "enum": VALID_FILE_SORTS,
+            "description": "Default within-group file sort order (overridden by --sort)."
+        })
+    }
+}
+
+/// Inline schema marker for `[grouping].extensions` array items (Taplo array-key hover).
+struct ExtensionItemSchema;
+
+impl JsonSchema for ExtensionItemSchema {
+    fn inline_schema() -> bool {
+        true
+    }
+
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        std::borrow::Cow::Borrowed("ExtensionItem")
+    }
+
+    fn json_schema(_gen: &mut SchemaGenerator) -> Schema {
+        json_schema!({
+            "type": "string",
+            "minLength": 1,
+            "description": "Lowercase file extension (without leading dot) ranked in priority order as a within-group tie-breaker."
+        })
+    }
+}
+
+/// Inline schema marker for `[gui].move_dirs` array items (Taplo array-key hover).
+struct MoveDirItemSchema;
+
+impl JsonSchema for MoveDirItemSchema {
+    fn inline_schema() -> bool {
+        true
+    }
+
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        std::borrow::Cow::Borrowed("MoveDirItem")
+    }
+
+    fn json_schema(_gen: &mut SchemaGenerator) -> Schema {
+        json_schema!({
+            "type": "string",
+            "description": "Destination directory path for an Alt+[1-5] Move-mode slot (empty string leaves the slot unassigned)."
+        })
+    }
+}
+
+/// Inline schema marker for `[gui].exif_tags` array items (Taplo array-key hover).
+struct ExifTagItemSchema;
+
+impl JsonSchema for ExifTagItemSchema {
+    fn inline_schema() -> bool {
+        true
+    }
+
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        std::borrow::Cow::Borrowed("ExifTagItem")
+    }
+
+    fn json_schema(_gen: &mut SchemaGenerator) -> Schema {
+        json_schema!({
+            "type": "string",
+            "minLength": 1,
+            "description": "EXIF or derived tag name displayed in the GUI metadata sidebar (run `phdupes --show-exif-tags` for supported names)."
+        })
+    }
+}
+
+/// Inline schema marker for `[map_providers]` URL template values.
+struct MapProviderUrlSchema;
+
+impl JsonSchema for MapProviderUrlSchema {
+    fn inline_schema() -> bool {
+        true
+    }
+
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        std::borrow::Cow::Borrowed("MapProviderUrl")
+    }
+
+    fn json_schema(_gen: &mut SchemaGenerator) -> Schema {
+        json_schema!({
+            "type": "string",
+            "minLength": 1,
+            "description": "Raster tile URL template containing `{z}`, `{x}`, and `{y}` placeholders (e.g. `https://tile.openstreetmap.org/{z}/{x}/{y}.png`)."
+        })
+    }
+}
+
+/// Inline schema marker for WGS-84 longitude in `[lon, lat]` coordinate pairs.
+struct LongitudeSchema;
+
+impl JsonSchema for LongitudeSchema {
+    fn inline_schema() -> bool {
+        true
+    }
+
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        std::borrow::Cow::Borrowed("Longitude")
+    }
+
+    fn json_schema(_gen: &mut SchemaGenerator) -> Schema {
+        json_schema!({
+            "type": "number",
+            "format": "double",
+            "minimum": -180.0,
+            "maximum": 180.0,
+            "description": "Two-element WGS-84 coordinate pair in `[longitude, latitude]` order (longitude `-180.0..=180.0`, latitude `-90.0..=90.0`)."
+        })
+    }
+}
+
+/// Inline schema marker for WGS-84 latitude in `[lon, lat]` coordinate pairs.
+struct LatitudeSchema;
+
+impl JsonSchema for LatitudeSchema {
+    fn inline_schema() -> bool {
+        true
+    }
+
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        std::borrow::Cow::Borrowed("Latitude")
+    }
+
+    fn json_schema(_gen: &mut SchemaGenerator) -> Schema {
+        json_schema!({
+            "type": "number",
+            "format": "double",
+            "minimum": -90.0,
+            "maximum": 90.0,
+            "description": "Two-element WGS-84 coordinate pair in `[longitude, latitude]` order (longitude `-180.0..=180.0`, latitude `-90.0..=90.0`)."
+        })
+    }
+}
 
 #[derive(Debug)]
 pub enum ConfigError {
@@ -85,13 +279,33 @@ impl From<getrandom::Error> for ConfigError {
     }
 }
 
-/// Palette sort order for dominant color display.
+/// Palette sort order for dominant color display (`"hue"` or `"luminance"`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum PaletteSort {
+    /// Sort dominant palette swatches by hue.
     Hue,
+    /// Sort dominant palette swatches by perceptual luminance (default).
     #[default]
     Luminance,
+}
+
+impl JsonSchema for PaletteSort {
+    fn inline_schema() -> bool {
+        true
+    }
+
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        std::borrow::Cow::Borrowed("PaletteSort")
+    }
+
+    fn json_schema(_gen: &mut SchemaGenerator) -> Schema {
+        json_schema!({
+            "type": "string",
+            "enum": ["hue", "luminance"],
+            "description": "Sort order for the dominant color palette (`\"hue\"` or `\"luminance\"`, default: `\"luminance\"`)."
+        })
+    }
 }
 
 /// Bundled palette extraction configuration.
@@ -220,6 +434,25 @@ impl GroupSortOrder {
     }
 }
 
+impl JsonSchema for GroupSortOrder {
+    fn inline_schema() -> bool {
+        true
+    }
+
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        std::borrow::Cow::Borrowed("GroupSortOrder")
+    }
+
+    fn json_schema(_gen: &mut SchemaGenerator) -> Schema {
+        let values: Vec<&str> = Self::ALL.iter().map(|v| v.as_str()).collect();
+        json_schema!({
+            "type": "string",
+            "enum": values,
+            "description": "Ordering applied across duplicate groups (`distance`, `resolution-desc`, `resolution`, `date-desc`, `date`, `size-desc`, `size`, `count-desc`, `count`, `name-natural`, `name-natural-desc`; default: `distance`, CLI: `--group-sort`)."
+        })
+    }
+}
+
 impl fmt::Display for GroupSortOrder {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.as_str())
@@ -247,16 +480,21 @@ impl FromStr for GroupSortOrder {
     }
 }
 
-#[derive(Debug, Serialize, Deserialize, Clone)]
-#[serde(default)]
+/// Duplicate grouping and sorting configuration (`[grouping]`).
+#[derive(Debug, Serialize, Deserialize, Clone, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
 pub struct GroupingConfig {
+    /// When false, merge duplicate groups containing files that share the same directory and filename stem (e.g. RAW + JPEG pairs). Default: true.
     pub ignore_same_stem: bool,
+    /// Priority-ordered list of file extensions used as a tie-breaker when sorting files within a duplicate group.
+    #[schemars(with = "Vec<ExtensionItemSchema>")]
     pub extensions: Vec<String>,
-    /// Ordering applied across duplicate groups (default: Hamming distance ascending).
+    /// Ordering applied across duplicate groups (default: `"distance"`, overridden by `--group-sort`).
     pub group_sort: GroupSortOrder,
-    /// When true (default), groups containing bit- or pixel-identical images are listed first.
+    /// When true (default), groups containing bit- or pixel-identical images are listed first (overridden by `--identical-first`).
     pub identical_first: bool,
     /// Optional default within-group file sort order (overridden by `--sort`).
+    #[schemars(with = "Option<FileSortSchema>")]
     pub file_sort: Option<String>,
 }
 
@@ -276,36 +514,58 @@ impl Default for GroupingConfig {
     }
 }
 
-// --- GUI Config ---
+/// Desktop GUI appearance, rendering, and workflow settings (`[gui]`).
 // `#[serde(default)]` at the struct level ensures that when a `[gui]` section
 // exists in `phdupes.conf` with only a subset of keys specified, any omitted
 // fields are populated from `GuiConfig::default()` rather than `Option::None`.
-#[derive(Debug, Serialize, Deserialize, Clone)]
-#[serde(default)]
+#[derive(Debug, Serialize, Deserialize, Clone, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
 pub struct GuiConfig {
+    /// Path to a monospace font file (`.ttf`, `.otf`, or `.ttc`) for metadata and overlays.
     pub font_monospace: Option<String>,
+    /// Number of dominant colors extracted for the Oklab k-means palette overlay (`1..=25`, default: `5`).
+    #[schemars(range(min = 1, max = 25))]
     pub dominant_colors: Option<usize>,
+    /// Chroma weight multiplier for dominant color palette extraction (`>= 0.0`, default: `1.0`).
+    #[schemars(range(min = 0.0))]
     pub saturation_bias: Option<f32>,
+    /// Sort order for the dominant color palette (`"hue"` or `"luminance"`, default: `"luminance"`).
     pub palette_sort: Option<PaletteSort>,
+    /// Path to a proportional UI font file (`.ttf`, `.otf`, or `.ttc`).
     pub font_ui: Option<String>,
+    /// UI font/DPI scale multiplier (default: `1.0`).
+    #[schemars(range(min = 0.1))]
     pub font_scale: Option<f32>,
+    /// Comma-separated CJK orthography preference for TTC face selection (e.g. `"j,sc"`, default: `"j,sc,tc,hc,k,cl"`).
     pub font_orthography: Option<String>,
+    /// Number of adjacent images to preload in the background (default: `10`).
     pub preload_count: Option<usize>,
+    /// Initial GUI window width in physical pixels (default: `1280`).
+    #[schemars(range(min = 1))]
     pub width: Option<u32>,
+    /// Initial GUI window height in physical pixels (default: `720`).
+    #[schemars(range(min = 1))]
     pub height: Option<u32>,
+    /// Left sidebar panel width in logical points (minimum `160.0`, default: `450.0`).
+    #[schemars(range(min = 160.0))]
     pub panel_width: Option<f32>,
+    /// Display GPS coordinates as decimal degrees instead of DMS (default: `true`).
     pub decimal_coords: Option<bool>,
     /// Target display peak luminance (nits) for HDR→SDR tone mapping.
     /// 100.0 = strict SDR reference; 203.0 = BT.2408 HDR reference white (default).
+    #[schemars(range(min = 1.0))]
     pub sdr_peak_nits: Option<f32>,
-    /// Stack camera RAW + companion (JPEG/HEIC/JXL) pairs in `--view` / `--view-flatten`.
+    /// Stack camera RAW + companion (JPEG/HEIC/JXL) pairs in `--view` / `--view-flatten` (default: `false`, CLI: `--stack-raw`).
     pub stack_raw: Option<bool>,
     /// Optional external viewer/editor command invoked from the context menu.
     /// Replaces `{path}` with the file path, or appends the path when omitted.
     pub external_editor: Option<String>,
     /// Predefined destination directories for `Alt+1..5` Move mode (up to 5 slots).
+    #[schemars(with = "Option<Vec<MoveDirItemSchema>>", length(max = 5))]
     pub move_dirs: Option<Vec<String>>,
+    /// Ordered list of EXIF and derived tag names shown in the GUI metadata sidebar (see `phdupes --show-exif-tags`).
     #[serde(default = "default_exif_tags")]
+    #[schemars(with = "Vec<ExifTagItemSchema>")]
     pub exif_tags: Vec<String>,
 }
 
@@ -363,22 +623,37 @@ impl Default for GuiConfig {
 }
 
 /// Reusable smart search preset persisted under `[saved_searches]` in `phdupes.conf`.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
 pub struct SavedSearch {
+    /// Filename substring or regex filter query.
     pub filename: String,
+    /// EXIF and derived attribute search query (e.g. `"SunAltitude:-3-3"`).
     pub exif: String,
+    /// Combine multiple search terms with logical OR instead of AND (default: `false`).
     pub or_mode: bool,
+    /// Minimum star rating filter (`0` = any rating, `1..=5` = 1★+ through 5★+).
+    #[schemars(range(min = 0, max = 5))]
     pub min_rating: u8,
+    /// Filter the active view list in-place instead of jumping between matches (default: `false`).
     pub filter_in_place: bool,
 }
 
-/// Allows both `[lon, lat]` and `{ lat=..., lon=... }` in TOML.
-#[derive(Serialize, Deserialize, Debug, Clone)]
-#[serde(untagged)]
+/// Geographic location entry under `[locations]`, accepting either `{ lat = ..., lon = ... }` or `[lon, lat]`.
+#[derive(Serialize, Deserialize, Debug, Clone, JsonSchema)]
+#[serde(untagged, deny_unknown_fields)]
 pub enum LocationOption {
-    Named { lat: f64, lon: f64 },
-    Array(f64, f64), // Expects [Lon, Lat]
+    /// Named latitude and longitude coordinates in WGS-84 decimal degrees.
+    Named {
+        /// Latitude in decimal degrees (`-90.0..=90.0`).
+        #[schemars(range(min = -90.0, max = 90.0))]
+        lat: f64,
+        /// Longitude in decimal degrees (`-180.0..=180.0`).
+        #[schemars(range(min = -180.0, max = 180.0))]
+        lon: f64,
+    },
+    /// Two-element coordinate pair in `[longitude, latitude]` order (WGS-84 decimal degrees).
+    Array(#[schemars(with = "LongitudeSchema")] f64, #[schemars(with = "LatitudeSchema")] f64),
 }
 
 impl From<LocationOption> for Point<f64> {
@@ -390,23 +665,63 @@ impl From<LocationOption> for Point<f64> {
     }
 }
 
-#[derive(Serialize, Deserialize)]
-struct Config {
+/// Top-level `phdupes` configuration file (`phdupes.conf` / `phdupes.toml`).
+#[derive(Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Config {
+    /// 32-byte XChaCha20Poly1305 encryption key for the `redb` cache as 64 hex characters (optional `0x` prefix). Auto-generated on first run.
+    #[schemars(with = "MasterKeySchema")]
     master_key: String,
+    /// Maximum in-memory `redb` cache size in MiB (default: `2048`).
     #[serde(default = "default_db_size_mb")]
+    #[schemars(range(min = 1))]
     db_size_mb: u32,
+    /// Duplicate grouping and sorting preferences.
     #[serde(default)]
     grouping: GroupingConfig,
+    /// Desktop GUI appearance, rendering, and workflow preferences.
     #[serde(default)]
     gui: GuiConfig,
+    /// Named reference GPS coordinates used for distance/bearing search queries (`[locations]`).
     #[serde(default)]
     locations: HashMap<String, LocationOption>,
+    /// Raster tile provider URL templates (`{z}`, `{x}`, `{y}`) for the GUI GPS map (`[map_providers]`).
     #[serde(default)]
+    #[schemars(with = "HashMap<String, MapProviderUrlSchema>")]
     map_providers: HashMap<String, String>,
+    /// Name of the active map provider key from `[map_providers]` (default: `"OpenStreetMap"`).
     #[serde(default)]
     selected_provider: Option<String>,
+    /// Reusable smart search presets shown in the GUI `Ctrl+F` search dialog (`[saved_searches]`).
     #[serde(default)]
     saved_searches: HashMap<String, SavedSearch>,
+}
+
+/// Generate the Draft-07 JSON Schema for `phdupes` configuration files.
+///
+/// # Errors
+///
+/// Returns an error if serializing the generated JSON Schema fails.
+pub fn generate_config_schema_json() -> Result<String, serde_json::Error> {
+    let generator = SchemaSettings::draft07().into_generator();
+    let schema = generator.into_root_schema_for::<Config>();
+    let mut json = serde_json::to_string_pretty(&schema)?;
+    json.push('\n');
+    Ok(json)
+}
+
+/// Parse and validate a `phdupes` TOML configuration string without touching the filesystem.
+///
+/// # Errors
+///
+/// Returns [`ConfigError::TomlParse`] on syntax or schema errors and
+/// [`ConfigError::InvalidMasterKey`] if `master_key` is not a valid 32-byte hex key.
+pub fn parse_and_validate_config_str(path: &Path, input: &str) -> Result<Config, ConfigError> {
+    let cfg: Config = toml::from_str(input)
+        .map_err(|source| ConfigError::TomlParse { path: path.to_path_buf(), source })?;
+    let _ = decode_master_key(&cfg.master_key)
+        .map_err(|reason| ConfigError::InvalidMasterKey { path: path.to_path_buf(), reason })?;
+    Ok(cfg)
 }
 
 impl Drop for Config {
@@ -419,7 +734,7 @@ fn default_db_size_mb() -> u32 {
     DEFAULT_DB_SIZE_MB
 }
 
-pub(crate) struct LoadedConfig {
+pub struct LoadedConfig {
     pub master_key_bytes: Zeroizing<[u8; 32]>,
     pub db_size_mb: u32,
     pub grouping: GroupingConfig,
@@ -467,7 +782,7 @@ fn write_config(config_path: &Path, config: &Config) -> Result<(), ConfigError> 
 }
 
 /// Decode and validate `master_key` from a hex string.
-pub(crate) fn decode_master_key(hex_str: &str) -> Result<[u8; 32], String> {
+pub fn decode_master_key(hex_str: &str) -> Result<[u8; 32], String> {
     let trimmed = hex_str.trim().trim_start_matches("0x").trim_start_matches("0X");
     let bytes =
         Zeroizing::new(hex::decode(trimmed).map_err(|e| format!("hex decode failed: {e}"))?);
@@ -480,7 +795,7 @@ pub(crate) fn decode_master_key(hex_str: &str) -> Result<[u8; 32], String> {
 }
 
 /// Load existing `phdupes.conf` or initialize a new one with a random master key.
-pub(crate) fn load_or_init_config() -> Result<LoadedConfig, ConfigError> {
+pub fn load_or_init_config() -> Result<LoadedConfig, ConfigError> {
     let config_dir = dirs::config_dir().ok_or(ConfigError::NoConfigDir)?;
     fs::create_dir_all(&config_dir)?;
     let config_path = config_dir.join(CONFIG_FILE_NAME);
@@ -605,7 +920,7 @@ pub(crate) fn load_or_init_config() -> Result<LoadedConfig, ConfigError> {
     })
 }
 
-pub(crate) fn save_map_selection(provider_name: &str) -> Result<(), ConfigError> {
+pub fn save_map_selection(provider_name: &str) -> Result<(), ConfigError> {
     let config_dir = dirs::config_dir().ok_or(ConfigError::NoConfigDir)?;
     let config_path = config_dir.join(CONFIG_FILE_NAME);
 
@@ -619,7 +934,7 @@ pub(crate) fn save_map_selection(provider_name: &str) -> Result<(), ConfigError>
     Ok(())
 }
 
-pub(crate) fn save_gui_config(gui_config: &GuiConfig) -> Result<(), ConfigError> {
+pub fn save_gui_config(gui_config: &GuiConfig) -> Result<(), ConfigError> {
     let config_dir = dirs::config_dir().ok_or(ConfigError::NoConfigDir)?;
     let config_path = config_dir.join(CONFIG_FILE_NAME);
 
@@ -653,7 +968,7 @@ fn save_grouping_config_at(
     Ok(())
 }
 
-pub(crate) fn save_grouping_config(grouping_config: &GroupingConfig) -> Result<(), ConfigError> {
+pub fn save_grouping_config(grouping_config: &GroupingConfig) -> Result<(), ConfigError> {
     let config_dir = dirs::config_dir().ok_or(ConfigError::NoConfigDir)?;
     let config_path = config_dir.join(CONFIG_FILE_NAME);
     save_grouping_config_at(&config_path, grouping_config)
@@ -675,7 +990,7 @@ fn save_saved_searches_at(
     Ok(())
 }
 
-pub(crate) fn save_saved_searches(
+pub fn save_saved_searches(
     saved_searches: &HashMap<String, SavedSearch>,
 ) -> Result<(), ConfigError> {
     let config_dir = dirs::config_dir().ok_or(ConfigError::NoConfigDir)?;
@@ -820,6 +1135,45 @@ extensions = ["png", "jpg"]
         assert_eq!(
             reloaded.saved_searches.get("Best Golden Hour"),
             searches.get("Best Golden Hour")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn sample_phdupes_toml_parses_and_validates() -> Result<(), Box<dyn std::error::Error>> {
+        let sample = include_str!("../phdupes.toml");
+        let cfg = parse_and_validate_config_str(Path::new("phdupes.toml"), sample)?;
+        assert_eq!(cfg.db_size_mb, DEFAULT_DB_SIZE_MB);
+        assert_eq!(cfg.grouping.group_sort, GroupSortOrder::Distance);
+        if let Some(ref file_sort) = cfg.grouping.file_sort {
+            assert!(
+                VALID_FILE_SORTS.contains(&file_sort.as_str()),
+                "invalid file_sort in phdupes.toml: {file_sort}"
+            );
+        }
+        assert!(cfg.locations.contains_key("home"));
+        assert!(cfg.locations.contains_key("studio"));
+        assert!(cfg.map_providers.contains_key("OpenStreetMap"));
+        assert!(cfg.saved_searches.contains_key("Golden Hour 4+"));
+        Ok(())
+    }
+
+    #[test]
+    fn config_rejects_unknown_fields() {
+        let invalid = r#"
+master_key = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+bogus_key = true
+"#;
+        assert!(parse_and_validate_config_str(Path::new("phdupes.toml"), invalid).is_err());
+    }
+
+    #[test]
+    fn schema_json_matches_generated_output() -> Result<(), Box<dyn std::error::Error>> {
+        let committed = include_str!("../schema/config.schema.json");
+        let generated = generate_config_schema_json()?;
+        assert_eq!(
+            committed, generated,
+            "schema/config.schema.json is out of date; run `cargo run --bin gen_schema` to regenerate it"
         );
         Ok(())
     }

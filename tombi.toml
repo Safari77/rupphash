@@ -1,0 +1,9 @@
+[[schemas]]
+path = "schema/config.schema.json"
+include = [
+    "phdupes.toml",
+    "**/phdupes.toml",
+    "**/*.phdupes.toml",
+    "phdupes.conf",
+    "**/phdupes.conf",
+]

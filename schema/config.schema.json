@@ -1,0 +1,487 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "Config",
+  "description": "Top-level `phdupes` configuration file (`phdupes.conf` / `phdupes.toml`).",
+  "type": "object",
+  "properties": {
+    "db_size_mb": {
+      "description": "Maximum in-memory `redb` cache size in MiB (default: `2048`).",
+      "type": "integer",
+      "format": "uint32",
+      "default": 2048,
+      "minimum": 1
+    },
+    "grouping": {
+      "description": "Duplicate grouping and sorting preferences.",
+      "allOf": [
+        {
+          "$ref": "#/definitions/GroupingConfig"
+        }
+      ],
+      "default": {
+        "extensions": [
+          "jpg",
+          "jpeg",
+          "nef",
+          "dng",
+          "cr2",
+          "cr3",
+          "arw",
+          "orf",
+          "rw2",
+          "raf",
+          "kdc",
+          "dcr",
+          "pef",
+          "x3f",
+          "srf",
+          "3fr"
+        ],
+        "file_sort": null,
+        "group_sort": "distance",
+        "identical_first": true,
+        "ignore_same_stem": true
+      }
+    },
+    "gui": {
+      "description": "Desktop GUI appearance, rendering, and workflow preferences.",
+      "allOf": [
+        {
+          "$ref": "#/definitions/GuiConfig"
+        }
+      ],
+      "default": {
+        "decimal_coords": true,
+        "dominant_colors": 5,
+        "exif_tags": [
+          "Make",
+          "Model",
+          "LensModel",
+          "DateTimeOriginal",
+          "ExposureTime",
+          "FNumber",
+          "ISO",
+          "FocalLength",
+          "ExposureBias",
+          "DerivedCountry"
+        ],
+        "external_editor": null,
+        "font_monospace": null,
+        "font_orthography": null,
+        "font_scale": 1.0,
+        "font_ui": null,
+        "height": 720,
+        "move_dirs": null,
+        "palette_sort": null,
+        "panel_width": 450.0,
+        "preload_count": 10,
+        "saturation_bias": 1.0,
+        "sdr_peak_nits": 203.0,
+        "stack_raw": false,
+        "width": 1280
+      }
+    },
+    "locations": {
+      "description": "Named reference GPS coordinates used for distance/bearing search queries (`[locations]`).",
+      "type": "object",
+      "additionalProperties": {
+        "$ref": "#/definitions/LocationOption"
+      },
+      "default": {}
+    },
+    "map_providers": {
+      "description": "Raster tile provider URL templates (`{z}`, `{x}`, `{y}`) for the GUI GPS map (`[map_providers]`).",
+      "type": "object",
+      "additionalProperties": {
+        "description": "Raster tile URL template containing `{z}`, `{x}`, and `{y}` placeholders (e.g. `https://tile.openstreetmap.org/{z}/{x}/{y}.png`).",
+        "type": "string",
+        "minLength": 1
+      },
+      "default": {}
+    },
+    "master_key": {
+      "description": "32-byte XChaCha20Poly1305 encryption key for the `redb` cache as 64 hex characters (optional `0x` prefix). Auto-generated on first run.",
+      "type": "string",
+      "pattern": "^(0[xX])?[0-9a-fA-F]{64}$"
+    },
+    "saved_searches": {
+      "description": "Reusable smart search presets shown in the GUI `Ctrl+F` search dialog (`[saved_searches]`).",
+      "type": "object",
+      "additionalProperties": {
+        "$ref": "#/definitions/SavedSearch"
+      },
+      "default": {}
+    },
+    "selected_provider": {
+      "description": "Name of the active map provider key from `[map_providers]` (default: `\"OpenStreetMap\"`).",
+      "type": [
+        "string",
+        "null"
+      ],
+      "default": null
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "master_key"
+  ],
+  "definitions": {
+    "GroupingConfig": {
+      "description": "Duplicate grouping and sorting configuration (`[grouping]`).",
+      "type": "object",
+      "properties": {
+        "extensions": {
+          "description": "Priority-ordered list of file extensions used as a tie-breaker when sorting files within a duplicate group.",
+          "type": "array",
+          "default": [
+            "jpg",
+            "jpeg",
+            "nef",
+            "dng",
+            "cr2",
+            "cr3",
+            "arw",
+            "orf",
+            "rw2",
+            "raf",
+            "kdc",
+            "dcr",
+            "pef",
+            "x3f",
+            "srf",
+            "3fr"
+          ],
+          "items": {
+            "description": "Lowercase file extension (without leading dot) ranked in priority order as a within-group tie-breaker.",
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "file_sort": {
+          "description": "Optional default within-group file sort order (overridden by `--sort`).",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null,
+          "enum": [
+            "name",
+            "name-desc",
+            "name-natural",
+            "name-natural-desc",
+            "date",
+            "date-desc",
+            "size",
+            "size-desc",
+            "resolution",
+            "resolution-desc",
+            "random",
+            "exif-date",
+            "exif-date-desc",
+            "location",
+            null
+          ]
+        },
+        "group_sort": {
+          "description": "Ordering applied across duplicate groups (default: `\"distance\"`, overridden by `--group-sort`).",
+          "type": "string",
+          "default": "distance",
+          "enum": [
+            "distance",
+            "resolution-desc",
+            "resolution",
+            "date-desc",
+            "date",
+            "size-desc",
+            "size",
+            "count-desc",
+            "count",
+            "name-natural",
+            "name-natural-desc"
+          ]
+        },
+        "identical_first": {
+          "description": "When true (default), groups containing bit- or pixel-identical images are listed first (overridden by `--identical-first`).",
+          "type": "boolean",
+          "default": true
+        },
+        "ignore_same_stem": {
+          "description": "When false, merge duplicate groups containing files that share the same directory and filename stem (e.g. RAW + JPEG pairs). Default: true.",
+          "type": "boolean",
+          "default": true
+        }
+      },
+      "additionalProperties": false
+    },
+    "GuiConfig": {
+      "description": "Desktop GUI appearance, rendering, and workflow settings (`[gui]`).",
+      "type": "object",
+      "properties": {
+        "decimal_coords": {
+          "description": "Display GPS coordinates as decimal degrees instead of DMS (default: `true`).",
+          "type": [
+            "boolean",
+            "null"
+          ],
+          "default": true
+        },
+        "dominant_colors": {
+          "description": "Number of dominant colors extracted for the Oklab k-means palette overlay (`1..=25`, default: `5`).",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint",
+          "default": 5,
+          "maximum": 25,
+          "minimum": 1
+        },
+        "exif_tags": {
+          "description": "Ordered list of EXIF and derived tag names shown in the GUI metadata sidebar (see `phdupes --show-exif-tags`).",
+          "type": "array",
+          "default": [
+            "Make",
+            "Model",
+            "LensModel",
+            "DateTimeOriginal",
+            "ExposureTime",
+            "FNumber",
+            "ISO",
+            "FocalLength",
+            "ExposureBias",
+            "DerivedCountry"
+          ],
+          "items": {
+            "description": "EXIF or derived tag name displayed in the GUI metadata sidebar (run `phdupes --show-exif-tags` for supported names).",
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "external_editor": {
+          "description": "Optional external viewer/editor command invoked from the context menu.\nReplaces `{path}` with the file path, or appends the path when omitted.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "font_monospace": {
+          "description": "Path to a monospace font file (`.ttf`, `.otf`, or `.ttc`) for metadata and overlays.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "font_orthography": {
+          "description": "Comma-separated CJK orthography preference for TTC face selection (e.g. `\"j,sc\"`, default: `\"j,sc,tc,hc,k,cl\"`).",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "font_scale": {
+          "description": "UI font/DPI scale multiplier (default: `1.0`).",
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "float",
+          "default": 1.0,
+          "minimum": 0.1
+        },
+        "font_ui": {
+          "description": "Path to a proportional UI font file (`.ttf`, `.otf`, or `.ttc`).",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "height": {
+          "description": "Initial GUI window height in physical pixels (default: `720`).",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "default": 720,
+          "minimum": 1
+        },
+        "move_dirs": {
+          "description": "Predefined destination directories for `Alt+1..5` Move mode (up to 5 slots).",
+          "type": [
+            "array",
+            "null"
+          ],
+          "default": null,
+          "items": {
+            "description": "Destination directory path for an Alt+[1-5] Move-mode slot (empty string leaves the slot unassigned).",
+            "type": "string"
+          },
+          "maxItems": 5
+        },
+        "palette_sort": {
+          "description": "Sort order for the dominant color palette (`\"hue\"` or `\"luminance\"`, default: `\"luminance\"`).",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null,
+          "enum": [
+            "hue",
+            "luminance",
+            null
+          ]
+        },
+        "panel_width": {
+          "description": "Left sidebar panel width in logical points (minimum `160.0`, default: `450.0`).",
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "float",
+          "default": 450.0,
+          "minimum": 160.0
+        },
+        "preload_count": {
+          "description": "Number of adjacent images to preload in the background (default: `10`).",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint",
+          "default": 10,
+          "minimum": 0
+        },
+        "saturation_bias": {
+          "description": "Chroma weight multiplier for dominant color palette extraction (`>= 0.0`, default: `1.0`).",
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "float",
+          "default": 1.0,
+          "minimum": 0.0
+        },
+        "sdr_peak_nits": {
+          "description": "Target display peak luminance (nits) for HDR→SDR tone mapping.\n100.0 = strict SDR reference; 203.0 = BT.2408 HDR reference white (default).",
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "float",
+          "default": 203.0,
+          "minimum": 1.0
+        },
+        "stack_raw": {
+          "description": "Stack camera RAW + companion (JPEG/HEIC/JXL) pairs in `--view` / `--view-flatten` (default: `false`, CLI: `--stack-raw`).",
+          "type": [
+            "boolean",
+            "null"
+          ],
+          "default": false
+        },
+        "width": {
+          "description": "Initial GUI window width in physical pixels (default: `1280`).",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "default": 1280,
+          "minimum": 1
+        }
+      },
+      "additionalProperties": false
+    },
+    "LocationOption": {
+      "description": "Geographic location entry under `[locations]`, accepting either `{ lat = ..., lon = ... }` or `[lon, lat]`.",
+      "anyOf": [
+        {
+          "description": "Named latitude and longitude coordinates in WGS-84 decimal degrees.",
+          "type": "object",
+          "properties": {
+            "lat": {
+              "description": "Latitude in decimal degrees (`-90.0..=90.0`).",
+              "type": "number",
+              "format": "double",
+              "maximum": 90.0,
+              "minimum": -90.0
+            },
+            "lon": {
+              "description": "Longitude in decimal degrees (`-180.0..=180.0`).",
+              "type": "number",
+              "format": "double",
+              "maximum": 180.0,
+              "minimum": -180.0
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "lat",
+            "lon"
+          ]
+        },
+        {
+          "description": "Two-element coordinate pair in `[longitude, latitude]` order (WGS-84 decimal degrees).",
+          "type": "array",
+          "items": [
+            {
+              "description": "Two-element WGS-84 coordinate pair in `[longitude, latitude]` order (longitude `-180.0..=180.0`, latitude `-90.0..=90.0`).",
+              "type": "number",
+              "format": "double",
+              "maximum": 180.0,
+              "minimum": -180.0
+            },
+            {
+              "description": "Two-element WGS-84 coordinate pair in `[longitude, latitude]` order (longitude `-180.0..=180.0`, latitude `-90.0..=90.0`).",
+              "type": "number",
+              "format": "double",
+              "maximum": 90.0,
+              "minimum": -90.0
+            }
+          ],
+          "maxItems": 2,
+          "minItems": 2
+        }
+      ]
+    },
+    "SavedSearch": {
+      "description": "Reusable smart search preset persisted under `[saved_searches]` in `phdupes.conf`.",
+      "type": "object",
+      "properties": {
+        "exif": {
+          "description": "EXIF and derived attribute search query (e.g. `\"SunAltitude:-3-3\"`).",
+          "type": "string",
+          "default": ""
+        },
+        "filename": {
+          "description": "Filename substring or regex filter query.",
+          "type": "string",
+          "default": ""
+        },
+        "filter_in_place": {
+          "description": "Filter the active view list in-place instead of jumping between matches (default: `false`).",
+          "type": "boolean",
+          "default": false
+        },
+        "min_rating": {
+          "description": "Minimum star rating filter (`0` = any rating, `1..=5` = 1★+ through 5★+).",
+          "type": "integer",
+          "format": "uint8",
+          "default": 0,
+          "maximum": 5,
+          "minimum": 0
+        },
+        "or_mode": {
+          "description": "Combine multiple search terms with logical OR instead of AND (default: `false`).",
+          "type": "boolean",
+          "default": false
+        }
+      },
+      "additionalProperties": false
+    }
+  }
+}
