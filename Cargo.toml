@@ -5,7 +5,6 @@ publish = false
 edition = "2024"
 default-run = "phdupes"
 license = "GPL-3.0-only AND Apache-2.0"
-authors = ["Sami Farin"]
 repository = "https://github.com/Safari77/rupphash"
 
 [dependencies]
@@ -33,12 +32,12 @@ hex = "0.4"
 image-extras = { git = "https://github.com/Safari77/image-extras", branch = "main" }
 image = { version = "0.25", features = ["avif-native"] }
 tiff = "0.11"
-jiff = { version = "1.0", features = ["serde"] }
+jiff = { version = "1.1", features = ["serde"] }
 jpeg-decoder = "0.3"
 jxl-oxide = { version = "0.12", features = ["moxcms", "image"] }
 exif = { git = "https://github.com/kamadak/exif-rs", rev = "7cb491cd22aa4a586f37c0c0c3ef5c9ae207d337" }
 libc = "0.2"
-libheif-rs = { version = "3.0", features = ["image"] }
+libheif-rs = { version = "3.1", features = ["image"] }
 redb = "5.0"
 natord = "1.0"
 ndarray = "0.17"
@@ -116,16 +115,9 @@ cargo-lock = "11"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 
-[patch.crates-io]
-egui-wgpu = { path = "vendor/egui-wgpu" }
-
 [[bin]]
 name = "phdupes"
 path = "src/phdupes.rs"
-
-[lib]
-name = "rupphash"
-path = "src/lib.rs"
 
 [[bin]]
 name = "phash_test"
@@ -134,10 +126,6 @@ path = "src/phash_test.rs"
 [[bin]]
 name = "position_test"
 path = "src/position_test.rs"
-
-[[bin]]
-name = "gen_schema"
-path = "src/bin/gen_schema.rs"
 
 [target.'cfg(not(target_os = "windows"))'.dependencies]
 jemallocator = "0.5"
@@ -149,6 +137,9 @@ default = []
 # and run cargo build --release --features embed-fonts
 embed-fonts = []
 staticbuild = []
+
+[patch.crates-io]
+egui-wgpu = { path = "vendor/egui-wgpu" }
 
 [lints.clippy]
 unwrap_used = "deny"
