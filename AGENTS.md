@@ -58,6 +58,7 @@ These flags do not require input paths and exit immediately after completing:
   - Type-check: `cargo check --all-targets`
   - Lint: `cargo clippy --all-targets -- -D warnings`
   - Test: `cargo test`
+  - TOML schema check: `taplo check phdupes.toml tombi.toml`
   - Check deny: `cargo deny check`
 
 ---
@@ -66,6 +67,7 @@ These flags do not require input paths and exit immediately after completing:
 
 ### Crate Targets (`Cargo.toml`)
 - **Library (`rupphash`, `src/lib.rs`)**: Core reusable modules:
+  - `configs.rs` — `phdupes.conf` / `phdupes.toml` TOML loading/saving (`grouping`, `gui`, `saved_searches`, `locations`, `map_providers`), master key handling, Draft-07 `JsonSchema` (`schemars`) generation, and schema/sample drift tests
   - `pdqhash.rs` — PDQ perceptual hash & dihedral hash generation
   - `hamminghash.rs` — `HammingHash` trait, `MIHIndex` multi-index hashing, `SparseBitSet`, and grouping
   - `image_features.rs` — Compact serialized `ImageFeatures` record
@@ -73,7 +75,6 @@ These flags do not require input paths and exit immediately after completing:
   - `position.rs` — Geospatial distance/bearing and solar position calculations
   - `forensics.rs`, `image_dwt.rs`, `wavelet_shadow.rs` — Noise/clone/spectrum forensics, À Trous wavelet decomposition, and shadow contrast enhancement
 - **Main binary (`phdupes`, `src/phdupes.rs`)**: CLI (`clap`), orchestration, and application modules:
-  - `configs.rs` — `phdupes.conf` TOML loading/saving (`grouping`, `gui` including `external_editor` & `move_dirs`, `saved_searches`, `locations`, `map_providers`) and master key handling
   - `db.rs` — Encrypted `redb` cache, background DB writer, ignored-group persistence, and encrypted 1–5 star ratings (`phdupes_ratings`)
   - `scanner.rs` — Parallel directory traversal, image decoding, hashing, enrichment, and grouping
   - `search_index.rs` — In-memory inverted/numeric/range search index
@@ -104,6 +105,7 @@ These flags do not require input paths and exit immediately after completing:
     - `app/` — `GuiApp` split by concern (`mod.rs`, `batch_rename.rs`, `compare.rs`, `fs_watch.rs`, `gps.rs`, `lifecycle.rs`, `panels.rs`, `preload.rs`, `scan.rs`, `similar_filter.rs`, `stacking.rs`, `tests.rs`, `timeline.rs`)
     - `image/` — Decoding, GPU upload, and rendering pipeline (`mod.rs`, `animation.rs`, `gpu.rs`, `histogram.rs`, `loader.rs`, `lut.rs`, `metadata.rs`, `palette.rs`, `render.rs`, `tests.rs`, `thumbnails.rs`, `types.rs`)
 - **Additional binaries**:
+  - `gen_schema` (`src/bin/gen_schema.rs`) — Generates Draft-07 `schema/config.schema.json` from `rupphash::configs::Config`
   - `phash_test` (`src/phash_test.rs`, `src/phash.rs`) — DCT pHash testing utility
   - `position_test` (`src/position_test.rs`) — Solar/geospatial testing utility
 
@@ -115,12 +117,21 @@ These flags do not require input paths and exit immediately after completing:
 - `assets/` — Blue noise texture and optional fonts (`Sarasa-Regular.ttc` for `--features embed-fonts`).
 - `deny.toml`, `supply-chain/` — `cargo-deny` and `cargo-vet` policy/audit configuration.
 - `KEYS.txt` — Generated keyboard shortcuts reference (`keybindings::tests::keys_txt_matches_registry` fails if out of sync).
+- `phdupes.toml`, `schema/config.schema.json`, `.taplo.toml`, `tombi.toml` — Documented sample config template, generated Draft-07 JSON Schema (`configs::tests::schema_json_matches_generated_output` and `configs::tests::sample_phdupes_toml_parses_and_validates` fail if out of sync), and Taplo/Tombi editor LSP schema mappings.
 
 ### Updating `KEYS.txt`
 After any change to `src/keybindings.rs`, regenerate `KEYS.txt` atomically using a temporary file in the current directory:
 
 ```bash
 tmp=$(mktemp -p .) && cargo run --bin phdupes -- --show-keys > "$tmp" && mv -f "$tmp" KEYS.txt
+```
+
+### Updating `schema/config.schema.json`
+After any change to configuration types in `src/configs.rs`, regenerate `schema/config.schema.json` and update `phdupes.toml` as needed:
+
+```bash
+cargo run --bin gen_schema
+taplo check phdupes.toml tombi.toml
 ```
 
 ---
@@ -142,6 +153,7 @@ cargo build --release --bin phdupes
 
 # Format & lint
 cargo fmt --check
+taplo check phdupes.toml tombi.toml
 cargo clippy --all-targets --all-features
 
 # Tests & benchmarks
