@@ -1,4 +1,5 @@
 #![recursion_limit = "256"]
+pub mod color_descriptor;
 pub mod exif_extract;
 pub mod exif_types;
 pub mod forensics;

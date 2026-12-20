@@ -115,7 +115,6 @@ pub fn binary_tanimoto_bitpacked(a: &[u64], b: &[u64]) -> f32 {
     (intersection as f64 / union as f64).clamp(0.0, 1.0) as f32
 }
 
-#[cfg(debug_assertions)]
 fn is_strictly_sorted<T: Ord>(items: &[T]) -> bool {
     let mut prev: Option<&T> = None;
     for item in items {

@@ -297,6 +297,8 @@ pub struct GuiApp {
 
     // A/B image comparison & GPU difference highlighting state
     pub(super) compare: crate::gui::compare::CompareState,
+    // Non-blind Stage-2 alignment, tile diffing, color/exposure & EXIF Jaccard for A/B pairs
+    pub(super) pair_diff: crate::gui::pair_diff::PairDiffState,
     // Digital image forensics state (noise inconsistency & clone patch detection)
     pub(super) forensics: crate::gui::forensics::ForensicsState,
     // Interactive Wavelet Shadow / HDR enhancement state (key '8')

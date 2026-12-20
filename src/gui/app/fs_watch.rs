@@ -100,6 +100,7 @@ impl GuiApp {
             self.gpu_cache.clear();
             self.pixel_cache.clear();
             self.forensics.clear_cache();
+            self.pair_diff.clear_cache();
             self.shadow_enhance.clear_cache();
             self.animation_cache.clear();
             self.cached_histogram.clear();

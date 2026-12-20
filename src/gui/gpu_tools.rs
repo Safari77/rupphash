@@ -417,6 +417,8 @@ pub(super) fn render_gpu_tools_hud(
     compare: &mut super::compare::CompareState,
     forensics: &mut super::forensics::ForensicsState,
     shadow: &mut super::shadow_enhance::ShadowEnhanceState,
+    pair_summary: Option<&super::pair_diff::PairAnalysisSummary>,
+    pair_pending: bool,
     current_path: Option<&std::path::Path>,
     lut_active: bool,
     lut_name: Option<&str>,
@@ -828,6 +830,95 @@ pub(super) fn render_gpu_tools_hud(
                                     .clamping(egui::SliderClamping::Always),
                                 );
                             });
+                        }
+
+                        if let Some(pair) = pair_summary {
+                            let kind_color = match pair.kind {
+                                super::pair_diff::PairDiffKind::UniformRecompression => {
+                                    egui::Color32::from_rgb(140, 235, 160)
+                                },
+                                super::pair_diff::PairDiffKind::LocalizedEdit => {
+                                    egui::Color32::from_rgb(255, 195, 95)
+                                },
+                                super::pair_diff::PairDiffKind::GlobalChange => {
+                                    egui::Color32::from_rgb(255, 120, 100)
+                                },
+                                super::pair_diff::PairDiffKind::Misaligned => {
+                                    egui::Color32::GRAY
+                                },
+                            };
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "Diff: {} (med:{:.2} min:{:.2})",
+                                    pair.kind.label(),
+                                    pair.median_tile,
+                                    pair.min_tile
+                                ))
+                                .size(9.5)
+                                .family(egui::FontFamily::Monospace)
+                                .color(kind_color),
+                            )
+                            .on_hover_text(format!(
+                                "8x8 aligned tile Continuous Tanimoto (median {:.2}, p10 {:.2}, min {:.2})",
+                                pair.median_tile, pair.p10_tile, pair.min_tile
+                            ));
+                            let align_label = rupphash::pdqhash::dihedral_label(pair.dihedral_variant);
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "Align: {align_label} · PDQ:{} · ({:+},{:+})px NCC:{:.0}%",
+                                    pair.pdq_distance,
+                                    pair.shift_px.0,
+                                    pair.shift_px.1,
+                                    pair.ncc_confidence * 100.0
+                                ))
+                                .size(9.0)
+                                .family(egui::FontFamily::Monospace)
+                                .color(egui::Color32::GRAY),
+                            );
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "Color L:{:.0}% C:{:.0}% Exp:{:.0}% ΔL:{:+.2}",
+                                    pair.color.luma_jaccard * 100.0,
+                                    pair.color.chroma_jaccard * 100.0,
+                                    pair.color.exposure_tanimoto * 100.0,
+                                    pair.color.delta_luma
+                                ))
+                                .size(9.0)
+                                .family(egui::FontFamily::Monospace)
+                                .color(egui::Color32::LIGHT_GRAY),
+                            )
+                            .on_hover_text(
+                                "OKLab histogram Weighted Jaccard (L=lightness, C=chroma a/b) and 16x16 RGB Continuous Tanimoto (Exp)",
+                            );
+                            if let Some(meta) = pair.metadata
+                                && (meta.shared_tags > 0 || meta.only_in_a > 0 || meta.only_in_b > 0)
+                            {
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "EXIF J:{:.0}% ({} shared, -{}/-{})",
+                                        meta.jaccard * 100.0,
+                                        meta.shared_tags,
+                                        meta.only_in_a,
+                                        meta.only_in_b
+                                    ))
+                                    .size(9.0)
+                                    .family(egui::FontFamily::Monospace)
+                                    .color(if meta.jaccard < 0.7 {
+                                        egui::Color32::from_rgb(255, 195, 110)
+                                    } else {
+                                        egui::Color32::GRAY
+                                    }),
+                                )
+                                .on_hover_text(
+                                    "Binary Tanimoto overlap over standard EXIF tags (< 0xF000); -A/-B count tags unique to A or B",
+                                );
+                            }
+                        } else if pair_pending {
+                            ui.label(
+                                egui::RichText::new("Pair analysis...")
+                                    .size(9.0)
+                                    .color(egui::Color32::GRAY),
+                            );
                         }
                     }
 

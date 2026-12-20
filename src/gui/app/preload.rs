@@ -200,6 +200,7 @@ impl GuiApp {
         self.gps_map.rename_marker(old_path, new_buf);
         self.compare.sync_renamed_path(old_path, new_path);
         self.forensics.rename_path(old_path, new_path);
+        self.pair_diff.remove_path(old_path);
         self.shadow_enhance.rename_path(old_path, new_path);
         self.batch_rename.migrate_path(old_path, new_path);
         self.move_buckets.migrate_path(old_path, new_path);
@@ -212,6 +213,7 @@ impl GuiApp {
         self.gpu_cache.remove(path);
         self.pixel_cache.remove(path);
         self.forensics.remove_path(path);
+        self.pair_diff.remove_path(path);
         self.thumb_grid.invalidate_path(path);
         self.shadow_enhance.remove_path(path);
         self.animation_cache.remove(path);
@@ -422,6 +424,7 @@ impl GuiApp {
 
     pub(super) fn poll_image_preload_results(&mut self, ctx: &egui::Context) {
         self.forensics.poll_results(ctx);
+        self.pair_diff.poll_results(ctx);
         if let Some(outcome) = self.shadow_enhance.poll_results(ctx) {
             self.set_status(outcome.message, outcome.is_error);
         }
@@ -497,6 +500,7 @@ impl GuiApp {
                                 .is_some()
                             {
                                 self.forensics.remove_path(&path);
+                                self.pair_diff.remove_path(&path);
                                 self.shadow_enhance.remove_path(&path);
                             }
 
@@ -567,6 +571,7 @@ impl GuiApp {
                                         .is_some()
                                     {
                                         self.forensics.remove_path(&path);
+                                        self.pair_diff.remove_path(&path);
                                         self.shadow_enhance.remove_path(&path);
                                     }
                                     self.failed_images.remove(&path);

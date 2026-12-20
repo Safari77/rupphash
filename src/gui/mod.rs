@@ -8,6 +8,7 @@ mod forensics;
 pub mod gps_map;
 mod gpu_tools;
 pub mod image;
+mod pair_diff;
 mod palette;
 mod shadow_enhance;
 mod sharpness;

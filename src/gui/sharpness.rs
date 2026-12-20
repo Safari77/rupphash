@@ -196,13 +196,14 @@ pub(super) fn laplacian_variance(gray: &GrayBuf, roi: NormRoi) -> f32 {
     if count < 4 { 0.0 } else { (m2 / count as f64) as f32 }
 }
 
-/// Normalized cross-correlation template search within `±15%` shift on downsampled luma.
+/// Normalized cross-correlation template search within `±max_shift_frac` on downsampled luma.
 /// Returns `(tracked_roi, confidence)`. Falls back to `anchor_roi` when confidence is low.
 #[must_use]
-pub(super) fn track_roi_ncc(
+pub(super) fn track_roi_ncc_with_max_shift(
     anchor: &GrayBuf,
     anchor_roi: NormRoi,
     target: &GrayBuf,
+    max_shift_frac: f32,
 ) -> (NormRoi, f32) {
     let roi = anchor_roi.clamped();
     let a = anchor.downsample(TRACK_MAX_SIDE);
@@ -247,8 +248,9 @@ pub(super) fn track_roi_ncc(
         ((roi.x0 * t.width as f32).round() as isize).clamp(0, t.width.saturating_sub(tw) as isize);
     let base_ty = ((roi.y0 * t.height as f32).round() as isize)
         .clamp(0, t.height.saturating_sub(th) as isize);
-    let max_dx = ((t.width as f32 * MAX_SHIFT_FRAC).round() as isize).max(2);
-    let max_dy = ((t.height as f32 * MAX_SHIFT_FRAC).round() as isize).max(2);
+    let shift_frac = max_shift_frac.clamp(0.02, 0.45);
+    let max_dx = ((t.width as f32 * shift_frac).round() as isize).max(2);
+    let max_dy = ((t.height as f32 * shift_frac).round() as isize).max(2);
     let limit_x = t.width.saturating_sub(tw) as isize;
     let limit_y = t.height.saturating_sub(th) as isize;
 
@@ -321,6 +323,16 @@ pub(super) fn track_roi_ncc(
     let shift_x = (best_x - base_tx) as f32 / t.width as f32;
     let shift_y = (best_y - base_ty) as f32 / t.height as f32;
     (roi.translated(shift_x, shift_y), best_score)
+}
+
+/// Normalized cross-correlation template search within `±15%` shift on downsampled luma.
+#[must_use]
+pub(super) fn track_roi_ncc(
+    anchor: &GrayBuf,
+    anchor_roi: NormRoi,
+    target: &GrayBuf,
+) -> (NormRoi, f32) {
+    track_roi_ncc_with_max_shift(anchor, anchor_roi, target, MAX_SHIFT_FRAC)
 }
 
 /// Reason a frame's ROI was flagged for suspicious high-frequency energy relative to group peers.

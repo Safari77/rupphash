@@ -211,6 +211,7 @@ impl GuiApp {
             stack_raw_persisted: persisted_stack_raw,
             timeline: crate::gui::timeline::TimelineState::default(),
             compare: crate::gui::compare::CompareState::default(),
+            pair_diff: crate::gui::pair_diff::PairDiffState::new(),
             forensics: crate::gui::forensics::ForensicsState::new(),
             shadow_enhance: crate::gui::shadow_enhance::ShadowEnhanceState::new(),
             batch_rename: crate::gui::batch_rename::BatchRenameState::new(),

@@ -179,6 +179,74 @@ fn pack_bit_rows(rows: &[u16; DCT_OUTPUT_W_H]) -> [u8; HASH_LENGTH] {
     hash
 }
 
+/// Human-readable label for a canonical PDQ dihedral variant index (`0..=7`).
+#[must_use]
+pub const fn dihedral_label(variant: u8) -> &'static str {
+    match variant {
+        0 => "id",
+        1 => "rot90",
+        2 => "rot180",
+        3 => "rot270",
+        4 => "flipH",
+        5 => "flipV",
+        6 => "transpose",
+        7 => "anti-transpose",
+        _ => "unknown",
+    }
+}
+
+/// Returns the inverse canonical PDQ dihedral variant index (`0..=7`).
+#[must_use]
+pub const fn inverse_dihedral_variant(variant: u8) -> u8 {
+    match variant {
+        1 => 3,
+        3 => 1,
+        v if v <= 7 => v,
+        _ => 0,
+    }
+}
+
+/// Applies canonical PDQ dihedral transform `variant` (`0..=7`) to a row-major `w x h` grid.
+/// Returns `(transformed_data, out_w, out_h)`.
+#[must_use]
+pub fn apply_dihedral_grid<T: Copy + Default>(
+    src: &[T],
+    w: usize,
+    h: usize,
+    variant: u8,
+) -> (Vec<T>, usize, usize) {
+    let len = w.saturating_mul(h);
+    if len == 0 || src.len() < len {
+        return (Vec::new(), 0, 0);
+    }
+    let (out_w, out_h) = match variant {
+        1 | 3 | 6 | 7 => (h, w),
+        _ => (w, h),
+    };
+    let mut out = vec![T::default(); len];
+    for r in 0..out_h {
+        let dst_row = r.saturating_mul(out_w);
+        for c in 0..out_w {
+            let (sr, sc) = match variant {
+                1 => (h.saturating_sub(1).saturating_sub(c), r), // rot90 CW
+                2 => (h.saturating_sub(1).saturating_sub(r), w.saturating_sub(1).saturating_sub(c)),
+                3 => (c, w.saturating_sub(1).saturating_sub(r)), // rot270 CW
+                4 => (r, w.saturating_sub(1).saturating_sub(c)), // flipH (mirror cols)
+                5 => (h.saturating_sub(1).saturating_sub(r), c), // flipV (mirror rows)
+                6 => (c, r),                                     // transpose
+                7 => (h.saturating_sub(1).saturating_sub(c), w.saturating_sub(1).saturating_sub(r)),
+                _ => (r, c), // identity
+            };
+            if let (Some(val), Some(dst)) =
+                (src.get(sr.saturating_mul(w).saturating_add(sc)), out.get_mut(dst_row + c))
+            {
+                *dst = *val;
+            }
+        }
+    }
+    (out, out_w, out_h)
+}
+
 // --- PUBLIC API ---
 
 pub fn generate_pdq_features(image: &image::DynamicImage) -> Option<(PdqFeatures, f32)> {
@@ -704,6 +772,48 @@ mod tests {
         assert_eq!(calculate_target_dimensions(5, 4000, 512), (1, 512));
         assert_eq!(calculate_target_dimensions(1024, 1024, 512), (512, 512));
         assert_eq!(calculate_target_dimensions(1024, 512, 512), (512, 256));
+    }
+
+    #[test]
+    fn apply_dihedral_grid_roundtrips_non_square_and_matches_pdq_order() {
+        let w = 12usize;
+        let h = 8usize;
+        let grid: Vec<usize> = (0..(w * h)).collect();
+        for variant in 0..=7u8 {
+            let (tx, tw, th) = apply_dihedral_grid(&grid, w, h, variant);
+            let inv = inverse_dihedral_variant(variant);
+            let (rt, rw, rh) = apply_dihedral_grid(&tx, tw, th, inv);
+            assert_eq!((rw, rh), (w, h), "variant {variant} roundtrip dims");
+            assert_eq!(rt, grid, "variant {variant} roundtrip data");
+        }
+
+        const N: usize = BUFFER_W_H;
+        let mut state = 0x1234_5678u32;
+        let mut flat = vec![0.0_f32; N * N];
+        let mut buf = [[0.0_f32; N]; N];
+        for (r, row) in buf.iter_mut().enumerate() {
+            for (c, px) in row.iter_mut().enumerate() {
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let val = ((state >> 16) & 0xFF) as f32;
+                *px = val;
+                if let Some(slot) = flat.get_mut(r * N + c) {
+                    *slot = val;
+                }
+            }
+        }
+        let predicted = PdqFeatures::new(&buf).generate_dihedral_hashes();
+        for (variant, expected) in predicted.iter().enumerate() {
+            let (tx_flat, tw, th) = apply_dihedral_grid(&flat, N, N, variant as u8);
+            assert_eq!((tw, th), (N, N));
+            let mut tx_buf = [[0.0_f32; N]; N];
+            for (r, row) in tx_buf.iter_mut().enumerate() {
+                for (c, px) in row.iter_mut().enumerate() {
+                    *px = tx_flat.get(r * N + c).copied().unwrap_or(0.0);
+                }
+            }
+            let actual = PdqFeatures::new(&tx_buf).to_hash();
+            assert_eq!(actual, *expected, "apply_dihedral_grid mismatch for variant {variant}");
+        }
     }
 }
 

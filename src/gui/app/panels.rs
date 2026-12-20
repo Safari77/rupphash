@@ -2058,6 +2058,41 @@ impl GuiApp {
                 let lut_active = self.state.has_lut && self.state.lut_enabled;
                 let lut_name = self.state.lut_names.get(self.state.lut_index).map(String::as_str);
                 let lut_count = self.lut_gpu_resources.len();
+                let compare_ref = self.compare.reference_for(Some(&path)).map(Path::to_path_buf);
+                let (pair_summary, pair_pending) = if (self.compare.mode.is_active()
+                    || self.compare.pinned_a.is_some())
+                    && let Some(ref ref_p) = compare_ref
+                {
+                    if let (Some(buf_a), Some(buf_b)) =
+                        (self.pixel_cache.get(ref_p), self.pixel_cache.get(&path))
+                    {
+                        let lookup_hash = |target: &Path| -> Option<[u8; 32]> {
+                            self.state.groups.iter().find_map(|g| {
+                                g.iter().find(|f| f.path == target).map(|f| f.content_hash)
+                            })
+                        };
+                        let ch_a = lookup_hash(ref_p);
+                        let ch_b = lookup_hash(&path);
+                        let buf_a = Arc::clone(buf_a);
+                        let buf_b = Arc::clone(buf_b);
+                        self.pair_diff.ensure_requested(
+                            ref_p,
+                            &path,
+                            ch_a,
+                            ch_b,
+                            &buf_a,
+                            &buf_b,
+                            &self.ctx,
+                            self.egui_ctx.clone(),
+                        );
+                    }
+                    (
+                        self.pair_diff.summary_for(ref_p, &path),
+                        self.pair_diff.is_pending(ref_p, &path),
+                    )
+                } else {
+                    (None, false)
+                };
                 let hud_actions = crate::gui::gpu_tools::render_gpu_tools_hud(
                     ui,
                     available_rect,
@@ -2065,6 +2100,8 @@ impl GuiApp {
                     &mut self.compare,
                     &mut self.forensics,
                     &mut self.shadow_enhance,
+                    pair_summary,
+                    pair_pending,
                     Some(path.as_path()),
                     lut_active,
                     lut_name,

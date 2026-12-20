@@ -103,11 +103,26 @@ impl Drop for SimilarFilterState {
     }
 }
 
+/// Minimum Hamming distance and matching canonical dihedral variant index (`0..=7`)
+/// between any of the anchor's 8 dihedral PDQ variants and a candidate file's PDQ hash.
+#[must_use]
+pub(super) fn min_dihedral_distance_with_variant(
+    anchor_hashes: &[[u8; 32]; 8],
+    candidate: &[u8; 32],
+) -> (u32, u8) {
+    anchor_hashes
+        .iter()
+        .enumerate()
+        .map(|(idx, h)| (h.hamming_distance(candidate), idx as u8))
+        .min_by_key(|&(dist, _)| dist)
+        .unwrap_or((256, 0))
+}
+
 /// Minimum Hamming distance between any of the anchor's 8 dihedral PDQ variants
 /// and a candidate file's PDQ hash.
 #[must_use]
 pub(super) fn min_dihedral_distance(anchor_hashes: &[[u8; 32]; 8], candidate: &[u8; 32]) -> u32 {
-    anchor_hashes.iter().map(|h| h.hamming_distance(candidate)).min().unwrap_or(256)
+    min_dihedral_distance_with_variant(anchor_hashes, candidate).0
 }
 
 /// Build the filtered similar-image list from `backup_files`.
