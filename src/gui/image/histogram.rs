@@ -316,6 +316,7 @@ fn compute_histogram_from_dynamic_image(
 fn compute_histogram_from_image(
     path: &Path,
     palette_config: crate::db::PaletteConfig,
+    pdf_config: crate::db::PdfConfig,
 ) -> Option<HistPalette> {
     let ext = path
         .extension()
@@ -326,7 +327,7 @@ fn compute_histogram_from_image(
     // Fast path for formats the `image` crate doesn't support natively
     if matches!(ext.as_str(), "heic" | "heif" | "jp2" | "j2k" | "jxl" | "pdf" | "tif" | "tiff") {
         if let Ok(bytes) = std::fs::read(path) {
-            match crate::scanner::load_image_fast(path, &bytes) {
+            match crate::scanner::load_image_fast_with_pdf(path, &bytes, pdf_config) {
                 Ok(dyn_img) => {
                     // Explicit return here exits the function early with our data
                     return Some(compute_histogram_from_dynamic_image(&dyn_img, palette_config));
@@ -482,6 +483,7 @@ fn compute_histogram_from_raw(
 /// does, so a config change needs a restart to take effect either way.
 pub(in crate::gui) fn spawn_histogram_pool(
     palette_config: crate::db::PaletteConfig,
+    pdf_config: crate::db::PdfConfig,
 ) -> (Sender<PathBuf>, Receiver<(PathBuf, Option<HistPalette>)>) {
     let (tx, rx) = unbounded::<PathBuf>();
     let (result_tx, result_rx) = unbounded();
@@ -492,12 +494,13 @@ pub(in crate::gui) fn spawn_histogram_pool(
         let rx_clone = rx.clone();
         let tx_clone = result_tx.clone();
         let pcfg = palette_config;
+        let pdf_cfg = pdf_config;
         thread::spawn(move || {
             while let Ok(path) = rx_clone.recv() {
                 let data = if is_raw_ext(&path) {
                     compute_histogram_from_raw(&path, pcfg)
                 } else {
-                    compute_histogram_from_image(&path, pcfg)
+                    compute_histogram_from_image(&path, pcfg, pdf_cfg)
                 };
 
                 if let Some(ref d) = data {

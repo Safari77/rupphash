@@ -404,6 +404,7 @@ fn view_and_flatten_scans_include_unreadable_file_and_retry_loads_after_chmod()
         [0u8; 32],
         crate::db::PaletteConfig::from_gui_config(&gui_cfg),
         crate::db::HdrConfig::from_gui_config(&gui_cfg),
+        crate::db::PdfConfig::default(),
         Arc::new(AtomicBool::new(false)),
         Arc::new(crate::gui::image::DeepColorCaps::default()),
     );

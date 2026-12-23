@@ -16,6 +16,9 @@ use zeroize::{Zeroize, Zeroizing};
 
 pub const CONFIG_FILE_NAME: &str = "phdupes.toml";
 pub const DEFAULT_DB_SIZE_MB: u32 = 2048;
+pub const DEFAULT_PDF_RENDER_DPI: f32 = 144.0;
+pub const MIN_PDF_RENDER_DPI: f32 = 18.0;
+pub const MAX_PDF_RENDER_DPI: f32 = 1200.0;
 
 /// Supported camera RAW file extensions (lowercase, without leading dot).
 pub const RAW_EXTS: &[&str] = &[
@@ -359,6 +362,42 @@ impl HdrConfig {
     #[must_use]
     pub fn from_gui_config(gui: &GuiConfig) -> Self {
         Self { sdr_peak_nits: gui.sdr_peak_nits.unwrap_or(203.0) }
+    }
+}
+
+/// PDF rasterization settings (`[pdf]`).
+#[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct PdfConfig {
+    /// Render resolution in DPI for general (vector/text) PDF pages (`18.0..=1200.0`, default: `144.0`, i.e. 2.0x scale).
+    #[schemars(range(min = 18.0, max = 1200.0))]
+    pub render_dpi: f32,
+    /// When true (default), PDF pages containing a single full-page raster image render at the embedded image's native pixel resolution instead of `render_dpi`.
+    pub native_image_resolution: bool,
+}
+
+impl Default for PdfConfig {
+    fn default() -> Self {
+        Self { render_dpi: DEFAULT_PDF_RENDER_DPI, native_image_resolution: true }
+    }
+}
+
+impl PdfConfig {
+    /// Effective render DPI clamped to `MIN_PDF_RENDER_DPI..=MAX_PDF_RENDER_DPI`, falling back to
+    /// `DEFAULT_PDF_RENDER_DPI` if non-finite.
+    #[must_use]
+    pub fn effective_dpi(self) -> f32 {
+        if self.render_dpi.is_finite() {
+            self.render_dpi.clamp(MIN_PDF_RENDER_DPI, MAX_PDF_RENDER_DPI)
+        } else {
+            DEFAULT_PDF_RENDER_DPI
+        }
+    }
+
+    /// Effective PDF point-to-pixel scale factor (`effective_dpi() / 72.0`).
+    #[must_use]
+    pub fn effective_scale(self) -> f64 {
+        f64::from(self.effective_dpi()) / 72.0
     }
 }
 
@@ -751,6 +790,9 @@ pub struct Config {
     /// Batch rename preferences and reusable category prefix presets (`[rename]`).
     #[serde(default)]
     rename: RenameConfig,
+    /// PDF rasterization settings (`[pdf]`).
+    #[serde(default)]
+    pdf: PdfConfig,
     /// Named reference GPS coordinates used for distance/bearing search queries (`[locations]`).
     #[serde(default)]
     locations: HashMap<String, LocationOption>,
@@ -809,6 +851,7 @@ pub struct LoadedConfig {
     pub grouping: GroupingConfig,
     pub gui: GuiConfig,
     pub rename: RenameConfig,
+    pub pdf: PdfConfig,
     pub locations: HashMap<String, Point<f64>>,
     pub map_providers: HashMap<String, String>,
     pub selected_provider: String,
@@ -954,6 +997,7 @@ pub fn load_or_init_config() -> Result<LoadedConfig, ConfigError> {
             grouping: GroupingConfig::default(),
             gui: GuiConfig::default(),
             rename: RenameConfig::default(),
+            pdf: PdfConfig::default(),
             locations: HashMap::new(),
             map_providers: default_map_providers(),
             selected_provider: Some("OpenStreetMap".to_string()),
@@ -985,6 +1029,7 @@ pub fn load_or_init_config() -> Result<LoadedConfig, ConfigError> {
         grouping: mem::take(&mut cfg.grouping),
         gui: mem::take(&mut cfg.gui),
         rename: mem::take(&mut cfg.rename),
+        pdf: cfg.pdf,
         locations,
         map_providers,
         selected_provider,
@@ -1122,6 +1167,7 @@ mod tests {
             grouping: GroupingConfig::default(),
             gui: GuiConfig::default(),
             rename: RenameConfig::default(),
+            pdf: PdfConfig::default(),
             locations: HashMap::new(),
             map_providers: default_map_providers(),
             selected_provider: Some("OpenStreetMap".to_string()),
@@ -1173,6 +1219,7 @@ extensions = ["png", "jpg"]
             grouping: GroupingConfig::default(),
             gui: GuiConfig::default(),
             rename: RenameConfig::default(),
+            pdf: PdfConfig::default(),
             locations: HashMap::new(),
             map_providers: default_map_providers(),
             selected_provider: Some("OpenStreetMap".to_string()),
@@ -1207,6 +1254,7 @@ extensions = ["png", "jpg"]
             grouping: GroupingConfig::default(),
             gui: GuiConfig::default(),
             rename: RenameConfig::default(),
+            pdf: PdfConfig::default(),
             locations: HashMap::new(),
             map_providers: default_map_providers(),
             selected_provider: Some("OpenStreetMap".to_string()),
@@ -1253,6 +1301,42 @@ extensions = ["png", "jpg"]
         assert!(cfg.map_providers.contains_key("OpenStreetMap"));
         assert!(cfg.saved_searches.contains_key("Golden Hour 4+"));
         assert!(!cfg.rename.prefixes.is_empty());
+        assert_eq!(cfg.pdf, PdfConfig::default());
+        Ok(())
+    }
+
+    #[test]
+    fn pdf_config_defaults_clamping_and_validation() -> Result<(), Box<dyn std::error::Error>> {
+        let minimal = format!("master_key = \"{}\"\n", "11".repeat(32));
+        let parsed = parse_and_validate_config_str(Path::new("phdupes.toml"), &minimal)?;
+        assert_eq!(parsed.pdf, PdfConfig::default());
+        assert!((parsed.pdf.effective_scale() - 2.0).abs() < 1e-6);
+
+        let custom = format!(
+            "master_key = \"{}\"\n[pdf]\nrender_dpi = 216.0\nnative_image_resolution = false\n",
+            "22".repeat(32)
+        );
+        let parsed = parse_and_validate_config_str(Path::new("phdupes.toml"), &custom)?;
+        assert_eq!(parsed.pdf.render_dpi, 216.0);
+        assert!(!parsed.pdf.native_image_resolution);
+        assert!((parsed.pdf.effective_scale() - 3.0).abs() < 1e-6);
+
+        // Out-of-range and non-finite values clamp safely.
+        assert_eq!(
+            PdfConfig { render_dpi: 1.0, native_image_resolution: true }.effective_dpi(),
+            MIN_PDF_RENDER_DPI
+        );
+        assert_eq!(
+            PdfConfig { render_dpi: 5000.0, native_image_resolution: true }.effective_dpi(),
+            MAX_PDF_RENDER_DPI
+        );
+        assert_eq!(
+            PdfConfig { render_dpi: f32::NAN, native_image_resolution: true }.effective_dpi(),
+            DEFAULT_PDF_RENDER_DPI
+        );
+
+        let bad = format!("master_key = \"{}\"\n[pdf]\nbogus = 123\n", "33".repeat(32));
+        assert!(parse_and_validate_config_str(Path::new("phdupes.toml"), &bad).is_err());
         Ok(())
     }
 
@@ -1302,6 +1386,7 @@ extensions = ["png", "jpg"]
             grouping: GroupingConfig::default(),
             gui: GuiConfig::default(),
             rename: RenameConfig::default(),
+            pdf: PdfConfig::default(),
             locations: HashMap::new(),
             map_providers: default_map_providers(),
             selected_provider: Some("OpenStreetMap".to_string()),

@@ -40,6 +40,7 @@ mod fileops;
 mod gui;
 mod hdr;
 mod keybindings;
+mod pdf_render;
 mod raw_exif;
 mod scanner;
 mod search_index;
@@ -382,6 +383,10 @@ struct Cli {
     #[arg(long)]
     stack_raw: bool,
 
+    /// Render DPI for general (vector/text) PDF pages (18.0-1200.0, overrides `[pdf].render_dpi` in phdupes.toml)
+    #[arg(long, value_name = "DPI")]
+    pdf_dpi: Option<f32>,
+
     /// Show all supported EXIF tag names for use in [gui] exif_tags configuration and exit
     #[arg(long)]
     show_exif_tags: bool,
@@ -458,6 +463,17 @@ impl Cli {
             && (!secs.is_finite() || secs <= 0.0)
         {
             return Err("Slideshow interval must be positive".to_string());
+        }
+
+        if let Some(dpi) = self.pdf_dpi
+            && (!dpi.is_finite()
+                || !(configs::MIN_PDF_RENDER_DPI..=configs::MAX_PDF_RENDER_DPI).contains(&dpi))
+        {
+            return Err(format!(
+                "PDF render DPI must be between {} and {}. Got {dpi}.",
+                configs::MIN_PDF_RENDER_DPI,
+                configs::MAX_PDF_RENDER_DPI
+            ));
         }
 
         Ok(())
@@ -1119,6 +1135,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             args.use_trash,
             args.raw_thumbnails,
             args.view_flatten,
+            args.pdf_dpi,
         )?
         .with_move_target(args.move_marked.clone())
         .with_slideshow_interval(args.slideshow)
@@ -1134,7 +1151,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // View mode with TUI (--view / --view-flatten / --shuffle with --use-tui)
     if is_view_mode {
-        let ctx = AppContext::with_algorithm(hash_algorithm)?;
+        let mut ctx = AppContext::with_algorithm(hash_algorithm)?;
+        if let Some(dpi) = args.pdf_dpi {
+            ctx.pdf_config.render_dpi = dpi;
+        }
         let (final_groups, final_infos) = if args.view_flatten {
             let (batch_tx, batch_rx) = crossbeam_channel::unbounded::<Vec<FileMetadata>>();
             let _ = scanner::spawn_background_flatten_scan(
@@ -1176,7 +1196,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     // Duplicate detection modes require AppContext with selected algorithm
-    let ctx = AppContext::with_algorithm(hash_algorithm)?;
+    let mut ctx = AppContext::with_algorithm(hash_algorithm)?;
+    if let Some(dpi) = args.pdf_dpi {
+        ctx.pdf_config.render_dpi = dpi;
+    }
 
     let dup_sort_order = if let Some(ref cli_sort) = args.sort {
         cli_sort.to_ascii_lowercase()
@@ -1445,5 +1468,21 @@ blake3: cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc  pdqhas
         let inf_slideshow =
             Cli::try_parse_from(["phdupes", "--slideshow", "inf", "."]).expect("should parse");
         assert!(inf_slideshow.validate().is_err());
+
+        let pdf_dpi_ok =
+            Cli::try_parse_from(["phdupes", "--pdf-dpi", "200", "."]).expect("should parse");
+        assert!(pdf_dpi_ok.validate().is_ok());
+
+        let pdf_dpi_low =
+            Cli::try_parse_from(["phdupes", "--pdf-dpi", "5", "."]).expect("should parse");
+        assert!(pdf_dpi_low.validate().is_err());
+
+        let pdf_dpi_high =
+            Cli::try_parse_from(["phdupes", "--pdf-dpi", "2000", "."]).expect("should parse");
+        assert!(pdf_dpi_high.validate().is_err());
+
+        let pdf_dpi_nan =
+            Cli::try_parse_from(["phdupes", "--pdf-dpi", "NaN", "."]).expect("should parse");
+        assert!(pdf_dpi_nan.validate().is_err());
     }
 }

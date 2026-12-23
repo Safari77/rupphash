@@ -25,7 +25,8 @@ use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize, Zeroizing};
 
 pub use crate::configs::{
-    ConfigError, GroupingConfig, GuiConfig, HdrConfig, PaletteConfig, PaletteSort, RenameConfig,
+    ConfigError, GroupingConfig, GuiConfig, HdrConfig, PaletteConfig, PaletteSort, PdfConfig,
+    RenameConfig,
 };
 use crate::{
     configs::{
@@ -477,6 +478,7 @@ pub struct AppContext {
     pub grouping_config: GroupingConfig,
     pub gui_config: GuiConfig,
     pub rename_config: RenameConfig,
+    pub pdf_config: PdfConfig,
     pub locations: HashMap<String, Point<f64>>,
     pub map_providers: HashMap<String, String>,
     pub selected_provider: String,
@@ -810,6 +812,7 @@ impl AppContext {
             grouping_config: loaded.grouping,
             gui_config: loaded.gui,
             rename_config: loaded.rename,
+            pdf_config: loaded.pdf,
             locations: loaded.locations,
             map_providers: loaded.map_providers,
             selected_provider: loaded.selected_provider,
@@ -841,6 +844,7 @@ impl AppContext {
             grouping_config: GroupingConfig::default(),
             gui_config: GuiConfig::default(),
             rename_config: RenameConfig::default(),
+            pdf_config: PdfConfig::default(),
             locations: HashMap::new(),
             map_providers: HashMap::new(),
             selected_provider: String::new(),

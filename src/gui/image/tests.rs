@@ -82,6 +82,7 @@ fn loader_pool_reports_permission_denied_then_loads_after_chmod()
         [0u8; 32],
         crate::db::PaletteConfig::from_gui_config(&gui_cfg),
         crate::db::HdrConfig::from_gui_config(&gui_cfg),
+        crate::db::PdfConfig::default(),
         Arc::new(AtomicBool::new(false)),
         Arc::new(DeepColorCaps::default()),
     );
@@ -126,7 +127,8 @@ fn load_preview_thumbnail_downscales_and_preserves_aspect() -> Result<(), Box<dy
     let img = image::RgbImage::from_pixel(400, 200, image::Rgb([40, 120, 200]));
     img.save(&img_path)?;
 
-    let thumb = load_preview_thumbnail(&img_path, 100).map_err(std::io::Error::other)?;
+    let thumb = load_preview_thumbnail(&img_path, 100, crate::db::PdfConfig::default())
+        .map_err(std::io::Error::other)?;
     assert_eq!(thumb.resolution(), [100, 50]);
     Ok(())
 }

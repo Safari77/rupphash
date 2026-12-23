@@ -129,6 +129,7 @@ fn apply_exif_orientation(img: image::DynamicImage, orientation: u8) -> image::D
 pub(in crate::gui) fn load_preview_thumbnail(
     path: &Path,
     max_side: u32,
+    pdf_config: crate::db::PdfConfig,
 ) -> Result<egui::ColorImage, String> {
     let bytes = std::fs::read(path).map_err(|e| format!("Failed to read file: {e}"))?;
     let max_side = max_side.max(32);
@@ -154,7 +155,7 @@ pub(in crate::gui) fn load_preview_thumbnail(
         if let Some(pair) = embedded {
             pair
         } else {
-            let decoded = crate::scanner::load_image_fast(path, &bytes)?;
+            let decoded = crate::scanner::load_image_fast_with_pdf(path, &bytes, pdf_config)?;
             let orient = if crate::scanner::orientation_baked_into_pixels(path) {
                 1
             } else {
@@ -163,7 +164,7 @@ pub(in crate::gui) fn load_preview_thumbnail(
             (decoded, orient)
         }
     } else {
-        let decoded = crate::scanner::load_image_fast(path, &bytes)?;
+        let decoded = crate::scanner::load_image_fast_with_pdf(path, &bytes, pdf_config)?;
         let orient = if crate::scanner::orientation_baked_into_pixels(path) {
             1
         } else {

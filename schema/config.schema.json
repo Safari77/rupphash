@@ -104,6 +104,18 @@
       "type": "string",
       "pattern": "^(0[xX])?[0-9a-fA-F]{64}$"
     },
+    "pdf": {
+      "description": "PDF rasterization settings (`[pdf]`).",
+      "allOf": [
+        {
+          "$ref": "#/definitions/PdfConfig"
+        }
+      ],
+      "default": {
+        "native_image_resolution": true,
+        "render_dpi": 144.0
+      }
+    },
     "rename": {
       "description": "Batch rename preferences and reusable category prefix presets (`[rename]`).",
       "allOf": [
@@ -458,6 +470,26 @@
           "minItems": 2
         }
       ]
+    },
+    "PdfConfig": {
+      "description": "PDF rasterization settings (`[pdf]`).",
+      "type": "object",
+      "properties": {
+        "native_image_resolution": {
+          "description": "When true (default), PDF pages containing a single full-page raster image render at the embedded image's native pixel resolution instead of `render_dpi`.",
+          "type": "boolean",
+          "default": true
+        },
+        "render_dpi": {
+          "description": "Render resolution in DPI for general (vector/text) PDF pages (`18.0..=1200.0`, default: `144.0`, i.e. 2.0x scale).",
+          "type": "number",
+          "format": "float",
+          "default": 144.0,
+          "maximum": 1200.0,
+          "minimum": 18.0
+        }
+      },
+      "additionalProperties": false
     },
     "RenameConfig": {
       "description": "Batch rename preferences (`[rename]`).",

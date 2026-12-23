@@ -24,7 +24,7 @@ use zune_jpeg::JpegDecoder as ZuneDecoder;
 pub use crate::configs::RAW_EXTS;
 use crate::{
     FileMetadata, GroupInfo, GroupStatus,
-    configs::GroupSortOrder,
+    configs::{GroupSortOrder, PdfConfig},
     db::{
         AppContext, CachedCoefficients, DbUpdate, EnrichmentResult, HashValue, compute_meta_key,
         create_feature_update, create_pdq_hash_update,
@@ -611,6 +611,14 @@ pub fn decode_heic(bytes: &[u8]) -> Result<DynamicImage, String> {
 }
 
 pub fn load_image_fast(path: &Path, bytes: &[u8]) -> Result<image::DynamicImage, String> {
+    load_image_fast_with_pdf(path, bytes, PdfConfig::default())
+}
+
+pub fn load_image_fast_with_pdf(
+    path: &Path,
+    bytes: &[u8],
+    pdf_config: PdfConfig,
+) -> Result<image::DynamicImage, String> {
     let ext = path.extension().and_then(|e| e.to_str()).unwrap_or_default();
 
     img_debug!("[load_image_fast] ext={} bytes={}", ext, bytes.len());
@@ -728,54 +736,11 @@ pub fn load_image_fast(path: &Path, bytes: &[u8]) -> Result<image::DynamicImage,
         });
     } else if ext.eq_ignore_ascii_case("pdf") {
         img_debug!("[pdf] attempting hayro decode");
-
-        let pdf_data = std::sync::Arc::new(bytes.to_vec());
-        let pdf = hayro::hayro_syntax::Pdf::new(pdf_data).map_err(|e| {
-            img_debug!("[pdf] parse failed: {:?}", e);
-            format!("PDF parse failed: {:?}", e)
-        })?;
-
-        let pages = pdf.pages();
-        if let Some(first_page) = pages.first() {
-            let (page_w, page_h) = first_page.render_dimensions();
-            let est_w = (page_w as f64 * 2.0).ceil().max(0.0) as u64;
-            let est_h = (page_h as f64 * 2.0).ceil().max(0.0) as u64;
-            if est_w.saturating_mul(est_h).saturating_mul(4) > mem_limit {
-                return Err(format!("PDF page dimensions {}x{} exceed memory limit", est_w, est_h));
-            }
-
-            let interpreter_settings = hayro::hayro_interpret::InterpreterSettings::default();
-            let cache = hayro::RenderCache::new();
-
-            let render_settings = hayro::RenderSettings::default();
-            let pixmap_settings = hayro::PixmapSettings {
-                x_scale: 2.0,
-                y_scale: 2.0,
-                bg_color: hayro::vello_cpu::color::palette::css::WHITE,
-            };
-
-            // Render the page to a pixmap
-            let pixmap = hayro::render(
-                first_page,
-                &cache,
-                &interpreter_settings,
-                &render_settings,
-                &pixmap_settings,
-            );
-
-            let width = pixmap.width() as u32;
-            let height = pixmap.height() as u32;
-            let pixel_slice = pixmap.data();
-            let raw_bytes: Vec<u8> = bytemuck::cast_slice(pixel_slice).to_vec();
-
-            if let Some(rgba_image) = image::RgbaImage::from_raw(width, height, raw_bytes) {
-                img_debug!("[pdf] decode successful");
-                return Ok(image::DynamicImage::ImageRgba8(rgba_image));
-            }
-        }
-
-        img_debug!("[pdf] document has no pages or render failed");
-        return Err("PDF document has no pages or render failed".to_string());
+        return crate::pdf_render::render_pdf_first_page(bytes, pdf_config, mem_limit).inspect_err(
+            |e| {
+                img_debug!("[pdf] decode failed: {}", e);
+            },
+        );
     } else if ext.eq_ignore_ascii_case("tif") || ext.eq_ignore_ascii_case("tiff") {
         use std::io::Cursor;
 
@@ -983,7 +948,7 @@ pub fn get_supported_exif_tags() -> Vec<(&'static str, &'static str)> {
     ]
 }
 
-fn get_resolution(path: &Path, bytes: Option<&[u8]>) -> Option<(u32, u32)> {
+fn get_resolution(path: &Path, bytes: Option<&[u8]>, pdf_config: PdfConfig) -> Option<(u32, u32)> {
     // 1. Handle RAW images
     if is_raw_ext(path) {
         let data_cow;
@@ -1032,6 +997,19 @@ fn get_resolution(path: &Path, bytes: Option<&[u8]>) -> Option<(u32, u32)> {
                 use image::ImageDecoder;
                 return Some(decoder.dimensions());
             }
+        }
+
+        // 2.6 Handle PDF page dimensions without full rasterization
+        if ext.eq_ignore_ascii_case("pdf") {
+            let data_cow;
+            let data_slice = match bytes {
+                Some(b) => b,
+                None => {
+                    data_cow = fs::read(path).ok()?;
+                    &data_cow
+                },
+            };
+            return crate::pdf_render::pdf_first_page_resolution(data_slice, pdf_config);
         }
     }
 
@@ -1334,7 +1312,8 @@ pub fn scan_and_group(
                                 load_image_fast(Path::new("raw_thumb.jpg"), &thumb.data).ok();
                         }
                     } else {
-                        img_for_hashing = load_image_fast(path, b).ok();
+                        img_for_hashing =
+                            load_image_fast_with_pdf(path, b, ctx_ref.pdf_config).ok();
                     }
 
                     if let Some(img) = &img_for_hashing {
@@ -1411,7 +1390,7 @@ pub fn scan_and_group(
                             new_coeffs = Some((ck, cached_coeffs));
                         }
                     } else if resolution.is_none() && !is_raw {
-                        resolution = get_resolution(path, Some(b));
+                        resolution = get_resolution(path, Some(b), ctx_ref.pdf_config);
                     }
                 }
 
@@ -2923,7 +2902,7 @@ pub struct PdqHashResult {
 }
 
 /// Decode an image for PDQ hashing, matching `scan_and_group`'s RAW thumbnail strategy.
-fn decode_image_for_pdq(path: &Path, bytes: &[u8]) -> Option<DynamicImage> {
+fn decode_image_for_pdq(path: &Path, bytes: &[u8], pdf_config: PdfConfig) -> Option<DynamicImage> {
     if is_raw_ext(path) {
         if let Ok(mut raw) = rsraw::RawImage::open(bytes)
             && let Ok(thumbs) = raw.extract_thumbs()
@@ -2936,7 +2915,7 @@ fn decode_image_for_pdq(path: &Path, bytes: &[u8]) -> Option<DynamicImage> {
         }
         None
     } else {
-        load_image_fast(path, bytes).ok()
+        load_image_fast_with_pdf(path, bytes, pdf_config).ok()
     }
 }
 
@@ -2998,7 +2977,7 @@ pub fn compute_pdq_for_file(
     };
 
     let content_hash = *blake3::keyed_hash(&ctx.content_key, &bytes).as_bytes();
-    let Some(img) = decode_image_for_pdq(path, &bytes) else {
+    let Some(img) = decode_image_for_pdq(path, &bytes, ctx.pdf_config) else {
         return PdqHashResult {
             unique_file_id,
             pdqhash: None,

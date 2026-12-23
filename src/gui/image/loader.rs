@@ -81,6 +81,7 @@ pub(in crate::gui) fn spawn_image_loader_pool(
     content_key: [u8; 32],
     palette_config: crate::db::PaletteConfig,
     hdr_config: crate::db::HdrConfig,
+    pdf_config: crate::db::PdfConfig,
     histogram_enabled: Arc<AtomicBool>,
     deep_caps: Arc<DeepColorCaps>,
 ) -> (Sender<ImageLoadRequest>, Receiver<ImageLoadResponse>) {
@@ -97,6 +98,7 @@ pub(in crate::gui) fn spawn_image_loader_pool(
 
         let pcfg = palette_config;
         let hcfg = hdr_config;
+        let pdf_cfg = pdf_config;
         thread::spawn(move || {
             while let Ok((path, g_idx, f_idx)) = rx_clone.recv() {
                 // Load & Process (Resize + Orientation)
@@ -175,6 +177,7 @@ pub(in crate::gui) fn spawn_image_loader_pool(
                     use_thumbnails,
                     &content_key,
                     hcfg,
+                    pdf_cfg,
                     &caps,
                     prefetched,
                 ) {
@@ -258,6 +261,7 @@ fn load_and_process_image_with_hash(
     use_thumbnails: bool,
     content_key: &[u8; 32],
     hdr_config: crate::db::HdrConfig,
+    pdf_config: crate::db::PdfConfig,
     caps: &DeepColorCaps,
     prefetched: Option<Vec<u8>>,
 ) -> Result<ProcessedImageWithHash, ImageLoadFailure> {
@@ -291,9 +295,15 @@ fn load_and_process_image_with_hash(
         });
 
     // Process the image using existing logic
-    let (img, dims, orientation) =
-        load_and_process_image_from_bytes(path, &bytes, use_thumbnails, hdr_config, caps)
-            .map_err(ImageLoadFailure::from_decode_error)?;
+    let (img, dims, orientation) = load_and_process_image_from_bytes(
+        path,
+        &bytes,
+        use_thumbnails,
+        hdr_config,
+        pdf_config,
+        caps,
+    )
+    .map_err(ImageLoadFailure::from_decode_error)?;
 
     Ok((img, dims, orientation, content_hash, exif_timestamp))
 }
@@ -517,6 +527,7 @@ fn load_and_process_image_from_bytes(
     bytes: &[u8],
     use_thumbnails: bool,
     hdr_config: crate::db::HdrConfig,
+    pdf_config: crate::db::PdfConfig,
     caps: &DeepColorCaps,
 ) -> Result<(DecodedImage, (u32, u32), u8), String> {
     if is_raw_ext(path) {
@@ -638,7 +649,7 @@ fn load_and_process_image_from_bytes(
     ) {
         eprintln!("[DEBUG-GUI] attempting scanner decode for {:?}", path);
 
-        match crate::scanner::load_image_fast(path, bytes) {
+        match crate::scanner::load_image_fast_with_pdf(path, bytes, pdf_config) {
             Ok(dyn_img) => {
                 eprintln!("[DEBUG-GUI] scanner decode SUCCESS for {:?}", path);
                 if matches!(ext.as_str(), "heic" | "heif")

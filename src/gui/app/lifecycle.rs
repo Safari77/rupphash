@@ -70,6 +70,7 @@ impl GuiApp {
 
         let palette_config = crate::db::PaletteConfig::from_gui_config(&ctx.gui_config);
         let hdr_config = crate::db::HdrConfig::from_gui_config(&ctx.gui_config);
+        let pdf_config = ctx.pdf_config;
         let histogram_enabled = Arc::new(AtomicBool::new(false));
 
         // Populated in run() once the swapchain format and device features are known.
@@ -79,11 +80,12 @@ impl GuiApp {
             ctx.content_key,
             palette_config,
             hdr_config,
+            pdf_config,
             Arc::clone(&histogram_enabled),
             Arc::clone(&deep_caps),
         );
         let (histogram_request_tx, histogram_result_rx) =
-            crate::gui::image::spawn_histogram_pool(palette_config);
+            crate::gui::image::spawn_histogram_pool(palette_config, pdf_config);
 
         // panel_width is saved in logical points (after font_scale applied)
         let panel_width = ctx.gui_config.panel_width.unwrap_or(450.0);
@@ -215,14 +217,26 @@ impl GuiApp {
             pair_diff: crate::gui::pair_diff::PairDiffState::new(),
             forensics: crate::gui::forensics::ForensicsState::new(),
             shadow_enhance: crate::gui::shadow_enhance::ShadowEnhanceState::new(),
-            batch_rename: crate::gui::batch_rename::BatchRenameState::with_saved_prefixes(
-                initial_rename_prefixes,
-            ),
+            batch_rename: {
+                let mut br = crate::gui::batch_rename::BatchRenameState::with_saved_prefixes(
+                    initial_rename_prefixes,
+                );
+                br.pdf_config = pdf_config;
+                br
+            },
             alt_tag_mode: crate::gui::alt_modes::AltTagMode::default(),
             move_buckets: crate::gui::alt_modes::MoveBucketsState::new(initial_move_dirs),
             ratings_cache,
-            thumb_grid: crate::gui::thumb_grid::ThumbGridState::default(),
-            sharpness: crate::gui::sharpness::SharpnessState::default(),
+            thumb_grid: {
+                let mut tg = crate::gui::thumb_grid::ThumbGridState::default();
+                tg.pdf_config = pdf_config;
+                tg
+            },
+            sharpness: {
+                let mut sh = crate::gui::sharpness::SharpnessState::default();
+                sh.pdf_config = pdf_config;
+                sh
+            },
             last_move_undo: None,
             last_undo_kind: super::LastUndoKind::None,
             command_palette: crate::gui::palette::CommandPaletteState::default(),
@@ -268,6 +282,7 @@ impl GuiApp {
         use_trash: bool,
         use_raw_thumbnails: bool,
         view_flatten: bool,
+        pdf_dpi_override: Option<f32>,
     ) -> anyhow::Result<Self> {
         let mut state = AppState::new(
             Vec::new(),
@@ -312,7 +327,10 @@ impl GuiApp {
             calc_pixel_hash: false,
         };
 
-        let ctx = crate::db::AppContext::new()?;
+        let mut ctx = crate::db::AppContext::new()?;
+        if let Some(dpi) = pdf_dpi_override {
+            ctx.pdf_config.render_dpi = dpi;
+        }
         let mut app = Self::from_parts(ctx, state, scan_config, use_raw_thumbnails);
 
         // Start database writer for view mode

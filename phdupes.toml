@@ -160,6 +160,18 @@ exif_tags = [
 # `{camera}` tokens; cannot contain path separators. Default: []
 prefixes = ["{date}_portrait", "landscape", "macro"]
 
+# PDF rasterization settings (`[pdf]`).
+[pdf]
+# Render resolution in DPI for general (vector/text) PDF pages.
+# PDF points are 72 DPI, so 144.0 corresponds to 2.0x scaling.
+# Range: 18.0..=1200.0 | Default: 144.0 | CLI override: --pdf-dpi <DPI>
+render_dpi = 144.0
+
+# When true, PDF pages containing a single full-page raster image render at
+# the embedded image's native pixel resolution instead of `render_dpi`.
+# Default: true
+native_image_resolution = true
+
 # Named reference GPS coordinates used for distance and bearing search queries
 # (e.g. `near:home:10km`). Supports both `{ lat = ..., lon = ... }` and
 # `[lon, lat]` (note longitude-first order in the array form).
