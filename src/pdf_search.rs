@@ -10,7 +10,11 @@ use hayro::{
     hayro_syntax::{Pdf, page::Page},
     kurbo::{Affine, BezPath, Point, Rect, Shape},
 };
-use regex::RegexBuilder;
+use regex::{Regex, RegexBuilder};
+
+/// Document-wide match count display threshold (`5000+`). Stepping still visits every match
+/// across all pages without truncation.
+pub const SEARCH_COUNT_CAP: usize = 5_000;
 
 /// Normalized `[0..1, 0..1]` rectangle in rendered page UV space (top-left origin, after
 /// `/CropBox` and `/Rotate`, matching `ImagePlacement` texture coordinates).
@@ -77,16 +81,23 @@ pub struct WordBox {
     pub invisible_draw: bool,
 }
 
-/// A single search match within a PDF document.
+/// A materialized match on a single PDF page (no snippet strings allocated until active).
 #[derive(Debug, Clone)]
-pub struct PdfSearchMatch {
-    pub page_idx: usize,
+pub struct PageMatch {
+    pub byte_start: usize,
+    pub byte_end: usize,
     pub rects: Vec<NormRect>,
-    pub matched_text: String,
-    pub snippet_before: String,
-    pub snippet_after: String,
     /// True when every glyph in the match was drawn invisibly (e.g. `3 Tr` OCR or alpha == 0).
     pub invisible_draw: bool,
+}
+
+/// Document-wide match count summary capped at [`SEARCH_COUNT_CAP`].
+#[derive(Debug, Clone, Default)]
+pub struct SearchCountSummary {
+    /// Exact match count for pages counted before hitting the cap; `None` for pages beyond it.
+    pub per_page: Vec<Option<usize>>,
+    pub total: usize,
+    pub capped: bool,
 }
 
 struct TextExtractDevice {
@@ -397,77 +408,206 @@ pub fn extract_page_words(page: &PageText) -> Vec<WordBox> {
     words
 }
 
-/// Search extracted pages for `query` under `options`.
-///
-/// Returns `Ok(vec![])` for empty queries, or `Err(message)` if `options.regex` is true and
-/// the pattern is invalid.
-pub fn search_pages(
-    pages: &[Option<PageText>],
-    query: &str,
-    options: PdfSearchOptions,
-) -> Result<Vec<PdfSearchMatch>, String> {
+/// Returns true for 1-character or pure-wildcard/anchor regex patterns (such as `.`, `.*`,
+/// `.+`, `^`, `$`) that should wait for an explicit `Enter` rather than auto-running after typing.
+#[must_use]
+pub fn is_broad_auto_regex(query: &str) -> bool {
     if query.is_empty() {
-        return Ok(Vec::new());
+        return false;
     }
+    if query.chars().count() <= 1 {
+        return true;
+    }
+    let stripped = query.trim_start_matches('^').trim_end_matches('$');
+    matches!(stripped, "" | "." | ".*" | ".+" | ".?" | ".*?" | ".+?")
+}
 
+/// Compile a reusable [`Regex`] for `query` under `options`.
+pub fn compile_search_regex(query: &str, options: PdfSearchOptions) -> Result<Regex, String> {
     let pattern = if options.regex { query.to_string() } else { regex::escape(query) };
-    let re = RegexBuilder::new(&pattern)
+    RegexBuilder::new(&pattern)
         .case_insensitive(!options.case_sensitive)
         .size_limit(2 * 1024 * 1024)
         .build()
-        .map_err(|e| format!("Invalid regex: {e}"))?;
+        .map_err(|e| format!("Invalid regex: {e}"))
+}
 
-    let mut matches = Vec::new();
+fn span_is_all_invisible(page: &PageText, start: usize, end: usize) -> bool {
+    let first_span = page.spans.partition_point(|s| s.byte_end <= start);
+    let mut any_span = false;
+    for span in page.spans.get(first_span..).unwrap_or(&[]) {
+        if span.byte_start >= end {
+            break;
+        }
+        any_span = true;
+        if !span.invisible {
+            return false;
+        }
+    }
+    any_span
+}
 
-    for (page_idx, maybe_page) in pages.iter().enumerate() {
-        let Some(page) = maybe_page else {
+/// Compute the surrounding context snippet `(before, matched, after)` for a single active match.
+#[must_use]
+pub fn match_snippet(
+    page: &PageText,
+    byte_start: usize,
+    byte_end: usize,
+) -> (String, String, String) {
+    build_snippet(&page.text, byte_start, byte_end)
+}
+
+/// Materialize all matches on a single page (with merged highlight rectangles), respecting
+/// `skip_hidden` for both invisible draws and low-contrast rendered pixels when `page_pixels`
+/// is available.
+#[must_use]
+pub fn find_matches_on_page(
+    page: &PageText,
+    re: &Regex,
+    skip_hidden: bool,
+    page_pixels: Option<&eframe::egui::ColorImage>,
+) -> Vec<PageMatch> {
+    if page.text.is_empty() {
+        return Vec::new();
+    }
+
+    let mut out = Vec::new();
+    for m in re.find_iter(&page.text) {
+        if m.start() == m.end() {
             continue;
-        };
-        if page.text.is_empty() {
+        }
+        let first_span = page.spans.partition_point(|s| s.byte_end <= m.start());
+        let mut raw_rects = Vec::new();
+        let mut any_span = false;
+        let mut all_invisible = true;
+
+        for span in page.spans.get(first_span..).unwrap_or(&[]) {
+            if span.byte_start >= m.end() {
+                break;
+            }
+            any_span = true;
+            if !span.invisible {
+                all_invisible = false;
+            }
+            raw_rects.push(span.rect);
+        }
+
+        let invisible_draw = any_span && all_invisible;
+        if skip_hidden && invisible_draw {
             continue;
         }
 
+        let rects = merge_line_rects(&raw_rects);
+        if skip_hidden && page_pixels.is_some_and(|img| is_match_low_contrast(img, &rects)) {
+            continue;
+        }
+
+        out.push(PageMatch { byte_start: m.start(), byte_end: m.end(), rects, invisible_draw });
+    }
+    out
+}
+
+/// Fast byte-level match counter across all extracted pages, stopping once `total > cap` so
+/// broad patterns like `.` or `.*` never stall the UI.
+#[must_use]
+pub fn count_matches_capped(
+    pages: &[Option<PageText>],
+    re: &Regex,
+    skip_hidden: bool,
+    cap: usize,
+) -> SearchCountSummary {
+    let mut per_page = vec![None; pages.len()];
+    let mut total = 0usize;
+    let mut capped = false;
+
+    for (page_idx, maybe_page) in pages.iter().enumerate() {
+        let Some(page) = maybe_page else {
+            if let Some(slot) = per_page.get_mut(page_idx) {
+                *slot = Some(0);
+            }
+            continue;
+        };
+        if page.text.is_empty() {
+            if let Some(slot) = per_page.get_mut(page_idx) {
+                *slot = Some(0);
+            }
+            continue;
+        }
+
+        let mut page_count = 0usize;
         for m in re.find_iter(&page.text) {
             if m.start() == m.end() {
                 continue;
             }
-            let first_span = page.spans.partition_point(|s| s.byte_end <= m.start());
-            let mut raw_rects = Vec::new();
-            let mut any_span = false;
-            let mut all_invisible = true;
-
-            for span in page.spans.get(first_span..).unwrap_or(&[]) {
-                if span.byte_start >= m.end() {
-                    break;
-                }
-                any_span = true;
-                if !span.invisible {
-                    all_invisible = false;
-                }
-                raw_rects.push(span.rect);
-            }
-
-            let invisible_draw = any_span && all_invisible;
-            if options.skip_hidden && invisible_draw {
+            if skip_hidden && span_is_all_invisible(page, m.start(), m.end()) {
                 continue;
             }
+            page_count = page_count.saturating_add(1);
+            total = total.saturating_add(1);
+            if total > cap {
+                capped = true;
+                total = cap;
+                break;
+            }
+        }
 
-            let rects = merge_line_rects(&raw_rects);
-            let (snippet_before, matched_text, snippet_after) =
-                build_snippet(&page.text, m.start(), m.end());
-
-            matches.push(PdfSearchMatch {
-                page_idx,
-                rects,
-                matched_text,
-                snippet_before,
-                snippet_after,
-                invisible_draw,
-            });
+        if capped {
+            break;
+        }
+        if let Some(slot) = per_page.get_mut(page_idx) {
+            *slot = Some(page_count);
         }
     }
 
-    Ok(matches)
+    SearchCountSummary { per_page, total, capped }
+}
+
+/// Returns true if `page` has at least one match under `re` and `skip_hidden`.
+#[must_use]
+pub fn page_has_match(page: &PageText, re: &Regex, skip_hidden: bool) -> bool {
+    if page.text.is_empty() {
+        return false;
+    }
+    for m in re.find_iter(&page.text) {
+        if m.start() == m.end() {
+            continue;
+        }
+        if skip_hidden && span_is_all_invisible(page, m.start(), m.end()) {
+            continue;
+        }
+        return true;
+    }
+    false
+}
+
+/// Find the next (or previous) page index that contains at least one match, wrapping around the
+/// document with no match-count limit.
+#[must_use]
+pub fn find_next_matching_page(
+    pages: &[Option<PageText>],
+    re: &Regex,
+    skip_hidden: bool,
+    start_page: usize,
+    forward: bool,
+) -> Option<usize> {
+    let n = pages.len();
+    if n == 0 {
+        return None;
+    }
+    let start = start_page % n;
+    for step in 0..n {
+        let idx = if forward {
+            (start.saturating_add(step)) % n
+        } else {
+            (start.saturating_add(n).saturating_sub(step)) % n
+        };
+        if let Some(Some(page)) = pages.get(idx)
+            && page_has_match(page, re, skip_hidden)
+        {
+            return Some(idx);
+        }
+    }
+    None
 }
 
 /// Inspect rendered RGBA pixels inside `rects` to detect zero-contrast / invisible matches
@@ -608,50 +748,86 @@ mod tests {
         assert!(pages[0].as_ref().unwrap().text.contains("Hello World"));
         assert!(pages[1].as_ref().unwrap().text.contains("Hidden OCR Secret"));
 
-        // Case-insensitive search finds both invisible OCR and visible matches.
-        let all = search_pages(&pages, "secret", PdfSearchOptions::default()).unwrap();
-        assert_eq!(all.len(), 2);
-        assert_eq!(all[0].page_idx, 1);
-        assert!(all[0].invisible_draw);
-        assert!(!all[0].rects.is_empty());
-        assert!(!all[1].invisible_draw);
+        // Case-insensitive search finds both invisible OCR and visible matches on page 2.
+        let re_secret = compile_search_regex("secret", PdfSearchOptions::default()).unwrap();
+        let all_p1 = find_matches_on_page(pages[1].as_ref().unwrap(), &re_secret, false, None);
+        assert_eq!(all_p1.len(), 2);
+        assert!(all_p1[0].invisible_draw);
+        assert!(!all_p1[0].rects.is_empty());
+        assert!(!all_p1[1].invisible_draw);
 
         // skip_hidden filters out the 3 Tr invisible OCR match.
-        let visible_only = search_pages(
-            &pages,
-            "secret",
-            PdfSearchOptions { skip_hidden: true, ..PdfSearchOptions::default() },
-        )
-        .unwrap();
-        assert_eq!(visible_only.len(), 1);
-        assert!(!visible_only[0].invisible_draw);
+        let visible_p1 = find_matches_on_page(pages[1].as_ref().unwrap(), &re_secret, true, None);
+        assert_eq!(visible_p1.len(), 1);
+        assert!(!visible_p1[0].invisible_draw);
 
         // Case-sensitive and regex modes work; invalid regex returns Err.
-        let cs_none = search_pages(
-            &pages,
+        let re_cs = compile_search_regex(
             "hello",
             PdfSearchOptions { case_sensitive: true, ..PdfSearchOptions::default() },
         )
         .unwrap();
-        assert!(cs_none.is_empty());
+        assert_eq!(count_matches_capped(&pages, &re_cs, false, SEARCH_COUNT_CAP).total, 0);
 
-        let regex_hits = search_pages(
-            &pages,
+        let re_rx = compile_search_regex(
             r"H\w+\s+World",
             PdfSearchOptions { regex: true, ..PdfSearchOptions::default() },
         )
         .unwrap();
-        assert_eq!(regex_hits.len(), 1);
-        assert_eq!(regex_hits[0].page_idx, 0);
+        let summary = count_matches_capped(&pages, &re_rx, false, SEARCH_COUNT_CAP);
+        assert_eq!(summary.total, 1);
+        assert!(!summary.capped);
+        assert_eq!(find_next_matching_page(&pages, &re_rx, false, 0, true), Some(0));
 
         assert!(
-            search_pages(
-                &pages,
+            compile_search_regex(
                 "[unclosed",
                 PdfSearchOptions { regex: true, ..PdfSearchOptions::default() },
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn broad_auto_regex_detection_and_capped_count_with_unbounded_page_lookup() {
+        assert!(is_broad_auto_regex("."));
+        assert!(is_broad_auto_regex("a"));
+        assert!(is_broad_auto_regex(".*"));
+        assert!(is_broad_auto_regex(".+"));
+        assert!(is_broad_auto_regex("^.*$"));
+        assert!(is_broad_auto_regex("^$"));
+        assert!(!is_broad_auto_regex(""));
+        assert!(!is_broad_auto_regex("ab"));
+        assert!(!is_broad_auto_regex("a.*b"));
+        assert!(!is_broad_auto_regex(r"\d+"));
+
+        let pdf_bytes = build_text_pdf(&[
+            "BT /F1 12 Tf 10 80 Td (aaaaaaaaaa) Tj ET",
+            "BT /F1 12 Tf 10 80 Td (bbbbbbbbbb) Tj ET",
+            "BT /F1 12 Tf 10 80 Td (cccccccccc) Tj ET",
+        ]);
+        let doc = crate::pdf_render::parse_pdf(pdf_bytes).unwrap();
+        let pages = vec![
+            extract_page_text_from_doc(&doc, 0),
+            extract_page_text_from_doc(&doc, 1),
+            extract_page_text_from_doc(&doc, 2),
+        ];
+
+        let re_dot = compile_search_regex(
+            ".",
+            PdfSearchOptions { regex: true, ..PdfSearchOptions::default() },
+        )
+        .unwrap();
+        // With cap=12, total stops at 12 (capped=true), leaving page 2 uncounted (`None`).
+        let summary = count_matches_capped(&pages, &re_dot, false, 12);
+        assert!(summary.capped);
+        assert_eq!(summary.total, 12);
+        assert_eq!(summary.per_page[0], Some(10));
+        assert_eq!(summary.per_page[2], None);
+
+        // Yet find_next_matching_page still finds page 2 seamlessly (unlimited stepping).
+        assert_eq!(find_next_matching_page(&pages, &re_dot, false, 2, true), Some(2));
+        assert_eq!(find_next_matching_page(&pages, &re_dot, false, 2, false), Some(2));
     }
 
     #[test]
