@@ -10,7 +10,6 @@ use std::{
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use eframe::egui;
 use fast_image_resize::{PixelType, Resizer, images::Image as FastImage};
-use regex::Regex;
 use sysinfo::{MemoryRefreshKind, RefreshKind, System};
 
 use crate::{
@@ -20,10 +19,9 @@ use crate::{
         image::{GpuImage, ImagePlacement, ImageSource, MAX_TEXTURE_SIDE, upload_gpu_image_8bit},
     },
     pdf_search::{
-        PageMatch, PageText, PdfSearchOptions, SEARCH_COUNT_CAP, SearchCountSummary, WordBox,
-        compile_search_regex, count_matches_capped, extract_page_text_from_doc, extract_page_words,
-        find_matches_on_page, find_next_matching_page, is_broad_auto_regex, is_match_low_contrast,
-        match_snippet, page_has_match,
+        ActivePdfSearchCache, CachedQueryMatches, PageText, PdfSearchOptions, SEARCH_COUNT_CAP,
+        WordBox, compile_search_regex, extract_page_text_from_doc, extract_page_words,
+        is_broad_auto_regex, is_match_low_contrast, match_snippet,
     },
 };
 
@@ -232,6 +230,74 @@ impl TextRevealStyle {
     }
 }
 
+fn page_color_image_from_ram<'a>(
+    ram_pages: &'a HashMap<PageKey, RamCachedPage>,
+    path: &Path,
+    page_idx: usize,
+    page0_pixels: Option<&'a DecodedPixelBuffer>,
+) -> Option<&'a egui::ColorImage> {
+    if page_idx == 0 {
+        page0_pixels.and_then(|b| match b {
+            DecodedPixelBuffer::Srgb8(img) => Some(img),
+            DecodedPixelBuffer::Deep { .. } => None,
+        })
+    } else {
+        ram_pages.get(&(path.to_path_buf(), page_idx)).and_then(|ram| match ram.pixels.as_ref() {
+            DecodedPixelBuffer::Srgb8(img) => Some(img),
+            DecodedPixelBuffer::Deep { .. } => None,
+        })
+    }
+}
+
+struct PagePixelSource<'a> {
+    ram_pages: &'a HashMap<PageKey, RamCachedPage>,
+    path: &'a Path,
+    page0_pixels: Option<&'a DecodedPixelBuffer>,
+}
+
+impl<'a> PagePixelSource<'a> {
+    fn get(&self, page_idx: usize) -> Option<&'a egui::ColorImage> {
+        page_color_image_from_ram(self.ram_pages, self.path, page_idx, self.page0_pixels)
+    }
+}
+
+fn find_matching_page_in_cache(
+    entry: &mut CachedQueryMatches,
+    pages: &[Option<PageText>],
+    pixels: &PagePixelSource<'_>,
+    start_page: usize,
+    forward: bool,
+    skip_hidden: bool,
+) -> Option<(usize, usize)> {
+    let total_pages = pages.len();
+    if total_pages == 0 {
+        return None;
+    }
+
+    let mut probe = start_page % total_pages;
+    let mut first_seen: Option<usize> = None;
+    for _ in 0..total_pages {
+        let cand_page = entry.next_matching_page(pages, skip_hidden, probe, forward)?;
+        if first_seen == Some(cand_page) {
+            return None;
+        }
+        first_seen.get_or_insert(cand_page);
+
+        let color_img = pixels.get(cand_page);
+        let len = entry.page_matches(pages, cand_page, skip_hidden, color_img).len();
+        if len > 0 {
+            return Some((cand_page, len));
+        }
+
+        probe = if forward {
+            (cand_page + 1) % total_pages
+        } else {
+            (cand_page + total_pages - 1) % total_pages
+        };
+    }
+    None
+}
+
 struct CachedRevealWords {
     path: PathBuf,
     page_idx: usize,
@@ -275,10 +341,10 @@ pub(super) struct PdfBrowserState {
     search_focus_requested: bool,
     search_query: String,
     search_options: PdfSearchOptions,
-    compiled_regex: Option<Regex>,
-    search_count: SearchCountSummary,
-    current_page_matches: Vec<PageMatch>,
-    current_page_matches_key: Option<(PathBuf, usize, bool)>,
+    /// Trigram index + CSR match cache scoped strictly to the currently active PDF.
+    active_search_cache: Option<ActivePdfSearchCache>,
+    active_query_key: Option<(String, PdfSearchOptions)>,
+    active_broad_allowed: bool,
     search_error: Option<String>,
     active_match: Option<(usize, usize)>,
     active_match_is_hidden: bool,
@@ -344,10 +410,9 @@ impl PdfBrowserState {
             search_focus_requested: false,
             search_query: String::new(),
             search_options: PdfSearchOptions::default(),
-            compiled_regex: None,
-            search_count: SearchCountSummary::default(),
-            current_page_matches: Vec::new(),
-            current_page_matches_key: None,
+            active_search_cache: None,
+            active_query_key: None,
+            active_broad_allowed: false,
             search_error: None,
             active_match: None,
             active_match_is_hidden: false,
@@ -614,6 +679,7 @@ impl PdfBrowserState {
         self.search_debounce_deadline = None;
         self.search_awaiting_enter = false;
         self.search_dirty = false;
+        self.active_search_cache = None;
         self.clear_search_results();
         self.cached_reveal_words = None;
 
@@ -773,118 +839,41 @@ impl PdfBrowserState {
     }
 
     fn clear_search_results(&mut self) {
-        self.compiled_regex = None;
-        self.search_count = SearchCountSummary::default();
-        self.current_page_matches.clear();
-        self.current_page_matches_key = None;
+        self.active_query_key = None;
+        self.active_broad_allowed = false;
         self.active_match = None;
         self.active_match_is_hidden = false;
         self.pending_pan_target = None;
     }
 
-    fn page_color_image<'a>(
-        &'a self,
-        path: &Path,
-        page_idx: usize,
-        page0_pixels: Option<&'a DecodedPixelBuffer>,
-    ) -> Option<&'a egui::ColorImage> {
-        if page_idx == 0 {
-            page0_pixels.and_then(|b| match b {
-                DecodedPixelBuffer::Srgb8(img) => Some(img),
-                DecodedPixelBuffer::Deep { .. } => None,
-            })
-        } else {
-            self.ram_pages.get(&(path.to_path_buf(), page_idx)).and_then(|ram| {
-                match ram.pixels.as_ref() {
-                    DecodedPixelBuffer::Srgb8(img) => Some(img),
-                    DecodedPixelBuffer::Deep { .. } => None,
-                }
-            })
-        }
+    fn active_cached_query(&self) -> Option<&CachedQueryMatches> {
+        let key = self.active_query_key.as_ref()?;
+        self.active_search_cache.as_ref()?.get(key)
     }
 
-    fn ensure_current_page_matches(
+    fn ensure_current_page_geometry(
         &mut self,
         path: &Path,
         page0_pixels: Option<&DecodedPixelBuffer>,
     ) {
-        let Some(ref re) = self.compiled_regex else {
-            self.current_page_matches.clear();
-            self.current_page_matches_key = None;
+        let Some(ref key) = self.active_query_key else {
             return;
         };
-        let cur_page = self.current_page;
-        let color_img = self.page_color_image(path, cur_page, page0_pixels);
-        let had_pixels = color_img.is_some();
-        let cache_valid = self
-            .current_page_matches_key
-            .as_ref()
-            .is_some_and(|(p, idx, px)| p == path && *idx == cur_page && *px == had_pixels);
-        if cache_valid {
+        let Some(ref mut cache) = self.active_search_cache else {
+            return;
+        };
+        if cache.path() != path {
             return;
         }
-
-        let matches = self
-            .text_cache
-            .get(path)
-            .and_then(|doc| doc.pages.get(cur_page))
-            .and_then(Option::as_ref)
-            .map(|page_text| {
-                find_matches_on_page(page_text, re, self.search_options.skip_hidden, color_img)
-            })
-            .unwrap_or_default();
-
-        self.current_page_matches = matches;
-        self.current_page_matches_key = Some((path.to_path_buf(), cur_page, had_pixels));
-    }
-
-    fn find_matching_page_with_pixels(
-        &self,
-        path: &Path,
-        start_page: usize,
-        forward: bool,
-        page0_pixels: Option<&DecodedPixelBuffer>,
-    ) -> Option<(usize, Vec<PageMatch>, bool)> {
-        let re = self.compiled_regex.as_ref()?;
-        let doc = self.text_cache.get(path)?;
-        let total_pages = doc.pages.len();
-        if total_pages == 0 {
-            return None;
-        }
-
-        let mut probe = start_page % total_pages;
-        let mut first_seen: Option<usize> = None;
-        for _ in 0..total_pages {
-            let cand_page = find_next_matching_page(
-                &doc.pages,
-                re,
-                self.search_options.skip_hidden,
-                probe,
-                forward,
-            )?;
-            if first_seen == Some(cand_page) {
-                return None;
-            }
-            first_seen.get_or_insert(cand_page);
-
-            let color_img = self.page_color_image(path, cand_page, page0_pixels);
-            let matches = doc
-                .pages
-                .get(cand_page)
-                .and_then(Option::as_ref)
-                .map(|pt| find_matches_on_page(pt, re, self.search_options.skip_hidden, color_img))
-                .unwrap_or_default();
-            if !matches.is_empty() {
-                return Some((cand_page, matches, color_img.is_some()));
-            }
-
-            probe = if forward {
-                (cand_page + 1) % total_pages
-            } else {
-                (cand_page + total_pages - 1) % total_pages
-            };
-        }
-        None
+        let Some(doc) = self.text_cache.get(path) else {
+            return;
+        };
+        let Some(entry) = cache.get_mut(key) else {
+            return;
+        };
+        let color_img =
+            page_color_image_from_ram(&self.ram_pages, path, self.current_page, page0_pixels);
+        let _ = entry.page_matches(&doc.pages, self.current_page, key.1.skip_hidden, color_img);
     }
 
     fn schedule_pan_for_active_match(&mut self) {
@@ -894,8 +883,11 @@ impl PdfBrowserState {
         if page_idx != self.current_page {
             return;
         }
-        if let Some(first_rect) =
-            self.current_page_matches.get(match_idx).and_then(|m| m.rects.first())
+        if let Some(first_rect) = self
+            .active_cached_query()
+            .and_then(|entry| entry.cached_page_matches(page_idx))
+            .and_then(|matches| matches.get(match_idx))
+            .and_then(|m| m.rects.first())
         {
             self.pending_pan_target = Some((page_idx, first_rect.center()));
         }
@@ -984,9 +976,36 @@ impl PdfBrowserState {
 
         self.search_awaiting_enter = false;
         self.search_dirty = false;
+        self.active_broad_allowed = allow_broad_regex;
 
-        let re = match compile_search_regex(&self.search_query, self.search_options) {
-            Ok(re) => re,
+        let Some(doc) = self.text_cache.get(&path) else {
+            match compile_search_regex(&self.search_query, self.search_options) {
+                Ok(_) => self.search_error = None,
+                Err(err) => self.search_error = Some(err),
+            }
+            self.active_query_key = None;
+            self.active_match = None;
+            self.active_match_is_hidden = false;
+            return;
+        };
+
+        let cache =
+            self.active_search_cache.get_or_insert_with(|| ActivePdfSearchCache::new(path.clone()));
+        if cache.path() != path.as_path() {
+            *cache = ActivePdfSearchCache::new(path.clone());
+        }
+
+        let skip_hidden = self.search_options.skip_hidden;
+        let cur_page = self.current_page;
+        let query_key = (self.search_query.clone(), self.search_options);
+
+        let entry = match cache.query_or_compute(
+            &doc.pages,
+            &self.search_query,
+            self.search_options,
+            count_cap,
+        ) {
+            Ok(entry) => entry,
             Err(err) => {
                 self.search_error = Some(err);
                 self.clear_search_results();
@@ -995,24 +1014,14 @@ impl PdfBrowserState {
         };
 
         self.search_error = None;
-        self.compiled_regex = Some(re);
-        self.current_page_matches_key = None;
+        self.active_query_key = Some(query_key);
 
-        let Some(summary) = self.text_cache.get(&path).and_then(|doc| {
-            let re = self.compiled_regex.as_ref()?;
-            Some(count_matches_capped(&doc.pages, re, self.search_options.skip_hidden, count_cap))
-        }) else {
-            self.search_count = SearchCountSummary::default();
-            self.current_page_matches.clear();
-            self.active_match = None;
-            self.active_match_is_hidden = false;
-            return;
-        };
+        let cur_color_img =
+            page_color_image_from_ram(&self.ram_pages, &path, cur_page, page0_pixels);
+        let cur_page_len =
+            entry.page_matches(&doc.pages, cur_page, skip_hidden, cur_color_img).len();
 
-        self.search_count = summary;
-        self.ensure_current_page_matches(&path, page0_pixels);
-
-        if self.search_count.total == 0 {
+        if entry.total == 0 {
             self.active_match = None;
             self.active_match_is_hidden = false;
             self.pending_pan_target = None;
@@ -1021,38 +1030,26 @@ impl PdfBrowserState {
 
         let keep_existing = !jump_to_match
             && self.active_match.is_some_and(|(ap, ai)| {
-                if ap == self.current_page {
-                    ai < self.current_page_matches.len()
+                if ap == cur_page {
+                    ai < cur_page_len
                 } else {
-                    self.compiled_regex.as_ref().is_some_and(|re| {
-                        self.text_cache
-                            .get(&path)
-                            .and_then(|doc| doc.pages.get(ap))
-                            .and_then(Option::as_ref)
-                            .is_some_and(|pt| {
-                                page_has_match(pt, re, self.search_options.skip_hidden)
-                            })
-                    })
+                    entry.page_has_match_fast(&doc.pages, ap, skip_hidden)
                 }
             });
         if keep_existing {
             return;
         }
 
-        if let Some((target_page, matches, had_pixels)) =
-            self.find_matching_page_with_pixels(&path, self.current_page, true, page0_pixels)
-        {
+        let pixels = PagePixelSource { ram_pages: &self.ram_pages, path: &path, page0_pixels };
+        let found =
+            find_matching_page_in_cache(entry, &doc.pages, &pixels, cur_page, true, skip_hidden);
+        if let Some((target_page, _)) = found {
             self.active_match = Some((target_page, 0));
             if jump_to_match {
                 if target_page != self.current_page {
                     let _ = self.set_page(target_page);
                 }
-                self.current_page_matches = matches;
-                self.current_page_matches_key = Some((path, target_page, had_pixels));
                 self.schedule_pan_for_active_match();
-            } else if target_page == self.current_page {
-                self.current_page_matches = matches;
-                self.current_page_matches_key = Some((path, target_page, had_pixels));
             }
         } else {
             self.active_match = None;
@@ -1071,20 +1068,19 @@ impl PdfBrowserState {
         if self.search_debounce_deadline.is_some() {
             return Some(("…".to_string(), egui::Color32::GRAY));
         }
-        let total = self.search_count.total;
+        let Some(entry) = self.active_cached_query() else {
+            return Some(("0/0".to_string(), egui::Color32::from_rgb(255, 130, 110)));
+        };
+        let total = entry.total;
         if total == 0 {
             return Some(("0/0".to_string(), egui::Color32::from_rgb(255, 130, 110)));
         }
 
         let global_pos = self.active_match.and_then(|(active_page, active_idx)| {
-            let mut before = 0usize;
-            for p in 0..active_page {
-                before = before.saturating_add((*self.search_count.per_page.get(p)?)?);
-            }
-            Some(before.saturating_add(active_idx).saturating_add(1))
+            entry.global_index_1based(active_page, active_idx)
         });
 
-        let text = if !self.search_count.capped {
+        let text = if !entry.capped {
             match global_pos {
                 Some(pos) => format!("{pos}/{total}"),
                 None => format!("0/{total}"),
@@ -1129,77 +1125,96 @@ impl PdfBrowserState {
         let Some(path) = self.active_path.clone() else {
             return false;
         };
-        if self.compiled_regex.is_none() || self.search_count.total == 0 {
-            return false;
-        }
-        let Some(total_pages) = self.text_cache.get(&path).map(|doc| doc.pages.len()) else {
+        let Some(key) = self.active_query_key.clone() else {
             return false;
         };
-        if total_pages == 0 {
-            return false;
-        }
+        let skip_hidden = key.1.skip_hidden;
 
-        if let Some((active_page, active_idx)) = self.active_match
-            && active_page == self.current_page
-        {
-            self.ensure_current_page_matches(&path, page0_pixels);
-            let page_len = self.current_page_matches.len();
-            if forward && active_idx.saturating_add(1) < page_len {
-                self.active_match = Some((active_page, active_idx.saturating_add(1)));
-                self.schedule_pan_for_active_match();
-                return true;
-            }
-            if !forward && active_idx > 0 && page_len > 0 {
-                let prev_idx = active_idx.saturating_sub(1).min(page_len.saturating_sub(1));
-                self.active_match = Some((active_page, prev_idx));
-                self.schedule_pan_for_active_match();
-                return true;
-            }
-            if total_pages == 1 {
-                if page_len == 0 {
-                    return false;
-                }
-                let wrapped = if forward { 0 } else { page_len.saturating_sub(1) };
-                self.active_match = Some((0, wrapped));
-                self.schedule_pan_for_active_match();
-                return true;
-            }
-
-            let start_page = if forward {
-                (active_page + 1) % total_pages
-            } else {
-                (active_page + total_pages - 1) % total_pages
+        let next_selection: Option<(usize, usize)> = {
+            let Some(doc) = self.text_cache.get(&path) else {
+                return false;
             };
-            if let Some((next_page, matches, had_pixels)) =
-                self.find_matching_page_with_pixels(&path, start_page, forward, page0_pixels)
-            {
-                let idx = if forward { 0 } else { matches.len().saturating_sub(1) };
-                if next_page != self.current_page {
-                    let _ = self.set_page(next_page);
-                }
-                self.current_page_matches = matches;
-                self.current_page_matches_key = Some((path, next_page, had_pixels));
-                self.active_match = Some((next_page, idx));
-                self.schedule_pan_for_active_match();
-                return true;
+            let total_pages = doc.pages.len();
+            if total_pages == 0 {
+                return false;
             }
-            return false;
-        }
+            let Some(entry) = self.active_search_cache.as_mut().and_then(|c| c.get_mut(&key))
+            else {
+                return false;
+            };
+            if entry.total == 0 {
+                return false;
+            }
 
-        if let Some((target_page, matches, had_pixels)) =
-            self.find_matching_page_with_pixels(&path, self.current_page, forward, page0_pixels)
-        {
-            let idx = if forward { 0 } else { matches.len().saturating_sub(1) };
-            if target_page != self.current_page {
-                let _ = self.set_page(target_page);
+            if let Some((active_page, active_idx)) = self.active_match
+                && active_page == self.current_page
+            {
+                let color_img =
+                    page_color_image_from_ram(&self.ram_pages, &path, active_page, page0_pixels);
+                let page_len =
+                    entry.page_matches(&doc.pages, active_page, skip_hidden, color_img).len();
+                if forward && active_idx.saturating_add(1) < page_len {
+                    Some((active_page, active_idx.saturating_add(1)))
+                } else if !forward && active_idx > 0 && page_len > 0 {
+                    Some((
+                        active_page,
+                        active_idx.saturating_sub(1).min(page_len.saturating_sub(1)),
+                    ))
+                } else if total_pages == 1 {
+                    if page_len == 0 {
+                        None
+                    } else {
+                        let wrapped = if forward { 0 } else { page_len.saturating_sub(1) };
+                        Some((0, wrapped))
+                    }
+                } else {
+                    let start_page = if forward {
+                        (active_page + 1) % total_pages
+                    } else {
+                        (active_page + total_pages - 1) % total_pages
+                    };
+                    let pixels =
+                        PagePixelSource { ram_pages: &self.ram_pages, path: &path, page0_pixels };
+                    find_matching_page_in_cache(
+                        entry,
+                        &doc.pages,
+                        &pixels,
+                        start_page,
+                        forward,
+                        skip_hidden,
+                    )
+                    .map(|(next_page, len)| {
+                        let idx = if forward { 0 } else { len.saturating_sub(1) };
+                        (next_page, idx)
+                    })
+                }
+            } else {
+                let pixels =
+                    PagePixelSource { ram_pages: &self.ram_pages, path: &path, page0_pixels };
+                find_matching_page_in_cache(
+                    entry,
+                    &doc.pages,
+                    &pixels,
+                    self.current_page,
+                    forward,
+                    skip_hidden,
+                )
+                .map(|(target_page, len)| {
+                    let idx = if forward { 0 } else { len.saturating_sub(1) };
+                    (target_page, idx)
+                })
             }
-            self.current_page_matches = matches;
-            self.current_page_matches_key = Some((path, target_page, had_pixels));
-            self.active_match = Some((target_page, idx));
-            self.schedule_pan_for_active_match();
-            return true;
+        };
+
+        let Some((target_page, target_idx)) = next_selection else {
+            return false;
+        };
+        if target_page != self.current_page {
+            let _ = self.set_page(target_page);
         }
-        false
+        self.active_match = Some((target_page, target_idx));
+        self.schedule_pan_for_active_match();
+        true
     }
 
     /// If a match jump queued an auto-pan target and its page is currently ready on screen,
@@ -1282,9 +1297,11 @@ impl PdfBrowserState {
                     self.evict_ram();
                     self.evict_vram();
                     if is_active_doc {
+                        if let Some(ref mut cache) = self.active_search_cache {
+                            cache.invalidate_page_pixels(page_idx);
+                        }
                         if page_idx == self.current_page {
                             self.cached_reveal_words = None;
-                            self.current_page_matches_key = None;
                         }
                         need_repaint = true;
                     }
@@ -1324,7 +1341,6 @@ impl PdfBrowserState {
                     if self.active_path.as_deref() == Some(path.as_path()) {
                         if page_idx == self.current_page {
                             self.cached_reveal_words = None;
-                            self.current_page_matches_key = None;
                         }
                         active_text_updated = true;
                         need_repaint = true;
@@ -1345,7 +1361,6 @@ impl PdfBrowserState {
                     self.evict_text_cache();
                     if self.active_path.as_deref() == Some(path.as_path()) {
                         self.cached_reveal_words = None;
-                        self.current_page_matches_key = None;
                         active_text_updated = true;
                         need_repaint = true;
                     }
@@ -1360,7 +1375,7 @@ impl PdfBrowserState {
             && self.search_debounce_deadline.is_none()
         {
             let had_match = self.active_match.is_some();
-            let allow_broad = self.compiled_regex.is_some();
+            let allow_broad = self.active_broad_allowed;
             self.execute_search(!had_match, allow_broad, None);
         }
 
@@ -1517,8 +1532,6 @@ impl PdfBrowserState {
         self.scroll_dir = if clamped > self.current_page { 1 } else { -1 };
         self.current_page = clamped;
         self.jump_input_active = false;
-        self.current_page_matches.clear();
-        self.current_page_matches_key = None;
         if let Some(path) = self.active_path.clone() {
             self.remember_page(path.clone(), clamped);
             let key = (path, clamped);
@@ -1760,20 +1773,23 @@ impl PdfBrowserState {
         }
 
         let _ = self.tick_search_debounce(Instant::now(), page0_pixels);
-        if self.compiled_regex.is_none() {
-            self.active_match_is_hidden = false;
-            return;
-        }
-
-        self.ensure_current_page_matches(path, page0_pixels);
-        if self.current_page_matches.is_empty() {
-            self.active_match_is_hidden = false;
-            return;
-        }
+        self.ensure_current_page_geometry(path, page0_pixels);
 
         let cur_page = self.current_page;
+        let Some(matches) =
+            self.active_cached_query().and_then(|entry| entry.cached_page_matches(cur_page))
+        else {
+            self.active_match_is_hidden = false;
+            return;
+        };
+        if matches.is_empty() {
+            self.active_match_is_hidden = false;
+            return;
+        }
+
         let painter = ui.painter().with_clip_rect(available_rect);
-        let active_color_img = self.page_color_image(path, cur_page, page0_pixels);
+        let active_color_img =
+            page_color_image_from_ram(&self.ram_pages, path, cur_page, page0_pixels);
         let page_text = self
             .text_cache
             .get(path)
@@ -1783,7 +1799,7 @@ impl PdfBrowserState {
         let mut active_callout: Option<(egui::Rect, String)> = None;
         let mut active_is_hidden = false;
 
-        for (match_idx, m) in self.current_page_matches.iter().enumerate() {
+        for (match_idx, m) in matches.iter().enumerate() {
             let is_active = self.active_match == Some((cur_page, match_idx));
             let (fill, stroke) = if is_active {
                 (
@@ -1875,7 +1891,7 @@ impl PdfBrowserState {
             if let Some(remaining) = self.tick_search_debounce(Instant::now(), page0_pixels) {
                 ui.ctx().request_repaint_after(remaining);
             }
-            self.ensure_current_page_matches(&path, page0_pixels);
+            self.ensure_current_page_geometry(&path, page0_pixels);
         }
         let is_multi = self.page_count.is_some_and(|n| n > 1);
 
@@ -1912,7 +1928,10 @@ impl PdfBrowserState {
                 if active_page != self.current_page {
                     return None;
                 }
-                let m = self.current_page_matches.get(active_idx)?;
+                let m = self
+                    .active_cached_query()
+                    .and_then(|entry| entry.cached_page_matches(active_page))
+                    .and_then(|matches| matches.get(active_idx))?;
                 let page_text = self
                     .text_cache
                     .get(&path)
@@ -1925,7 +1944,7 @@ impl PdfBrowserState {
             None
         };
         let search_counter = self.format_search_counter();
-        let has_matches = self.search_count.total > 0;
+        let has_matches = self.active_cached_query().is_some_and(|e| e.total > 0);
 
         let resp = egui::Area::new(egui::Id::unique("pdf_page_browser_bar"))
             .pivot(egui::Align2::CENTER_BOTTOM)
@@ -2339,6 +2358,7 @@ impl PdfBrowserState {
             self.search_debounce_deadline = None;
             self.search_awaiting_enter = false;
             self.search_dirty = false;
+            self.active_search_cache = None;
             self.clear_search_results();
             self.cached_reveal_words = None;
             if let Some(ref tx) = self.cmd_tx {
@@ -2392,7 +2412,9 @@ impl PdfBrowserState {
 
         if self.active_path.as_deref() == Some(old_path) {
             self.active_path = Some(new_buf.clone());
-            self.current_page_matches_key = None;
+            if let Some(ref mut cache) = self.active_search_cache {
+                cache.rename_path(new_buf.clone());
+            }
             self.cached_reveal_words = None;
             if let Some(ref tx) = self.cmd_tx {
                 let _ = tx.send(WorkerCommand::Invalidate { path: old_path.to_path_buf() });
@@ -2432,6 +2454,7 @@ impl PdfBrowserState {
         self.search_debounce_deadline = None;
         self.search_awaiting_enter = false;
         self.search_dirty = false;
+        self.active_search_cache = None;
         self.clear_search_results();
         self.reveal_mode = TextRevealMode::Off;
         self.reveal_style = TextRevealStyle::Pill;
@@ -3092,9 +3115,12 @@ mod tests {
 
         browser.search_query = "target".to_string();
         browser.execute_search(true, false, None);
-        assert_eq!(browser.search_count.total, 2);
-        assert!(!browser.search_count.capped);
-        assert_eq!(browser.current_page_matches.len(), 1);
+        assert_eq!(browser.active_cached_query().map(|e| e.total), Some(2));
+        assert_eq!(browser.active_cached_query().map(|e| e.capped), Some(false));
+        assert_eq!(
+            browser.active_cached_query().and_then(|e| e.cached_page_matches(0)).map(<[_]>::len),
+            Some(1)
+        );
         assert_eq!(browser.active_match, Some((0, 0)));
         assert_eq!(browser.current_page(), 0);
         assert!(browser.take_pending_pan_uv(&pdf_path).is_some());
@@ -3107,9 +3133,15 @@ mod tests {
         assert_eq!(browser.current_page(), 0);
         assert_eq!(browser.active_match, Some((0, 0)));
 
-        // Switching away and returning reuses cached text without re-extracting.
+        // Re-running the same query hits the current PDF's match cache without recomputing.
+        assert_eq!(browser.active_search_cache.as_ref().map(|c| c.compute_count), Some(1));
+        browser.execute_search(true, false, None);
+        assert_eq!(browser.active_search_cache.as_ref().map(|c| c.compute_count), Some(1));
+
+        // Switching away drops the current-PDF search match cache immediately, while text cache persists.
         let other = dir.path().join("other.png");
         browser.observe_current(Some(&other), Some(202), Some(egui_ctx.clone()));
+        assert!(browser.active_search_cache.is_none());
         browser.observe_current(Some(&pdf_path), Some(101), Some(egui_ctx.clone()));
         assert!(browser.open_search(Some(egui_ctx.clone())));
         thread::sleep(Duration::from_millis(40));
@@ -3153,12 +3185,12 @@ mod tests {
         let t0 = Instant::now();
         browser.search_query = "dd".to_string();
         browser.schedule_search_debounce(t0);
-        assert_eq!(browser.search_count.total, 0);
+        assert!(browser.active_cached_query().is_none());
         assert_eq!(browser.format_search_counter().map(|(s, _)| s), Some("…".to_string()));
         assert!(browser.tick_search_debounce(t0 + Duration::from_millis(100), None).is_some());
-        assert_eq!(browser.search_count.total, 0);
+        assert!(browser.active_cached_query().is_none());
         assert!(browser.tick_search_debounce(t0 + SEARCH_DEBOUNCE, None).is_none());
-        assert_eq!(browser.search_count.total, 1);
+        assert_eq!(browser.active_cached_query().map(|e| e.total), Some(1));
         assert_eq!(browser.current_page(), 1);
 
         // Broad regex "." after debounce prompts "Press Enter" instead of auto-scanning.
@@ -3167,7 +3199,7 @@ mod tests {
         browser.schedule_search_debounce(t0);
         assert!(browser.tick_search_debounce(t0 + SEARCH_DEBOUNCE, None).is_none());
         assert!(browser.search_awaiting_enter);
-        assert_eq!(browser.search_count.total, 0);
+        assert!(browser.active_cached_query().is_none());
         assert_eq!(
             browser.format_search_counter().map(|(s, _)| s),
             Some("Press Enter".to_string())
@@ -3177,8 +3209,8 @@ mod tests {
         browser.set_page(0);
         browser.search_query = "[a-z]{2}".to_string();
         browser.execute_search_with_cap(true, true, None, 4);
-        assert!(browser.search_count.capped);
-        assert_eq!(browser.search_count.total, 4);
+        assert_eq!(browser.active_cached_query().map(|e| e.capped), Some(true));
+        assert_eq!(browser.active_cached_query().map(|e| e.total), Some(4));
         assert_eq!(browser.active_match, Some((0, 0)));
         assert_eq!(browser.format_search_counter().map(|(s, _)| s), Some("1/4+".to_string()));
 
