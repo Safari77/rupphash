@@ -2253,11 +2253,40 @@ impl GuiApp {
                     self.set_status(status, false);
                 }
 
-                // Multi-page PDF browser bar + mouse-wheel page turning on the image canvas.
-                if self.pdf_browser.is_multi_page() {
+                // Auto-pan to the active PDF search match when zoomed in, and draw match highlights
+                // + zero-contrast floating callouts on the PDF page.
+                if let Some(placement) = self.last_image_placement {
+                    if let Some((u, v)) = self.pdf_browser.take_pending_pan_uv(&path) {
+                        let q = placement.uv_to_quad(u, v);
+                        self.group_views.entry(current_group_idx).or_default().pan_center =
+                            egui::pos2(q.x.clamp(0.0, 1.0), q.y.clamp(0.0, 1.0));
+                        ctx.request_repaint();
+                    }
+                    if self.pdf_browser.search_open {
+                        let page0_buf = self.pixel_cache.get(&path).map(Arc::as_ref);
+                        self.pdf_browser.render_search_highlights(
+                            ui,
+                            available_rect,
+                            placement,
+                            &path,
+                            page0_buf,
+                        );
+                    }
+                }
+
+                // PDF page browser & search bar (multi-page PDFs, or single-page PDFs when search is open)
+                // + mouse-wheel page turning on the image canvas.
+                if self.pdf_browser.is_multi_page()
+                    || (self.pdf_browser.is_active_pdf() && self.pdf_browser.search_open)
+                {
                     let bottom_inset = if self.state.is_fullscreen { 32.0 } else { 12.0 };
-                    let pdf_bar_rect =
-                        self.pdf_browser.render_page_bar(ui, available_rect, bottom_inset);
+                    let page0_buf = self.pixel_cache.get(&path).map(Arc::as_ref);
+                    let pdf_bar_rect = self.pdf_browser.render_page_bar(
+                        ui,
+                        available_rect,
+                        bottom_inset,
+                        page0_buf,
+                    );
                     if let Some(bar_rect) = pdf_bar_rect {
                         self.last_hud_rect = Some(match self.last_hud_rect {
                             Some(existing) => existing.union(bar_rect),
@@ -2265,29 +2294,31 @@ impl GuiApp {
                         });
                     }
 
-                    let modal_open = self.state.is_any_dialog_open()
-                        || self.show_dir_picker
-                        || self.show_move_input
-                        || self.batch_rename.dialog_open
-                        || self.batch_rename.bulk_tag.open
-                        || self.move_buckets.dialog_open
-                        || self.command_palette.open
-                        || self.shortcuts_overlay.open
-                        || self.pdf_browser.jump_input_active;
+                    if self.pdf_browser.is_multi_page() {
+                        let modal_open = self.state.is_any_dialog_open()
+                            || self.show_dir_picker
+                            || self.show_move_input
+                            || self.batch_rename.dialog_open
+                            || self.batch_rename.bulk_tag.open
+                            || self.move_buckets.dialog_open
+                            || self.command_palette.open
+                            || self.shortcuts_overlay.open
+                            || self.pdf_browser.jump_input_active;
 
-                    if !modal_open {
-                        let pointer_pos = ctx.input(|i| i.pointer.hover_pos());
-                        let over_hist =
-                            pointer_pos.is_some_and(|p| hist_rect.is_some_and(|r| r.contains(p)));
-                        let over_gpu_hud = pointer_pos
-                            .is_some_and(|p| gpu_hud_rect.is_some_and(|r| r.contains(p)));
-                        let in_canvas = pointer_pos.is_some_and(|p| available_rect.contains(p))
-                            && !over_hist
-                            && !over_gpu_hud;
-                        if in_canvas {
-                            let events = ctx.input(|i| i.events.clone());
-                            if self.pdf_browser.handle_wheel_events(&events, Instant::now()) {
-                                ctx.request_repaint();
+                        if !modal_open {
+                            let pointer_pos = ctx.input(|i| i.pointer.hover_pos());
+                            let over_hist = pointer_pos
+                                .is_some_and(|p| hist_rect.is_some_and(|r| r.contains(p)));
+                            let over_gpu_hud = pointer_pos
+                                .is_some_and(|p| gpu_hud_rect.is_some_and(|r| r.contains(p)));
+                            let in_canvas = pointer_pos.is_some_and(|p| available_rect.contains(p))
+                                && !over_hist
+                                && !over_gpu_hud;
+                            if in_canvas {
+                                let events = ctx.input(|i| i.events.clone());
+                                if self.pdf_browser.handle_wheel_events(&events, Instant::now()) {
+                                    ctx.request_repaint();
+                                }
                             }
                         }
                     }

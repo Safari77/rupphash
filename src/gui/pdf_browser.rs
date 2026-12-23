@@ -16,7 +16,11 @@ use crate::{
     configs::PdfConfig,
     gui::{
         gpu_tools::DecodedPixelBuffer,
-        image::{GpuImage, ImageSource, MAX_TEXTURE_SIDE, upload_gpu_image_8bit},
+        image::{GpuImage, ImagePlacement, ImageSource, MAX_TEXTURE_SIDE, upload_gpu_image_8bit},
+    },
+    pdf_search::{
+        PageText, PdfSearchMatch, PdfSearchOptions, extract_page_text_from_doc,
+        is_match_low_contrast, search_pages,
     },
 };
 
@@ -29,6 +33,8 @@ const MIN_VRAM_TEXTURES: usize = 4;
 const MIN_AUTO_RAM_FLOOR_BYTES: usize = 64 * 1024 * 1024;
 /// Maximum number of parsed `Pdf` documents cached on the worker thread.
 const MAX_CACHED_DOCS: usize = 3;
+/// Maximum number of PDFs kept in the session RAM text-index LRU cache.
+const MAX_TEXT_CACHE_DOCS: usize = 16;
 /// Maximum number of PDFs remembered in the session page-position and page-count maps.
 const MAX_REMEMBERED_FILES: usize = 256;
 /// Touchpad smooth-scroll point threshold per page step.
@@ -82,6 +88,7 @@ enum WorkerCommand {
     RenderPage { path: PathBuf, page_idx: usize, priority: bool },
     Promote { path: PathBuf, page_idx: usize },
     PrunePrefetch { path: PathBuf, keep_pages: Vec<usize> },
+    ExtractText { path: PathBuf },
     Invalidate { path: PathBuf },
     Clear,
 }
@@ -90,6 +97,8 @@ enum WorkerResponse {
     Opened { path: PathBuf, page_count: usize },
     PageReady { path: PathBuf, page_idx: usize, image: egui::ColorImage, resolution: (u32, u32) },
     PageFailed { path: PathBuf, page_idx: usize, message: String },
+    TextPageExtracted { path: PathBuf, page_idx: usize, total_pages: usize, text: PageText },
+    TextIndexComplete { path: PathBuf, total_pages: usize },
 }
 
 struct RamCachedPage {
@@ -106,8 +115,15 @@ struct VramCachedPage {
     last_used: u64,
 }
 
-/// Manages multi-page PDF browsing in the GUI with a shared two-tier (CPU RAM + VRAM)
-/// true-LRU render cache, directional background prefetching, and a floating page bar.
+struct CachedTextDoc {
+    pages: Vec<Option<PageText>>,
+    extracted_count: usize,
+    complete: bool,
+    last_used: u64,
+}
+
+/// Manages multi-page PDF browsing and in-document text search in the GUI, backed by a
+/// shared two-tier (CPU RAM + VRAM) true-LRU render cache and a session text-index LRU cache.
 pub(super) struct PdfBrowserState {
     pub(super) pdf_config: PdfConfig,
     ram_budget_bytes: usize,
@@ -126,6 +142,8 @@ pub(super) struct PdfBrowserState {
     vram_pages: HashMap<PageKey, VramCachedPage>,
     failed_pages: HashMap<PageKey, String>,
     in_flight: HashSet<PageKey>,
+    text_cache: HashMap<PathBuf, CachedTextDoc>,
+    text_in_flight: HashSet<PathBuf>,
     cmd_tx: Option<Sender<WorkerCommand>>,
     res_rx: Option<Receiver<WorkerResponse>>,
     scroll_accum_pts: f32,
@@ -133,8 +151,21 @@ pub(super) struct PdfBrowserState {
     pub(super) jump_input_active: bool,
     jump_input_buf: String,
     jump_focus_requested: bool,
+    // --- In-document PDF text search ---
+    pub(super) search_open: bool,
+    pub(super) search_input_focused: bool,
+    search_focus_requested: bool,
+    search_query: String,
+    search_options: PdfSearchOptions,
+    search_matches: Vec<PdfSearchMatch>,
+    search_error: Option<String>,
+    active_match_idx: Option<usize>,
+    active_match_is_hidden: bool,
+    pending_pan_target: Option<(usize, (f32, f32))>,
     #[cfg(test)]
     render_responses_received: usize,
+    #[cfg(test)]
+    text_pages_extracted: usize,
 }
 
 impl PdfBrowserState {
@@ -169,6 +200,8 @@ impl PdfBrowserState {
             vram_pages: HashMap::new(),
             failed_pages: HashMap::new(),
             in_flight: HashSet::new(),
+            text_cache: HashMap::new(),
+            text_in_flight: HashSet::new(),
             cmd_tx: None,
             res_rx: None,
             scroll_accum_pts: 0.0,
@@ -176,8 +209,20 @@ impl PdfBrowserState {
             jump_input_active: false,
             jump_input_buf: String::new(),
             jump_focus_requested: false,
+            search_open: false,
+            search_input_focused: false,
+            search_focus_requested: false,
+            search_query: String::new(),
+            search_options: PdfSearchOptions::default(),
+            search_matches: Vec::new(),
+            search_error: None,
+            active_match_idx: None,
+            active_match_is_hidden: false,
+            pending_pan_target: None,
             #[cfg(test)]
             render_responses_received: 0,
+            #[cfg(test)]
+            text_pages_extracted: 0,
         }
     }
 
@@ -186,10 +231,22 @@ impl PdfBrowserState {
         self.access_tick
     }
 
+    /// True when any PDF (single-page or multi-page) is currently selected.
+    #[must_use]
+    pub(super) fn is_active_pdf(&self) -> bool {
+        self.active_path.is_some()
+    }
+
     /// True when the active file is a PDF with more than 1 page.
     #[must_use]
     pub(super) fn is_multi_page(&self) -> bool {
         self.active_path.is_some() && self.page_count.is_some_and(|n| n > 1)
+    }
+
+    /// True when an inline text input inside the PDF bar (page jump or search box) owns keyboard focus.
+    #[must_use]
+    pub(super) fn wants_text_input(&self) -> bool {
+        self.jump_input_active || self.search_input_focused
     }
 
     /// Current 0-based page index for the active PDF.
@@ -368,7 +425,7 @@ impl PdfBrowserState {
     }
 
     /// Sync active PDF state whenever the selected file changes, preserving rendered pages
-    /// in the shared two-tier LRU cache so switching away and back is instant.
+    /// and extracted text indices in the shared session LRU caches.
     pub(super) fn observe_current(&mut self, path: Option<&Path>, egui_ctx: Option<egui::Context>) {
         let target_pdf = path.filter(|p| is_pdf_path(p));
         if self.active_path.as_deref() == target_pdf {
@@ -390,6 +447,13 @@ impl PdfBrowserState {
         self.jump_input_active = false;
         self.jump_input_buf.clear();
         self.jump_focus_requested = false;
+        self.search_input_focused = false;
+        self.search_focus_requested = false;
+        self.search_matches.clear();
+        self.search_error = None;
+        self.active_match_idx = None;
+        self.active_match_is_hidden = false;
+        self.pending_pan_target = None;
 
         if let Some(pdf_path) = target_pdf {
             let owned = pdf_path.to_path_buf();
@@ -410,8 +474,16 @@ impl PdfBrowserState {
             } else if let Some(ref tx) = self.cmd_tx {
                 let _ = tx.send(WorkerCommand::Open { path: owned });
             }
+
+            // If search bar was kept open while switching between PDFs, lazily index & search the
+            // newly selected PDF too.
+            if self.search_open {
+                self.ensure_text_extraction();
+                self.recompute_search(false, None);
+            }
         } else {
             self.current_page = 0;
+            self.search_open = false;
         }
     }
 
@@ -433,7 +505,205 @@ impl PdfBrowserState {
         self.page_count_by_path.insert(path, count);
     }
 
-    /// Drain finished worker responses and store rendered pages into the two-tier LRU cache.
+    /// Open the in-document PDF search bar for the currently active PDF (single-page or multi-page)
+    /// and start lazy background text extraction if not yet cached.
+    pub(super) fn open_search(&mut self, egui_ctx: Option<egui::Context>) -> bool {
+        if self.active_path.is_none() {
+            return false;
+        }
+        self.search_open = true;
+        self.search_focus_requested = true;
+        self.jump_input_active = false;
+        self.ensure_worker(egui_ctx);
+        self.ensure_text_extraction();
+        self.recompute_search(false, None);
+        true
+    }
+
+    /// Close the in-document PDF search bar and clear canvas highlights.
+    pub(super) fn close_search(&mut self) {
+        self.search_open = false;
+        self.search_input_focused = false;
+        self.search_focus_requested = false;
+        self.pending_pan_target = None;
+    }
+
+    fn ensure_text_extraction(&mut self) {
+        let Some(path) = self.active_path.clone() else {
+            return;
+        };
+        if let Some(cached) = self.text_cache.get_mut(&path) {
+            let tick = self.access_tick.saturating_add(1);
+            self.access_tick = tick;
+            cached.last_used = tick;
+            if cached.complete {
+                return;
+            }
+        }
+        if self.text_in_flight.contains(&path) {
+            return;
+        }
+        if let Some(ref tx) = self.cmd_tx
+            && tx.send(WorkerCommand::ExtractText { path: path.clone() }).is_ok()
+        {
+            self.text_in_flight.insert(path);
+        }
+    }
+
+    fn evict_text_cache(&mut self) {
+        while self.text_cache.len() > MAX_TEXT_CACHE_DOCS {
+            let victim = self
+                .text_cache
+                .iter()
+                .filter(|(p, _)| self.active_path.as_deref() != Some(p.as_path()))
+                .min_by_key(|(_, doc)| doc.last_used)
+                .map(|(p, _)| p.clone());
+            let Some(victim_path) = victim else {
+                break;
+            };
+            self.text_cache.remove(&victim_path);
+        }
+    }
+
+    fn recompute_search(&mut self, jump_to_match: bool, page0_pixels: Option<&DecodedPixelBuffer>) {
+        let Some(ref path) = self.active_path else {
+            self.search_matches.clear();
+            self.search_error = None;
+            self.active_match_idx = None;
+            self.active_match_is_hidden = false;
+            return;
+        };
+
+        if self.search_query.is_empty() {
+            self.search_matches.clear();
+            self.search_error = None;
+            self.active_match_idx = None;
+            self.active_match_is_hidden = false;
+            self.pending_pan_target = None;
+            return;
+        }
+
+        let Some(doc) = self.text_cache.get(path) else {
+            self.search_matches.clear();
+            self.search_error = None;
+            self.active_match_idx = None;
+            self.active_match_is_hidden = false;
+            return;
+        };
+
+        match search_pages(&doc.pages, &self.search_query, self.search_options) {
+            Ok(mut found) => {
+                // When skip_hidden is active, also filter out matches on any rendered page whose
+                // pixels inside the match box have zero contrast (e.g. white-on-white text).
+                if self.search_options.skip_hidden {
+                    found.retain(|m| {
+                        let color_img = if m.page_idx == 0 {
+                            page0_pixels.and_then(|b| match b {
+                                DecodedPixelBuffer::Srgb8(img) => Some(img),
+                                DecodedPixelBuffer::Deep { .. } => None,
+                            })
+                        } else {
+                            self.ram_pages.get(&(path.clone(), m.page_idx)).and_then(
+                                |ram| match ram.pixels.as_ref() {
+                                    DecodedPixelBuffer::Srgb8(img) => Some(img),
+                                    DecodedPixelBuffer::Deep { .. } => None,
+                                },
+                            )
+                        };
+                        !color_img.is_some_and(|img| is_match_low_contrast(img, &m.rects))
+                    });
+                }
+
+                self.search_error = None;
+                self.search_matches = found;
+                if self.search_matches.is_empty() {
+                    self.active_match_idx = None;
+                    self.active_match_is_hidden = false;
+                } else {
+                    let next_idx = if jump_to_match || self.active_match_idx.is_none() {
+                        self.search_matches
+                            .iter()
+                            .position(|m| m.page_idx >= self.current_page)
+                            .unwrap_or(0)
+                    } else {
+                        self.active_match_idx
+                            .map(|i| i.min(self.search_matches.len().saturating_sub(1)))
+                            .unwrap_or(0)
+                    };
+                    self.active_match_idx = Some(next_idx);
+                    if jump_to_match {
+                        self.jump_to_active_match();
+                    }
+                }
+            },
+            Err(err) => {
+                self.search_error = Some(err);
+                self.search_matches.clear();
+                self.active_match_idx = None;
+                self.active_match_is_hidden = false;
+            },
+        }
+    }
+
+    fn jump_to_active_match(&mut self) {
+        let Some(idx) = self.active_match_idx else {
+            return;
+        };
+        let Some(m) = self.search_matches.get(idx).cloned() else {
+            return;
+        };
+        if m.page_idx != self.current_page {
+            let _ = self.set_page(m.page_idx);
+        }
+        if let Some(first_rect) = m.rects.first() {
+            self.pending_pan_target = Some((m.page_idx, first_rect.center()));
+        }
+    }
+
+    /// Step to the next (`forward == true`) or previous (`forward == false`) search match,
+    /// wrapping around document ends and scheduling auto-pan to the match.
+    pub(super) fn step_match(&mut self, forward: bool) -> bool {
+        let total = self.search_matches.len();
+        if total == 0 {
+            return false;
+        }
+        let next = match self.active_match_idx {
+            Some(i) if forward => i.saturating_add(1) % total,
+            Some(0) => total.saturating_sub(1),
+            Some(i) => i.saturating_sub(1),
+            None if forward => self
+                .search_matches
+                .iter()
+                .position(|m| m.page_idx >= self.current_page)
+                .unwrap_or(0),
+            None => self
+                .search_matches
+                .iter()
+                .rposition(|m| m.page_idx <= self.current_page)
+                .unwrap_or(total.saturating_sub(1)),
+        };
+        self.active_match_idx = Some(next);
+        self.jump_to_active_match();
+        true
+    }
+
+    /// If a match jump queued an auto-pan target and its page is currently ready on screen,
+    /// returns the target `(u, v)` center in normalized texture coordinates once.
+    pub(super) fn take_pending_pan_uv(&mut self, path: &Path) -> Option<(f32, f32)> {
+        let (target_page, uv) = self.pending_pan_target?;
+        if self.active_path.as_deref() != Some(path) || self.current_page != target_page {
+            return None;
+        }
+        let ready =
+            target_page == 0 || self.ram_pages.contains_key(&(path.to_path_buf(), target_page));
+        if !ready {
+            return None;
+        }
+        self.pending_pan_target = None;
+        Some(uv)
+    }
+
+    /// Drain finished worker responses and store rendered pages & extracted text into caches.
     pub(super) fn poll_results(&mut self, ctx: &egui::Context) {
         let mut received = Vec::new();
         if let Some(ref rx) = self.res_rx {
@@ -443,6 +713,7 @@ impl PdfBrowserState {
         }
 
         let mut need_repaint = false;
+        let mut active_text_updated = false;
         for resp in received {
             match resp {
                 WorkerResponse::Opened { path, page_count } => {
@@ -489,8 +760,6 @@ impl PdfBrowserState {
                     }
                     self.ram_used_bytes = self.ram_used_bytes.saturating_add(byte_size);
 
-                    // Eagerly upload active and immediately adjacent pages to VRAM for zero-jank
-                    // flips; keep farther pages in CPU RAM until actually viewed.
                     if is_active_doc && page_idx.abs_diff(self.current_page) <= 1 {
                         self.upload_vram_from_ram(ctx, &key, tick);
                     }
@@ -509,7 +778,59 @@ impl PdfBrowserState {
                         need_repaint = true;
                     }
                 },
+                WorkerResponse::TextPageExtracted { path, page_idx, total_pages, text } => {
+                    #[cfg(test)]
+                    {
+                        self.text_pages_extracted = self.text_pages_extracted.saturating_add(1);
+                    }
+                    let tick = self.next_tick();
+                    let entry =
+                        self.text_cache.entry(path.clone()).or_insert_with(|| CachedTextDoc {
+                            pages: vec![None; total_pages],
+                            extracted_count: 0,
+                            complete: false,
+                            last_used: tick,
+                        });
+                    if entry.pages.len() < total_pages {
+                        entry.pages.resize(total_pages, None);
+                    }
+                    entry.last_used = tick;
+                    if let Some(slot) = entry.pages.get_mut(page_idx) {
+                        if slot.is_none() {
+                            entry.extracted_count = entry.extracted_count.saturating_add(1);
+                        }
+                        *slot = Some(text);
+                    }
+                    self.evict_text_cache();
+                    if self.active_path.as_deref() == Some(path.as_path()) {
+                        active_text_updated = true;
+                        need_repaint = true;
+                    }
+                },
+                WorkerResponse::TextIndexComplete { path, total_pages } => {
+                    self.text_in_flight.remove(&path);
+                    let tick = self.next_tick();
+                    let entry =
+                        self.text_cache.entry(path.clone()).or_insert_with(|| CachedTextDoc {
+                            pages: vec![None; total_pages],
+                            extracted_count: 0,
+                            complete: true,
+                            last_used: tick,
+                        });
+                    entry.complete = true;
+                    entry.last_used = tick;
+                    self.evict_text_cache();
+                    if self.active_path.as_deref() == Some(path.as_path()) {
+                        active_text_updated = true;
+                        need_repaint = true;
+                    }
+                },
             }
+        }
+
+        if active_text_updated && self.search_open && !self.search_query.is_empty() {
+            let had_match = self.active_match_idx.is_some();
+            self.recompute_search(!had_match, None);
         }
 
         if need_repaint {
@@ -610,7 +931,6 @@ impl PdfBrowserState {
             }
         }
 
-        // Prune stale queued prefetches outside the active directional window.
         let _ = tx.send(WorkerCommand::PrunePrefetch {
             path: path.clone(),
             keep_pages: keep_pages.clone(),
@@ -695,10 +1015,6 @@ impl PdfBrowserState {
     }
 
     /// Process raw `egui::Event::MouseWheel` events to flip pages.
-    ///
-    /// Scroll down (`delta.y < 0`) advances to the next page; scroll up (`delta.y > 0`) returns
-    /// to the previous page. Discrete mouse wheel ticks (`Line` / `Page`) step one page per
-    /// event, while touchpad pixel deltas (`Point`) accumulate against `POINT_STEP_THRESHOLD`.
     pub(super) fn handle_wheel_events(&mut self, events: &[egui::Event], now: Instant) -> bool {
         if !self.is_multi_page() {
             return false;
@@ -724,7 +1040,6 @@ impl PdfBrowserState {
             saw_wheel = true;
             match unit {
                 egui::MouseWheelUnit::Line | egui::MouseWheelUnit::Page => {
-                    // One page per notched wheel click regardless of OS lines-per-notch setting.
                     if delta.y < 0.0 {
                         net_steps = net_steps.saturating_add(1);
                     } else {
@@ -753,27 +1068,175 @@ impl PdfBrowserState {
         if net_steps != 0 { self.step_pages(net_steps) } else { false }
     }
 
-    /// Render the floating bottom-center PDF page navigation bar when viewing a multi-page PDF.
+    /// Paint yellow/orange highlight boxes for search matches on the current page, plus a
+    /// floating high-contrast callout above the active match when zero-contrast/hidden text
+    /// is detected.
+    pub(super) fn render_search_highlights(
+        &mut self,
+        ui: &mut egui::Ui,
+        available_rect: egui::Rect,
+        placement: ImagePlacement,
+        path: &Path,
+        page0_pixels: Option<&DecodedPixelBuffer>,
+    ) {
+        if !self.search_open
+            || self.active_path.as_deref() != Some(path)
+            || self.search_matches.is_empty()
+        {
+            self.active_match_is_hidden = false;
+            return;
+        }
+
+        let cur_page = self.current_page;
+        let painter = ui.painter().with_clip_rect(available_rect);
+
+        // Resolve the rendered ColorImage for the currently displayed page to check pixel contrast.
+        let active_color_img: Option<&egui::ColorImage> = if cur_page == 0 {
+            page0_pixels.and_then(|b| match b {
+                DecodedPixelBuffer::Srgb8(img) => Some(img),
+                DecodedPixelBuffer::Deep { .. } => None,
+            })
+        } else {
+            self.ram_pages.get(&(path.to_path_buf(), cur_page)).and_then(|ram| {
+                match ram.pixels.as_ref() {
+                    DecodedPixelBuffer::Srgb8(img) => Some(img),
+                    DecodedPixelBuffer::Deep { .. } => None,
+                }
+            })
+        };
+
+        let mut active_callout: Option<(egui::Rect, String)> = None;
+        let mut active_is_hidden = false;
+
+        for (match_idx, m) in self.search_matches.iter().enumerate() {
+            if m.page_idx != cur_page {
+                continue;
+            }
+            let is_active = self.active_match_idx == Some(match_idx);
+            let (fill, stroke) = if is_active {
+                (
+                    egui::Color32::from_rgba_unmultiplied(255, 145, 0, 125),
+                    egui::Stroke::new(1.5, egui::Color32::from_rgb(255, 175, 20)),
+                )
+            } else {
+                (
+                    egui::Color32::from_rgba_unmultiplied(255, 230, 50, 85),
+                    egui::Stroke::new(1.0, egui::Color32::from_rgba_unmultiplied(230, 185, 0, 150)),
+                )
+            };
+
+            let mut union_rect: Option<egui::Rect> = None;
+            for r in &m.rects {
+                let screen_rect = placement.uv_rect_to_screen(r.x0, r.y0, r.x1, r.y1).expand(1.5);
+                if !screen_rect.intersects(available_rect) {
+                    continue;
+                }
+                painter.rect(screen_rect, 2.0, fill, stroke, egui::StrokeKind::Outside);
+                union_rect = Some(match union_rect {
+                    Some(prev) => prev.union(screen_rect),
+                    None => screen_rect,
+                });
+            }
+
+            if is_active {
+                let low_contrast = active_color_img
+                    .map_or(m.invisible_draw, |img| is_match_low_contrast(img, &m.rects));
+                active_is_hidden = low_contrast;
+                if low_contrast && let Some(anchor) = union_rect {
+                    active_callout = Some((anchor, m.matched_text.clone()));
+                }
+            }
+        }
+
+        self.active_match_is_hidden = active_is_hidden;
+
+        // Floating high-contrast callout above the active zero-contrast match box.
+        if let Some((anchor, matched_text)) = active_callout {
+            let label = format!("[hidden] \"{matched_text}\"");
+            let font_id = egui::FontId::monospace(12.0);
+            let galley =
+                painter.layout_no_wrap(label, font_id, egui::Color32::from_rgb(255, 235, 170));
+            let pad = egui::vec2(8.0, 4.0);
+            let box_size = galley.size() + pad * 2.0;
+
+            let min_x = available_rect.min.x + 6.0;
+            let max_x = (available_rect.max.x - box_size.x - 6.0).max(min_x);
+            let x = (anchor.center().x - box_size.x * 0.5).clamp(min_x, max_x);
+
+            let above_y = anchor.min.y - box_size.y - 6.0;
+            let y = if above_y >= available_rect.min.y + 6.0 {
+                above_y
+            } else {
+                (anchor.max.y + 6.0)
+                    .min((available_rect.max.y - box_size.y - 6.0).max(available_rect.min.y + 6.0))
+            };
+
+            let callout_rect = egui::Rect::from_min_size(egui::pos2(x, y), box_size);
+            painter.rect(
+                callout_rect,
+                4.0,
+                egui::Color32::from_rgba_unmultiplied(24, 22, 16, 242),
+                egui::Stroke::new(1.5, egui::Color32::from_rgb(255, 195, 50)),
+                egui::StrokeKind::Inside,
+            );
+            painter.galley(callout_rect.min + pad, galley, egui::Color32::WHITE);
+        }
+    }
+
+    /// Render the floating bottom-center PDF page bar and/or inline PDF search bar.
     ///
+    /// Shown on multi-page PDFs (`page_count > 1`) and on single-page PDFs while search is open.
     /// Returns the bar's screen rect so canvas drag/pan/Peek-A ignores clicks on the controls.
     pub(super) fn render_page_bar(
         &mut self,
         ui: &mut egui::Ui,
         available_rect: egui::Rect,
         bottom_inset: f32,
+        page0_pixels: Option<&DecodedPixelBuffer>,
     ) -> Option<egui::Rect> {
-        let total = self.page_count.filter(|&n| n > 1)?;
-        self.active_path.as_ref()?;
+        let path = self.active_path.clone()?;
+        let is_multi = self.page_count.is_some_and(|n| n > 1);
+        if !is_multi && !self.search_open {
+            self.search_input_focused = false;
+            return None;
+        }
 
+        let total = self.page_count.unwrap_or(1);
         let cur = self.current_page;
         let cur_1 = cur.saturating_add(1);
         let can_prev = cur > 0;
         let can_next = cur.saturating_add(1) < total;
         let loading = self.is_current_page_loading();
 
+        let indexing_progress = self.text_cache.get(&path).and_then(|doc| {
+            if doc.complete {
+                None
+            } else {
+                Some((doc.extracted_count, doc.pages.len().max(total)))
+            }
+        });
+        let indexing_pending = self.text_in_flight.contains(&path) && indexing_progress.is_none();
+
         let area_pos = egui::pos2(available_rect.center().x, available_rect.max.y - bottom_inset);
 
         let mut requested_page: Option<usize> = None;
+        let mut query_or_opts_changed = false;
+        let mut step_dir: Option<bool> = None;
+        let mut close_search = false;
+        let mut toggle_search = false;
+
+        let active_snippet = if self.search_open {
+            self.active_match_idx.and_then(|idx| self.search_matches.get(idx)).map(|m| {
+                (
+                    m.snippet_before.clone(),
+                    m.matched_text.clone(),
+                    m.snippet_after.clone(),
+                    self.active_match_is_hidden || m.invisible_draw,
+                )
+            })
+        } else {
+            None
+        };
 
         let resp = egui::Area::new(egui::Id::unique("pdf_page_browser_bar"))
             .pivot(egui::Align2::CENTER_BOTTOM)
@@ -782,100 +1245,321 @@ impl PdfBrowserState {
             .interactable(true)
             .show(ui.ctx(), |ui| {
                 egui::Frame::new()
-                    .fill(egui::Color32::from_rgba_unmultiplied(18, 20, 26, 220))
+                    .fill(egui::Color32::from_rgba_unmultiplied(18, 20, 26, 228))
                     .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgb(75, 85, 105)))
                     .corner_radius(6.0)
-                    .inner_margin(egui::Margin::symmetric(8, 4))
+                    .inner_margin(egui::Margin::symmetric(8, 5))
                     .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 4.0;
+                        ui.vertical_centered(|ui| {
+                            ui.spacing_mut().item_spacing.y = 4.0;
 
-                            if ui
-                                .add_enabled(can_prev, egui::Button::new("|<").small())
-                                .on_hover_text("First page")
-                                .clicked()
-                            {
-                                requested_page = Some(0);
-                            }
-                            if ui
-                                .add_enabled(can_prev, egui::Button::new("<").small())
-                                .on_hover_text("Previous page (scroll wheel up)")
-                                .clicked()
-                            {
-                                requested_page = Some(cur.saturating_sub(1));
-                            }
+                            if self.search_open {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 4.0;
 
-                            if self.jump_input_active {
-                                let edit_resp = ui.add(
-                                    egui::TextEdit::singleline(&mut self.jump_input_buf)
-                                        .desired_width(48.0)
-                                        .align(egui::Align2::CENTER_CENTER),
-                                );
-                                if self.jump_focus_requested {
-                                    edit_resp.request_focus();
-                                    self.jump_focus_requested = false;
-                                }
-                                let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
-                                let esc = ui.input(|i| i.key_pressed(egui::Key::Escape));
-                                if esc {
-                                    self.jump_input_active = false;
-                                } else if enter || edit_resp.lost_focus() {
-                                    if let Ok(parsed) = self.jump_input_buf.trim().parse::<usize>()
-                                        && parsed >= 1
-                                    {
-                                        requested_page = Some(parsed.saturating_sub(1));
+                                    let edit = ui.add(
+                                        egui::TextEdit::singleline(&mut self.search_query)
+                                            .desired_width(180.0)
+                                            .hint_text("Search PDF…"),
+                                    );
+                                    if self.search_focus_requested {
+                                        edit.request_focus();
+                                        self.search_focus_requested = false;
                                     }
-                                    self.jump_input_active = false;
+                                    self.search_input_focused = edit.has_focus();
+                                    if edit.changed() {
+                                        query_or_opts_changed = true;
+                                    }
+                                    if edit.has_focus()
+                                        && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                                    {
+                                        let shift = ui.input(|i| i.modifiers.shift);
+                                        step_dir = Some(!shift);
+                                        edit.request_focus();
+                                    }
+
+                                    let toggle_btn = |ui: &mut egui::Ui,
+                                                      label: &str,
+                                                      active: bool,
+                                                      tip: &str|
+                                     -> bool {
+                                        let text = egui::RichText::new(label).monospace().size(11.0);
+                                        let btn = if active {
+                                            egui::Button::new(text.color(egui::Color32::BLACK))
+                                                .fill(egui::Color32::from_rgb(255, 195, 70))
+                                                .small()
+                                        } else {
+                                            egui::Button::new(text).small()
+                                        };
+                                        ui.add(btn).on_hover_text(tip).clicked()
+                                    };
+
+                                    if toggle_btn(
+                                        ui,
+                                        "Aa",
+                                        self.search_options.case_sensitive,
+                                        "Case-sensitive search",
+                                    ) {
+                                        self.search_options.case_sensitive =
+                                            !self.search_options.case_sensitive;
+                                        query_or_opts_changed = true;
+                                    }
+                                    if toggle_btn(
+                                        ui,
+                                        ".*",
+                                        self.search_options.regex,
+                                        "Regular expression search",
+                                    ) {
+                                        self.search_options.regex = !self.search_options.regex;
+                                        query_or_opts_changed = true;
+                                    }
+                                    if toggle_btn(
+                                        ui,
+                                        "Vis",
+                                        self.search_options.skip_hidden,
+                                        "Skip invisible / zero-contrast text",
+                                    ) {
+                                        self.search_options.skip_hidden =
+                                            !self.search_options.skip_hidden;
+                                        query_or_opts_changed = true;
+                                    }
+
+                                    if let Some(ref err) = self.search_error {
+                                        ui.label(
+                                            egui::RichText::new("Regex err")
+                                                .monospace()
+                                                .size(11.0)
+                                                .color(egui::Color32::from_rgb(255, 110, 110)),
+                                        )
+                                        .on_hover_text(err);
+                                    } else {
+                                        if let Some((done, all)) = indexing_progress {
+                                            ui.add(egui::Spinner::new().size(11.0));
+                                            ui.label(
+                                                egui::RichText::new(format!("idx {done}/{all}"))
+                                                    .monospace()
+                                                    .size(10.5)
+                                                    .color(egui::Color32::GRAY),
+                                            );
+                                        } else if indexing_pending {
+                                            ui.add(egui::Spinner::new().size(11.0));
+                                        }
+
+                                        if !self.search_query.is_empty() {
+                                            let count = self.search_matches.len();
+                                            let counter = match self.active_match_idx {
+                                                Some(i) if count > 0 => {
+                                                    format!("{}/{}", i.saturating_add(1), count)
+                                                },
+                                                _ => format!("0/{count}"),
+                                            };
+                                            let color = if count == 0 {
+                                                egui::Color32::from_rgb(255, 130, 110)
+                                            } else {
+                                                egui::Color32::LIGHT_GRAY
+                                            };
+                                            ui.label(
+                                                egui::RichText::new(counter)
+                                                    .monospace()
+                                                    .size(11.5)
+                                                    .color(color),
+                                            );
+                                        }
+                                    }
+
+                                    let has_matches = !self.search_matches.is_empty();
+                                    if ui
+                                        .add_enabled(has_matches, egui::Button::new("▲").small())
+                                        .on_hover_text("Previous match (Shift+Enter / Shift+F3)")
+                                        .clicked()
+                                    {
+                                        step_dir = Some(false);
+                                    }
+                                    if ui
+                                        .add_enabled(has_matches, egui::Button::new("▼").small())
+                                        .on_hover_text("Next match (Enter / F3)")
+                                        .clicked()
+                                    {
+                                        step_dir = Some(true);
+                                    }
+                                    if ui
+                                        .add(egui::Button::new("×").small())
+                                        .on_hover_text("Close PDF search (Esc)")
+                                        .clicked()
+                                    {
+                                        close_search = true;
+                                    }
+                                });
+
+                                if let Some((before, matched, after, is_hidden)) = active_snippet {
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 3.0;
+                                        if is_hidden {
+                                            ui.label(
+                                                egui::RichText::new("[hidden]")
+                                                    .monospace()
+                                                    .size(10.5)
+                                                    .strong()
+                                                    .color(egui::Color32::from_rgb(255, 195, 70)),
+                                            );
+                                        }
+                                        if !before.is_empty() {
+                                            ui.label(
+                                                egui::RichText::new(before)
+                                                    .monospace()
+                                                    .size(10.5)
+                                                    .color(egui::Color32::GRAY),
+                                            );
+                                        }
+                                        ui.label(
+                                            egui::RichText::new(matched)
+                                                .monospace()
+                                                .size(10.5)
+                                                .strong()
+                                                .color(egui::Color32::from_rgb(255, 200, 70)),
+                                        );
+                                        if !after.is_empty() {
+                                            ui.label(
+                                                egui::RichText::new(after)
+                                                    .monospace()
+                                                    .size(10.5)
+                                                    .color(egui::Color32::GRAY),
+                                            );
+                                        }
+                                    });
                                 }
-                                ui.label(
-                                    egui::RichText::new(format!("/ {total}"))
-                                        .monospace()
-                                        .size(12.0)
-                                        .color(egui::Color32::LIGHT_GRAY),
-                                );
                             } else {
-                                let label = format!("Page {cur_1} / {total}");
-                                let btn = ui
-                                    .add(
-                                        egui::Button::new(
-                                            egui::RichText::new(label)
+                                self.search_input_focused = false;
+                            }
+
+                            if is_multi {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 4.0;
+
+                                    if ui
+                                        .add_enabled(can_prev, egui::Button::new("|<").small())
+                                        .on_hover_text("First page")
+                                        .clicked()
+                                    {
+                                        requested_page = Some(0);
+                                    }
+                                    if ui
+                                        .add_enabled(can_prev, egui::Button::new("<").small())
+                                        .on_hover_text("Previous page (scroll wheel up)")
+                                        .clicked()
+                                    {
+                                        requested_page = Some(cur.saturating_sub(1));
+                                    }
+
+                                    if self.jump_input_active {
+                                        let edit_resp = ui.add(
+                                            egui::TextEdit::singleline(&mut self.jump_input_buf)
+                                                .desired_width(48.0)
+                                                .align(egui::Align2::CENTER_CENTER),
+                                        );
+                                        if self.jump_focus_requested {
+                                            edit_resp.request_focus();
+                                            self.jump_focus_requested = false;
+                                        }
+                                        let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
+                                        let esc = ui.input(|i| i.key_pressed(egui::Key::Escape));
+                                        if esc {
+                                            self.jump_input_active = false;
+                                        } else if enter || edit_resp.lost_focus() {
+                                            if let Ok(parsed) =
+                                                self.jump_input_buf.trim().parse::<usize>()
+                                                && parsed >= 1
+                                            {
+                                                requested_page = Some(parsed.saturating_sub(1));
+                                            }
+                                            self.jump_input_active = false;
+                                        }
+                                        ui.label(
+                                            egui::RichText::new(format!("/ {total}"))
                                                 .monospace()
                                                 .size(12.0)
-                                                .color(egui::Color32::WHITE),
-                                        )
-                                        .frame(false),
-                                    )
-                                    .on_hover_text(
-                                        "Click to jump to page • Scroll mouse wheel to change pages",
-                                    );
-                                if btn.clicked() {
-                                    self.jump_input_active = true;
-                                    self.jump_input_buf = cur_1.to_string();
-                                    self.jump_focus_requested = true;
-                                }
-                            }
+                                                .color(egui::Color32::LIGHT_GRAY),
+                                        );
+                                    } else {
+                                        let label = format!("Page {cur_1} / {total}");
+                                        let btn = ui
+                                            .add(
+                                                egui::Button::new(
+                                                    egui::RichText::new(label)
+                                                        .monospace()
+                                                        .size(12.0)
+                                                        .color(egui::Color32::WHITE),
+                                                )
+                                                .frame(false),
+                                            )
+                                            .on_hover_text(
+                                                "Click to jump to page • Scroll mouse wheel to change pages",
+                                            );
+                                        if btn.clicked() {
+                                            self.jump_input_active = true;
+                                            self.jump_input_buf = cur_1.to_string();
+                                            self.jump_focus_requested = true;
+                                        }
+                                    }
 
-                            if loading {
-                                ui.add(egui::Spinner::new().size(12.0));
-                            }
+                                    if loading {
+                                        ui.add(egui::Spinner::new().size(12.0));
+                                    }
 
-                            if ui
-                                .add_enabled(can_next, egui::Button::new(">").small())
-                                .on_hover_text("Next page (scroll wheel down)")
-                                .clicked()
-                            {
-                                requested_page = Some(cur.saturating_add(1));
-                            }
-                            if ui
-                                .add_enabled(can_next, egui::Button::new(">|").small())
-                                .on_hover_text("Last page")
-                                .clicked()
-                            {
-                                requested_page = Some(total.saturating_sub(1));
+                                    if ui
+                                        .add_enabled(can_next, egui::Button::new(">").small())
+                                        .on_hover_text("Next page (scroll wheel down)")
+                                        .clicked()
+                                    {
+                                        requested_page = Some(cur.saturating_add(1));
+                                    }
+                                    if ui
+                                        .add_enabled(can_next, egui::Button::new(">|").small())
+                                        .on_hover_text("Last page")
+                                        .clicked()
+                                    {
+                                        requested_page = Some(total.saturating_sub(1));
+                                    }
+
+                                    ui.separator();
+
+                                    let find_label = egui::RichText::new("Find").monospace().size(11.0);
+                                    let find_btn = if self.search_open {
+                                        egui::Button::new(find_label.color(egui::Color32::BLACK))
+                                            .fill(egui::Color32::from_rgb(255, 195, 70))
+                                            .small()
+                                    } else {
+                                        egui::Button::new(find_label).small()
+                                    };
+                                    if ui
+                                        .add(find_btn)
+                                        .on_hover_text("Search inside PDF (/)")
+                                        .clicked()
+                                    {
+                                        toggle_search = true;
+                                    }
+                                });
                             }
                         });
                     });
             });
+
+        if close_search {
+            self.close_search();
+        } else if toggle_search {
+            if self.search_open {
+                self.close_search();
+            } else {
+                let _ = self.open_search(Some(ui.ctx().clone()));
+            }
+        } else {
+            if query_or_opts_changed {
+                self.recompute_search(true, page0_pixels);
+            }
+            if let Some(forward) = step_dir {
+                let _ = self.step_match(forward);
+            }
+        }
 
         if let Some(target) = requested_page {
             self.set_page(target);
@@ -903,9 +1587,11 @@ impl PdfBrowserState {
         });
         self.failed_pages.retain(|(p, _), _| p != path);
         self.in_flight.retain(|(p, _)| p != path);
+        self.text_cache.remove(path);
+        self.text_in_flight.remove(path);
     }
 
-    /// Invalidate cached pages and worker document for `path` (e.g. after file edit/reload).
+    /// Invalidate cached pages, text index, and worker document for `path` (e.g. after edit/reload).
     pub(super) fn invalidate_path(&mut self, path: &Path) {
         self.last_page_by_path.remove(path);
         self.page_count_by_path.remove(path);
@@ -914,16 +1600,24 @@ impl PdfBrowserState {
             self.page_count = None;
             self.last_shown_page = None;
             self.current_page = 0;
+            self.search_matches.clear();
+            self.active_match_idx = None;
+            self.active_match_is_hidden = false;
+            self.pending_pan_target = None;
             if let Some(ref tx) = self.cmd_tx {
                 let _ = tx.send(WorkerCommand::Invalidate { path: path.to_path_buf() });
                 let _ = tx.send(WorkerCommand::Open { path: path.to_path_buf() });
+                if self.search_open {
+                    let _ = tx.send(WorkerCommand::ExtractText { path: path.to_path_buf() });
+                    self.text_in_flight.insert(path.to_path_buf());
+                }
             }
         } else if let Some(ref tx) = self.cmd_tx {
             let _ = tx.send(WorkerCommand::Invalidate { path: path.to_path_buf() });
         }
     }
 
-    /// Migrate cached pages and session state when a PDF file is renamed in place.
+    /// Migrate cached pages, text index, and session state when a PDF file is renamed in place.
     pub(super) fn migrate_renamed_path(&mut self, old_path: &Path, new_path: &Path) {
         if old_path == new_path {
             return;
@@ -935,6 +1629,10 @@ impl PdfBrowserState {
         if let Some(count) = self.page_count_by_path.remove(old_path) {
             self.page_count_by_path.insert(new_buf.clone(), count);
         }
+        if let Some(text_doc) = self.text_cache.remove(old_path) {
+            self.text_cache.insert(new_buf.clone(), text_doc);
+        }
+        self.text_in_flight.remove(old_path);
 
         let ram_keys: Vec<PageKey> =
             self.ram_pages.keys().filter(|(p, _)| p == old_path).cloned().collect();
@@ -966,7 +1664,7 @@ impl PdfBrowserState {
         }
     }
 
-    /// Clear all cached pages and drop cached PDF documents (e.g. on directory change).
+    /// Clear all cached pages, text indices, and worker documents (e.g. on directory change).
     pub(super) fn clear(&mut self) {
         self.active_path = None;
         self.page_count = None;
@@ -979,12 +1677,22 @@ impl PdfBrowserState {
         self.vram_used_bytes = 0;
         self.failed_pages.clear();
         self.in_flight.clear();
+        self.text_cache.clear();
+        self.text_in_flight.clear();
         self.page_count_by_path.clear();
         self.scroll_accum_pts = 0.0;
         self.last_scroll_time = None;
         self.jump_input_active = false;
         self.jump_input_buf.clear();
         self.jump_focus_requested = false;
+        self.search_open = false;
+        self.search_input_focused = false;
+        self.search_focus_requested = false;
+        self.search_matches.clear();
+        self.search_error = None;
+        self.active_match_idx = None;
+        self.active_match_is_hidden = false;
+        self.pending_pan_target = None;
         if let Some(ref tx) = self.cmd_tx {
             let _ = tx.send(WorkerCommand::Clear);
         }
@@ -1053,6 +1761,7 @@ fn pdf_worker_loop(
 ) {
     let mut doc_cache: VecDeque<(PathBuf, hayro::hayro_syntax::Pdf)> = VecDeque::new();
     let mut queue: VecDeque<PageKey> = VecDeque::new();
+    let mut text_queue: VecDeque<(PathBuf, usize, usize)> = VecDeque::new();
 
     let enqueue =
         |queue: &mut VecDeque<PageKey>, path: PathBuf, page_idx: usize, priority: bool| {
@@ -1065,7 +1774,7 @@ fn pdf_worker_loop(
         };
 
     loop {
-        let first_cmd = if queue.is_empty() {
+        let first_cmd = if queue.is_empty() && text_queue.is_empty() {
             match cmd_rx.recv() {
                 Ok(cmd) => Some(cmd),
                 Err(_) => return,
@@ -1079,10 +1788,13 @@ fn pdf_worker_loop(
         };
 
         let mut latest_open: Option<PathBuf> = None;
+        let mut latest_extract: Option<PathBuf> = None;
         let handle_cmd = |cmd: WorkerCommand,
                           doc_cache: &mut VecDeque<(PathBuf, hayro::hayro_syntax::Pdf)>,
                           queue: &mut VecDeque<PageKey>,
-                          latest_open: &mut Option<PathBuf>| {
+                          text_queue: &mut VecDeque<(PathBuf, usize, usize)>,
+                          latest_open: &mut Option<PathBuf>,
+                          latest_extract: &mut Option<PathBuf>| {
             match cmd {
                 WorkerCommand::Open { path } => {
                     queue.retain(|(p, _)| *p == path);
@@ -1103,25 +1815,49 @@ fn pdf_worker_loop(
                 WorkerCommand::PrunePrefetch { path, keep_pages } => {
                     queue.retain(|(p, idx)| *p == path && keep_pages.contains(idx));
                 },
+                WorkerCommand::ExtractText { path } => {
+                    text_queue.clear();
+                    *latest_extract = Some(path);
+                },
                 WorkerCommand::Invalidate { path } => {
                     doc_cache.retain(|(p, _)| *p != path);
                     queue.retain(|(p, _)| *p != path);
+                    text_queue.retain(|(p, _, _)| *p != path);
                     if latest_open.as_ref() == Some(&path) {
                         *latest_open = None;
+                    }
+                    if latest_extract.as_ref() == Some(&path) {
+                        *latest_extract = None;
                     }
                 },
                 WorkerCommand::Clear => {
                     doc_cache.clear();
                     queue.clear();
+                    text_queue.clear();
                     *latest_open = None;
+                    *latest_extract = None;
                 },
             }
         };
 
         if let Some(cmd) = first_cmd {
-            handle_cmd(cmd, &mut doc_cache, &mut queue, &mut latest_open);
+            handle_cmd(
+                cmd,
+                &mut doc_cache,
+                &mut queue,
+                &mut text_queue,
+                &mut latest_open,
+                &mut latest_extract,
+            );
             while let Ok(cmd) = cmd_rx.try_recv() {
-                handle_cmd(cmd, &mut doc_cache, &mut queue, &mut latest_open);
+                handle_cmd(
+                    cmd,
+                    &mut doc_cache,
+                    &mut queue,
+                    &mut text_queue,
+                    &mut latest_open,
+                    &mut latest_extract,
+                );
             }
         }
 
@@ -1136,37 +1872,87 @@ fn pdf_worker_loop(
             if let Some(ref ctx) = egui_ctx {
                 ctx.request_repaint();
             }
+        }
+
+        if let Some(extract_path) = latest_extract {
+            let total_pages = match get_or_load_doc(&mut doc_cache, &extract_path) {
+                Ok(doc) => doc.pages().len(),
+                Err(_) => 0,
+            };
+            if total_pages == 0 {
+                if res_tx
+                    .send(WorkerResponse::TextIndexComplete { path: extract_path, total_pages: 0 })
+                    .is_err()
+                {
+                    return;
+                }
+                if let Some(ref ctx) = egui_ctx {
+                    ctx.request_repaint();
+                }
+            } else {
+                for page_idx in 0..total_pages {
+                    text_queue.push_back((extract_path.clone(), page_idx, total_pages));
+                }
+            }
+        }
+
+        // Always prioritize interactive page renders over background text extraction.
+        if let Some((path, page_idx)) = queue.pop_front() {
+            let mem_limit = crate::scanner::get_image_memory_limit();
+            let render_result = get_or_load_doc(&mut doc_cache, &path).and_then(|doc| {
+                crate::pdf_render::render_pdf_page_from_doc(doc, page_idx, pdf_config, mem_limit)
+            });
+
+            let response = match render_result {
+                Ok(dyn_img) => {
+                    let resolution = (dyn_img.width(), dyn_img.height());
+                    let rgba = dyn_img.to_rgba8();
+                    let color_image = egui::ColorImage::from_rgba_unmultiplied(
+                        [rgba.width() as usize, rgba.height() as usize],
+                        rgba.as_flat_samples().as_slice(),
+                    );
+                    let image = cap_color_image_to_max_texture(color_image);
+                    WorkerResponse::PageReady { path, page_idx, image, resolution }
+                },
+                Err(message) => WorkerResponse::PageFailed { path, page_idx, message },
+            };
+
+            if res_tx.send(response).is_err() {
+                return;
+            }
+            if let Some(ref ctx) = egui_ctx {
+                ctx.request_repaint();
+            }
             continue;
         }
 
-        let Some((path, page_idx)) = queue.pop_front() else {
-            continue;
-        };
+        if let Some((path, page_idx, total_pages)) = text_queue.pop_front() {
+            let text = get_or_load_doc(&mut doc_cache, &path)
+                .ok()
+                .and_then(|doc| extract_page_text_from_doc(doc, page_idx))
+                .unwrap_or_default();
 
-        let mem_limit = crate::scanner::get_image_memory_limit();
-        let render_result = get_or_load_doc(&mut doc_cache, &path).and_then(|doc| {
-            crate::pdf_render::render_pdf_page_from_doc(doc, page_idx, pdf_config, mem_limit)
-        });
+            if res_tx
+                .send(WorkerResponse::TextPageExtracted {
+                    path: path.clone(),
+                    page_idx,
+                    total_pages,
+                    text,
+                })
+                .is_err()
+            {
+                return;
+            }
 
-        let response = match render_result {
-            Ok(dyn_img) => {
-                let resolution = (dyn_img.width(), dyn_img.height());
-                let rgba = dyn_img.to_rgba8();
-                let color_image = egui::ColorImage::from_rgba_unmultiplied(
-                    [rgba.width() as usize, rgba.height() as usize],
-                    rgba.as_flat_samples().as_slice(),
-                );
-                let image = cap_color_image_to_max_texture(color_image);
-                WorkerResponse::PageReady { path, page_idx, image, resolution }
-            },
-            Err(message) => WorkerResponse::PageFailed { path, page_idx, message },
-        };
-
-        if res_tx.send(response).is_err() {
-            return;
-        }
-        if let Some(ref ctx) = egui_ctx {
-            ctx.request_repaint();
+            let finished_doc = !text_queue.iter().any(|(p, _, _)| *p == path);
+            if finished_doc
+                && res_tx.send(WorkerResponse::TextIndexComplete { path, total_pages }).is_err()
+            {
+                return;
+            }
+            if let Some(ref ctx) = egui_ctx {
+                ctx.request_repaint();
+            }
         }
     }
 }
@@ -1209,10 +1995,8 @@ mod tests {
         };
 
         let mut kids = String::new();
-        let mut objects: Vec<Vec<u8>> = vec![
-            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
-            Vec::new(), // placeholder for /Pages
-        ];
+        let mut objects: Vec<Vec<u8>> =
+            vec![b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(), Vec::new()];
         for (i, &(w, h, val)) in page_dims.iter().enumerate() {
             let page_obj_id = 3 + i * 3;
             let content_obj_id = page_obj_id + 1;
@@ -1254,13 +2038,62 @@ mod tests {
         out
     }
 
+    fn build_searchable_pdf(page_streams: &[&str]) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(b"%PDF-1.4\n");
+        let mut kids = String::new();
+        let mut objects: Vec<Vec<u8>> = vec![
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            Vec::new(),
+            b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_vec(),
+        ];
+        for (i, stream) in page_streams.iter().enumerate() {
+            let page_id = 4 + i * 2;
+            let content_id = page_id + 1;
+            if !kids.is_empty() {
+                kids.push(' ');
+            }
+            kids.push_str(&format!("{page_id} 0 R"));
+            objects.push(
+                format!(
+                    "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 100] /Resources << /Font << /F1 3 0 R >> >> /Contents {content_id} 0 R >>"
+                )
+                .into_bytes(),
+            );
+            let mut content = format!("<< /Length {} >>\nstream\n", stream.len()).into_bytes();
+            content.extend_from_slice(stream.as_bytes());
+            content.extend_from_slice(b"\nendstream");
+            objects.push(content);
+        }
+        objects[1] =
+            format!("<< /Type /Pages /Kids [{kids}] /Count {} >>", page_streams.len()).into_bytes();
+
+        let mut offsets = Vec::with_capacity(objects.len());
+        for (idx, body) in objects.iter().enumerate() {
+            offsets.push(out.len());
+            let _ = writeln!(&mut out, "{} 0 obj", idx + 1);
+            out.extend_from_slice(body);
+            out.extend_from_slice(b"\nendobj\n");
+        }
+        let xref_offset = out.len();
+        let _ = writeln!(&mut out, "xref\n0 {}", objects.len() + 1);
+        out.extend_from_slice(b"0000000000 65535 f \n");
+        for off in offsets {
+            let _ = writeln!(&mut out, "{off:010} 00000 n ");
+        }
+        let _ = write!(
+            &mut out,
+            "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref_offset}\n%%EOF\n",
+            objects.len() + 1
+        );
+        out
+    }
+
     #[test]
     fn ram_budget_auto_caps_to_quarter_of_system_ram() {
         let gib = 1024 * 1024 * 1024u64;
         assert_eq!(compute_ram_budget_bytes(0, 16 * gib), 0);
-        // 16 GiB RAM: 1024 MiB configured < 4 GiB quarter -> keeps full 1024 MiB.
         assert_eq!(compute_ram_budget_bytes(1024, 16 * gib), 1024 * 1024 * 1024);
-        // 2 GiB RAM: 1024 MiB configured > 512 MiB quarter -> caps to 512 MiB.
         assert_eq!(compute_ram_budget_bytes(1024, 2 * gib), 512 * 1024 * 1024);
     }
 
@@ -1325,7 +2158,6 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         let dir = tempfile::tempdir()?;
         let pdf_path = dir.path().join("six.pdf");
-        // 6 pages of 20x10 = 800 bytes RGBA each.
         let pdf_bytes = build_n_page_pdf(&[
             (20, 10, 10),
             (20, 10, 40),
@@ -1337,8 +2169,6 @@ mod tests {
         fs::write(&pdf_path, pdf_bytes)?;
 
         let egui_ctx = egui::Context::default();
-        // Generous RAM budget (holds all 5 secondary pages = 4000 bytes), tight VRAM budget
-        // (1600 bytes => caps to MIN_VRAM_TEXTURES = 4 textures).
         let mut browser = PdfBrowserState::with_budgets(PdfConfig::default(), 64 * 1024, 1600);
         browser.observe_current(Some(&pdf_path), Some(egui_ctx.clone()));
 
@@ -1349,7 +2179,6 @@ mod tests {
         }
         assert_eq!(browser.page_count(), Some(6));
 
-        // Visit every secondary page 1..=5 so all 5 are cached in RAM.
         for page_idx in 1..=5 {
             assert!(browser.set_page(page_idx));
             while browser.resolve_display_source(&egui_ctx, None, &pdf_path, false).map(|(i, _)| i)
@@ -1365,7 +2194,6 @@ mod tests {
             );
         }
 
-        // All 5 secondary pages remain in RAM; VRAM evicted oldest down to MIN_VRAM_TEXTURES (4).
         assert_eq!(browser.ram_pages.len(), 5);
         assert_eq!(browser.vram_pages.len(), MIN_VRAM_TEXTURES);
         assert!(!browser.vram_pages.contains_key(&(pdf_path.clone(), 1)));
@@ -1373,7 +2201,6 @@ mod tests {
         let renders_after_first_pass = browser.render_responses_received;
         assert_eq!(renders_after_first_pass, 5, "each secondary page should render at most once");
 
-        // Going back to page 1 (evicted from VRAM, still in RAM) re-uploads with ZERO re-render!
         assert!(browser.set_page(1));
         assert_eq!(
             browser.resolve_display_source(&egui_ctx, None, &pdf_path, false).map(|(i, _)| i),
@@ -1381,7 +2208,6 @@ mod tests {
         );
         assert!(browser.vram_pages.contains_key(&(pdf_path.clone(), 1)));
 
-        // Switching to another file and returning preserves the RAM cache with ZERO re-renders!
         let other = dir.path().join("other.png");
         browser.observe_current(Some(&other), Some(egui_ctx.clone()));
         assert!(!browser.is_multi_page());
@@ -1401,7 +2227,6 @@ mod tests {
     fn true_lru_evicts_least_recently_used_ram_page_and_zero_budget_disables_prefetch() {
         let egui_ctx = egui::Context::default();
         let path = PathBuf::from("lru.pdf");
-        // Each 10x10 RGBA page = 400 bytes; RAM budget 800 bytes fits 2 pages.
         let mut browser = PdfBrowserState::with_budgets(PdfConfig::default(), 800, 4096);
         browser.active_path = Some(path.clone());
         browser.page_count = Some(6);
@@ -1424,11 +2249,9 @@ mod tests {
 
         insert_fake(&mut browser, 1);
         insert_fake(&mut browser, 2);
-        // Touch page 1 so page 2 becomes the least recently used.
         browser.current_page = 1;
         let _ = browser.resolve_display_source(&egui_ctx, None, &path, false);
 
-        // Insert page 5 while viewing page 5 -> page 2 (oldest LRU) is evicted, page 1 survives.
         browser.current_page = 5;
         insert_fake(&mut browser, 5);
         browser.evict_ram();
@@ -1436,18 +2259,74 @@ mod tests {
         assert!(browser.ram_pages.contains_key(&(path.clone(), 1)));
         assert!(!browser.ram_pages.contains_key(&(path.clone(), 2)));
 
-        // Directional prefetch: scrolling down prefetches +1, -1, +2; scrolling up prefetches -1, +1, -2.
         browser.current_page = 3;
         browser.scroll_dir = 1;
         assert_eq!(browser.directional_prefetch_targets(6), vec![4, 2, 5]);
         browser.scroll_dir = -1;
         assert_eq!(browser.directional_prefetch_targets(6), vec![2, 4, 1]);
 
-        // Zero RAM budget disables background prefetch completely.
         let mut zero_browser = PdfBrowserState::with_budgets(PdfConfig::default(), 0, 4096);
         zero_browser.active_path = Some(path);
         zero_browser.page_count = Some(6);
         zero_browser.current_page = 3;
         assert!(zero_browser.directional_prefetch_targets(6).is_empty());
+    }
+
+    #[test]
+    fn lazy_text_search_caches_extracted_text_and_steps_matches_across_pages()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let pdf_path = dir.path().join("notes.pdf");
+        fs::write(
+            &pdf_path,
+            build_searchable_pdf(&[
+                "BT /F1 12 Tf 10 80 Td (Alpha target on page one) Tj ET",
+                "BT /F1 12 Tf 20 40 Td (Beta target on page two) Tj ET",
+            ]),
+        )?;
+
+        let egui_ctx = egui::Context::default();
+        let mut browser = PdfBrowserState::new(PdfConfig::default());
+        browser.observe_current(Some(&pdf_path), Some(egui_ctx.clone()));
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while browser.page_count().is_none() && Instant::now() < deadline {
+            browser.poll_results(&egui_ctx);
+            thread::sleep(Duration::from_millis(10));
+        }
+        // Lazy extraction: opening the PDF without opening search extracts 0 pages.
+        assert_eq!(browser.text_pages_extracted, 0);
+
+        // Open search -> triggers lazy extraction across both pages.
+        assert!(browser.open_search(Some(egui_ctx.clone())));
+        while !browser.text_cache.get(&pdf_path).is_some_and(|d| d.complete)
+            && Instant::now() < deadline
+        {
+            browser.poll_results(&egui_ctx);
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(browser.text_pages_extracted, 2);
+
+        browser.search_query = "target".to_string();
+        browser.recompute_search(true, None);
+        assert_eq!(browser.search_matches.len(), 2);
+        assert_eq!(browser.current_page(), 0);
+        assert!(browser.take_pending_pan_uv(&pdf_path).is_some());
+
+        // Stepping forward jumps to page 2 (index 1); wrapping forward returns to page 1 (index 0).
+        assert!(browser.step_match(true));
+        assert_eq!(browser.current_page(), 1);
+        assert!(browser.step_match(true));
+        assert_eq!(browser.current_page(), 0);
+
+        // Switching away and returning reuses cached text without re-extracting.
+        let other = dir.path().join("other.png");
+        browser.observe_current(Some(&other), Some(egui_ctx.clone()));
+        browser.observe_current(Some(&pdf_path), Some(egui_ctx.clone()));
+        assert!(browser.open_search(Some(egui_ctx.clone())));
+        thread::sleep(Duration::from_millis(40));
+        browser.poll_results(&egui_ctx);
+        assert_eq!(browser.text_pages_extracted, 2);
+        Ok(())
     }
 }

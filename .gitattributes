@@ -1,3 +1,4 @@
-*.webp !text !filter !merge !diff
-*.jpg !text !filter !merge !diff
-*.png !text !filter !merge !diff
+*.webp binary -filter
+*.jpg binary -filter
+*.png binary -filter
+*.pdf binary -filter

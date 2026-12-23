@@ -37,6 +37,7 @@ pub(super) fn handle_input(
         && !app.show_dir_picker
         && !app.state.show_search
         && app.state.renaming.is_none()
+        && !app.pdf_browser.wants_text_input()
     {
         if ctx.input(|i| pressed_gui(i, BindId::CommandPalette)) {
             app.shortcuts_overlay.close();
@@ -73,6 +74,10 @@ pub(super) fn handle_input(
         }
         if app.pdf_browser.jump_input_active {
             app.pdf_browser.jump_input_active = false;
+            return;
+        }
+        if app.pdf_browser.search_open {
+            app.pdf_browser.close_search();
             return;
         }
         if app.show_move_input {
@@ -122,13 +127,24 @@ pub(super) fn handle_input(
             *intent.borrow_mut() = Some(InputIntent::Quit);
         }
     }
+    if app.pdf_browser.search_open {
+        if ctx.input(|i| pressed_gui(i, BindId::PrevSearchResult)) {
+            let _ = app.pdf_browser.step_match(false);
+            return;
+        }
+        if ctx.input(|i| pressed_gui(i, BindId::NextSearchResult)) {
+            let _ = app.pdf_browser.step_match(true);
+            return;
+        }
+    }
+
     if app.command_palette.open
         || app.shortcuts_overlay.open
         || app.show_move_input
         || app.batch_rename.dialog_open
         || app.batch_rename.bulk_tag.open
         || app.move_buckets.dialog_open
-        || app.pdf_browser.jump_input_active
+        || app.pdf_browser.wants_text_input()
     {
         return;
     }
@@ -701,6 +717,16 @@ pub(super) fn handle_input(
             app.search_input.clear();
             app.search_focus_requested = false;
         }
+        let pdf_search_key = ctx.input(|i| {
+            pressed_gui(i, BindId::PdfSearch)
+                || (!i.modifiers.ctrl
+                    && !i.modifiers.command
+                    && !i.modifiers.alt
+                    && i.events.iter().any(|e| matches!(e, egui::Event::Text(t) if t == "/")))
+        });
+        if pdf_search_key && app.pdf_browser.is_active_pdf() {
+            let _ = app.pdf_browser.open_search(app.egui_ctx.clone());
+        }
         if ctx.input(|i| pressed_gui(i, BindId::PrevSearchResult)) {
             *intent.borrow_mut() = Some(InputIntent::PrevSearchResult);
         } else if ctx.input(|i| pressed_gui(i, BindId::NextSearchResult)) {
@@ -877,6 +903,14 @@ fn dispatch_palette_action(
         },
         BindId::NextSearchResult => *intent.borrow_mut() = Some(InputIntent::NextSearchResult),
         BindId::PrevSearchResult => *intent.borrow_mut() = Some(InputIntent::PrevSearchResult),
+        BindId::PdfSearch => {
+            if !app.pdf_browser.open_search(app.egui_ctx.clone()) {
+                app.set_status(
+                    "PDF search is only available when viewing a PDF.".to_string(),
+                    true,
+                );
+            }
+        },
         BindId::FindInMap => *intent.borrow_mut() = Some(InputIntent::FindInMap),
         BindId::CycleViewMode => *intent.borrow_mut() = Some(InputIntent::CycleViewMode),
         BindId::CycleZoom => *intent.borrow_mut() = Some(InputIntent::CycleZoom),

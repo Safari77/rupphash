@@ -39,6 +39,7 @@ SEARCH
 Ctrl + F             : Open Advanced Search dialog
 F3                   : Jump to next search result
 Shift + F3           : Jump to previous search result
+/                    : Search text across all pages of the current PDF (Enter/F3 next, Shift+Enter/Shift+F3 prev)
 
 IMAGE VIEWING & ZOOM
 ------------------------------------------------------------------------------

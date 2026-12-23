@@ -93,6 +93,49 @@ impl ImagePlacement {
             self.uv_mat[2] * qx + self.uv_mat[3] * qy + self.uv_off[1],
         )
     }
+
+    /// Texture UV -> normalized visual quad coordinates `[0..1, 0..1]` (exact inverse of
+    /// `uv_at`, using the orthogonality of the 90°-step/flip UV matrix).
+    #[must_use]
+    pub(in crate::gui) fn uv_to_quad(&self, u: f32, v: f32) -> egui::Pos2 {
+        let du = u - self.uv_off[0];
+        let dv = v - self.uv_off[1];
+        egui::pos2(
+            self.uv_mat[0] * du + self.uv_mat[2] * dv,
+            self.uv_mat[1] * du + self.uv_mat[3] * dv,
+        )
+    }
+
+    /// Map a normalized `[0..1]` texture UV rectangle into screen space, respecting rotation,
+    /// flips, zoom, and pan.
+    #[must_use]
+    pub(in crate::gui) fn uv_rect_to_screen(
+        &self,
+        x0: f32,
+        y0: f32,
+        x1: f32,
+        y1: f32,
+    ) -> egui::Rect {
+        let corners = [
+            self.uv_to_quad(x0, y0),
+            self.uv_to_quad(x1, y0),
+            self.uv_to_quad(x0, y1),
+            self.uv_to_quad(x1, y1),
+        ];
+        let mut min_x = f32::INFINITY;
+        let mut max_x = f32::NEG_INFINITY;
+        let mut min_y = f32::INFINITY;
+        let mut max_y = f32::NEG_INFINITY;
+        for c in corners {
+            let sx = self.rect.min.x + c.x * self.rect.width();
+            let sy = self.rect.min.y + c.y * self.rect.height();
+            min_x = min_x.min(sx);
+            max_x = max_x.max(sx);
+            min_y = min_y.min(sy);
+            max_y = max_y.max(sy);
+        }
+        egui::Rect::from_min_max(egui::pos2(min_x, min_y), egui::pos2(max_x, max_y))
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

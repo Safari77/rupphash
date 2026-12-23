@@ -41,6 +41,7 @@ mod gui;
 mod hdr;
 mod keybindings;
 mod pdf_render;
+mod pdf_search;
 mod raw_exif;
 mod scanner;
 mod search_index;
