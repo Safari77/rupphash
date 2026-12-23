@@ -2253,8 +2253,8 @@ impl GuiApp {
                     self.set_status(status, false);
                 }
 
-                // Auto-pan to the active PDF search match when zoomed in, and draw match highlights
-                // + zero-contrast floating callouts on the PDF page.
+                // Auto-pan to the active PDF search match when zoomed in, draw hidden-text reveal
+                // overlays, and draw match highlights + zero-contrast floating callouts.
                 if let Some(placement) = self.last_image_placement {
                     if let Some((u, v)) = self.pdf_browser.take_pending_pan_uv(&path) {
                         let q = placement.uv_to_quad(u, v);
@@ -2262,8 +2262,15 @@ impl GuiApp {
                             egui::pos2(q.x.clamp(0.0, 1.0), q.y.clamp(0.0, 1.0));
                         ctx.request_repaint();
                     }
+                    let page0_buf = self.pixel_cache.get(&path).map(Arc::as_ref);
+                    self.pdf_browser.render_text_reveal_overlay(
+                        ui,
+                        available_rect,
+                        placement,
+                        &path,
+                        page0_buf,
+                    );
                     if self.pdf_browser.search_open {
-                        let page0_buf = self.pixel_cache.get(&path).map(Arc::as_ref);
                         self.pdf_browser.render_search_highlights(
                             ui,
                             available_rect,
@@ -2274,11 +2281,9 @@ impl GuiApp {
                     }
                 }
 
-                // PDF page browser & search bar (multi-page PDFs, or single-page PDFs when search is open)
-                // + mouse-wheel page turning on the image canvas.
-                if self.pdf_browser.is_multi_page()
-                    || (self.pdf_browser.is_active_pdf() && self.pdf_browser.search_open)
-                {
+                // PDF page browser, search, and hidden-text reveal bar (single-page & multi-page PDFs)
+                // + mouse-wheel page turning on multi-page PDFs.
+                if self.pdf_browser.is_active_pdf() {
                     let bottom_inset = if self.state.is_fullscreen { 32.0 } else { 12.0 };
                     let page0_buf = self.pixel_cache.get(&path).map(Arc::as_ref);
                     let pdf_bar_rect = self.pdf_browser.render_page_bar(

@@ -19,8 +19,8 @@ use crate::{
         image::{GpuImage, ImagePlacement, ImageSource, MAX_TEXTURE_SIDE, upload_gpu_image_8bit},
     },
     pdf_search::{
-        PageText, PdfSearchMatch, PdfSearchOptions, extract_page_text_from_doc,
-        is_match_low_contrast, search_pages,
+        PageText, PdfSearchMatch, PdfSearchOptions, WordBox, extract_page_text_from_doc,
+        extract_page_words, is_match_low_contrast, search_pages,
     },
 };
 
@@ -122,6 +122,118 @@ struct CachedTextDoc {
     last_used: u64,
 }
 
+/// Which PDF text spans are overlaid visibly on the canvas.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(super) enum TextRevealMode {
+    #[default]
+    Off,
+    /// PDF-invisible text (`3 Tr` OCR layer or transparent `alpha <= 8`).
+    PdfInvisible,
+    /// Low-contrast / zero-contrast text detected from rendered pixels (e.g. white-on-white).
+    ZeroContrast,
+    /// Either PDF-invisible or zero-contrast text.
+    HiddenBoth,
+    /// All extracted PDF text (both visible and invisible).
+    AllText,
+}
+
+impl TextRevealMode {
+    #[must_use]
+    pub(super) fn next(self) -> Self {
+        match self {
+            Self::Off => Self::PdfInvisible,
+            Self::PdfInvisible => Self::ZeroContrast,
+            Self::ZeroContrast => Self::HiddenBoth,
+            Self::HiddenBoth => Self::AllText,
+            Self::AllText => Self::Off,
+        }
+    }
+
+    #[must_use]
+    pub(super) fn label(self) -> &'static str {
+        match self {
+            Self::Off => "Text: Off",
+            Self::PdfInvisible => "Text: PDF-inv",
+            Self::ZeroContrast => "Text: 0-contrast",
+            Self::HiddenBoth => "Text: Hidden",
+            Self::AllText => "Text: All",
+        }
+    }
+
+    #[must_use]
+    pub(super) fn tooltip(self) -> &'static str {
+        match self {
+            Self::Off => {
+                "Reveal hidden PDF text (click to cycle: PDF-inv → 0-contrast → Hidden → All)"
+            },
+            Self::PdfInvisible => {
+                "Showing PDF-invisible text (3 Tr / alpha=0) • Click for 0-contrast, right-click for Off"
+            },
+            Self::ZeroContrast => {
+                "Showing zero-contrast text (e.g. white-on-white) • Click for Hidden (both), right-click for Off"
+            },
+            Self::HiddenBoth => {
+                "Showing PDF-invisible + zero-contrast text • Click for All text, right-click for Off"
+            },
+            Self::AllText => "Showing all extracted PDF text • Click for Off",
+        }
+    }
+
+    #[must_use]
+    pub(super) fn matches(self, invisible_draw: bool, low_contrast: bool) -> bool {
+        match self {
+            Self::Off => false,
+            Self::PdfInvisible => invisible_draw,
+            Self::ZeroContrast => low_contrast,
+            Self::HiddenBoth => invisible_draw || low_contrast,
+            Self::AllText => true,
+        }
+    }
+}
+
+/// Visual presentation style for revealed PDF text overlays.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(super) enum TextRevealStyle {
+    /// High-contrast text on a semi-transparent dark backing pill.
+    #[default]
+    Pill,
+    /// Colored text + thin dashed bounding box with transparent fill.
+    Box,
+}
+
+impl TextRevealStyle {
+    #[must_use]
+    pub(super) fn toggle(self) -> Self {
+        match self {
+            Self::Pill => Self::Box,
+            Self::Box => Self::Pill,
+        }
+    }
+
+    #[must_use]
+    pub(super) fn label(self) -> &'static str {
+        match self {
+            Self::Pill => "Pill",
+            Self::Box => "Box",
+        }
+    }
+
+    #[must_use]
+    pub(super) fn tooltip(self) -> &'static str {
+        match self {
+            Self::Pill => "Dark backing pill style — click to switch to colored text + dashed box",
+            Self::Box => "Colored text + dashed box style — click to switch to dark backing pill",
+        }
+    }
+}
+
+struct CachedRevealWords {
+    path: PathBuf,
+    page_idx: usize,
+    had_pixels: bool,
+    words: Vec<(WordBox, bool)>,
+}
+
 /// Manages multi-page PDF browsing and in-document text search in the GUI, backed by a
 /// shared two-tier (CPU RAM + VRAM) true-LRU render cache and a session text-index LRU cache.
 pub(super) struct PdfBrowserState {
@@ -132,6 +244,7 @@ pub(super) struct PdfBrowserState {
     vram_used_bytes: usize,
     access_tick: u64,
     active_path: Option<PathBuf>,
+    active_file_id: Option<u128>,
     page_count: Option<usize>,
     current_page: usize,
     last_shown_page: Option<usize>,
@@ -162,6 +275,11 @@ pub(super) struct PdfBrowserState {
     active_match_idx: Option<usize>,
     active_match_is_hidden: bool,
     pending_pan_target: Option<(usize, (f32, f32))>,
+    // --- Invisible/hidden text reveal overlay (remembered in memory per unique_file_id) ---
+    reveal_mode: TextRevealMode,
+    reveal_style: TextRevealStyle,
+    reveal_prefs_by_file_id: HashMap<u128, (TextRevealMode, TextRevealStyle)>,
+    cached_reveal_words: Option<CachedRevealWords>,
     #[cfg(test)]
     render_responses_received: usize,
     #[cfg(test)]
@@ -190,6 +308,7 @@ impl PdfBrowserState {
             vram_used_bytes: 0,
             access_tick: 0,
             active_path: None,
+            active_file_id: None,
             page_count: None,
             current_page: 0,
             last_shown_page: None,
@@ -219,6 +338,10 @@ impl PdfBrowserState {
             active_match_idx: None,
             active_match_is_hidden: false,
             pending_pan_target: None,
+            reveal_mode: TextRevealMode::Off,
+            reveal_style: TextRevealStyle::Pill,
+            reveal_prefs_by_file_id: HashMap::new(),
+            cached_reveal_words: None,
             #[cfg(test)]
             render_responses_received: 0,
             #[cfg(test)]
@@ -424,19 +547,40 @@ impl PdfBrowserState {
         }
     }
 
-    /// Sync active PDF state whenever the selected file changes, preserving rendered pages
-    /// and extracted text indices in the shared session LRU caches.
-    pub(super) fn observe_current(&mut self, path: Option<&Path>, egui_ctx: Option<egui::Context>) {
+    /// Sync active PDF state whenever the selected file changes, preserving rendered pages,
+    /// extracted text indices, and per-`unique_file_id` text-reveal preferences in memory.
+    pub(super) fn observe_current(
+        &mut self,
+        path: Option<&Path>,
+        unique_file_id: Option<u128>,
+        egui_ctx: Option<egui::Context>,
+    ) {
         let target_pdf = path.filter(|p| is_pdf_path(p));
+        let clean_file_id = unique_file_id.filter(|&id| id != 0);
         if self.active_path.as_deref() == target_pdf {
+            if self.active_file_id.is_none() && clean_file_id.is_some() {
+                self.active_file_id = clean_file_id;
+                if let Some(id) = clean_file_id
+                    && let Some(&(mode, style)) = self.reveal_prefs_by_file_id.get(&id)
+                {
+                    self.reveal_mode = mode;
+                    self.reveal_style = style;
+                    if self.reveal_mode != TextRevealMode::Off {
+                        self.ensure_text_extraction();
+                    }
+                }
+            }
             return;
         }
 
-        // Remember last viewed page for the outgoing multi-page PDF.
+        // Remember outgoing PDF's page position and text-reveal preference in memory.
         if let Some(prev_path) = self.active_path.take()
             && self.page_count.is_some_and(|n| n > 1)
         {
             self.remember_page(prev_path, self.current_page);
+        }
+        if let Some(prev_id) = self.active_file_id.take() {
+            self.remember_reveal_pref(prev_id, self.reveal_mode, self.reveal_style);
         }
 
         self.page_count = None;
@@ -454,11 +598,18 @@ impl PdfBrowserState {
         self.active_match_idx = None;
         self.active_match_is_hidden = false;
         self.pending_pan_target = None;
+        self.cached_reveal_words = None;
 
         if let Some(pdf_path) = target_pdf {
             let owned = pdf_path.to_path_buf();
             self.current_page = self.last_page_by_path.get(&owned).copied().unwrap_or(0);
             self.active_path = Some(owned.clone());
+            self.active_file_id = clean_file_id;
+            let (mode, style) = clean_file_id
+                .and_then(|id| self.reveal_prefs_by_file_id.get(&id).copied())
+                .unwrap_or((TextRevealMode::Off, TextRevealStyle::Pill));
+            self.reveal_mode = mode;
+            self.reveal_style = style;
             self.ensure_worker(egui_ctx);
 
             if let Some(&known_count) = self.page_count_by_path.get(&owned) {
@@ -475,15 +626,53 @@ impl PdfBrowserState {
                 let _ = tx.send(WorkerCommand::Open { path: owned });
             }
 
-            // If search bar was kept open while switching between PDFs, lazily index & search the
-            // newly selected PDF too.
-            if self.search_open {
+            if self.search_open || self.reveal_mode != TextRevealMode::Off {
                 self.ensure_text_extraction();
+            }
+            if self.search_open {
                 self.recompute_search(false, None);
             }
         } else {
             self.current_page = 0;
             self.search_open = false;
+            self.reveal_mode = TextRevealMode::Off;
+            self.reveal_style = TextRevealStyle::Pill;
+        }
+    }
+
+    fn remember_reveal_pref(
+        &mut self,
+        file_id: u128,
+        mode: TextRevealMode,
+        style: TextRevealStyle,
+    ) {
+        if mode == TextRevealMode::Off && style == TextRevealStyle::Pill {
+            self.reveal_prefs_by_file_id.remove(&file_id);
+            return;
+        }
+        if self.reveal_prefs_by_file_id.len() >= MAX_REMEMBERED_FILES
+            && !self.reveal_prefs_by_file_id.contains_key(&file_id)
+        {
+            self.reveal_prefs_by_file_id.clear();
+        }
+        self.reveal_prefs_by_file_id.insert(file_id, (mode, style));
+    }
+
+    fn set_reveal_mode(&mut self, mode: TextRevealMode, egui_ctx: Option<egui::Context>) {
+        self.reveal_mode = mode;
+        if let Some(id) = self.active_file_id {
+            self.remember_reveal_pref(id, self.reveal_mode, self.reveal_style);
+        }
+        if mode != TextRevealMode::Off && self.active_path.is_some() {
+            self.ensure_worker(egui_ctx);
+            self.ensure_text_extraction();
+        }
+    }
+
+    fn toggle_reveal_style(&mut self) {
+        self.reveal_style = self.reveal_style.toggle();
+        if let Some(id) = self.active_file_id {
+            self.remember_reveal_pref(id, self.reveal_mode, self.reveal_style);
         }
     }
 
@@ -767,6 +956,9 @@ impl PdfBrowserState {
                     self.evict_ram();
                     self.evict_vram();
                     if is_active_doc {
+                        if page_idx == self.current_page {
+                            self.cached_reveal_words = None;
+                        }
                         need_repaint = true;
                     }
                 },
@@ -803,6 +995,9 @@ impl PdfBrowserState {
                     }
                     self.evict_text_cache();
                     if self.active_path.as_deref() == Some(path.as_path()) {
+                        if page_idx == self.current_page {
+                            self.cached_reveal_words = None;
+                        }
                         active_text_updated = true;
                         need_repaint = true;
                     }
@@ -821,6 +1016,7 @@ impl PdfBrowserState {
                     entry.last_used = tick;
                     self.evict_text_cache();
                     if self.active_path.as_deref() == Some(path.as_path()) {
+                        self.cached_reveal_words = None;
                         active_text_updated = true;
                         need_repaint = true;
                     }
@@ -1068,6 +1264,148 @@ impl PdfBrowserState {
         if net_steps != 0 { self.step_pages(net_steps) } else { false }
     }
 
+    /// Paint word-level overlays revealing hidden/invisible (or all) PDF text on the active page.
+    pub(super) fn render_text_reveal_overlay(
+        &mut self,
+        ui: &mut egui::Ui,
+        available_rect: egui::Rect,
+        placement: ImagePlacement,
+        path: &Path,
+        page0_pixels: Option<&DecodedPixelBuffer>,
+    ) {
+        if self.reveal_mode == TextRevealMode::Off || self.active_path.as_deref() != Some(path) {
+            return;
+        }
+
+        let cur_page = self.current_page;
+        let active_color_img: Option<&egui::ColorImage> = if cur_page == 0 {
+            page0_pixels.and_then(|b| match b {
+                DecodedPixelBuffer::Srgb8(img) => Some(img),
+                DecodedPixelBuffer::Deep { .. } => None,
+            })
+        } else {
+            self.ram_pages.get(&(path.to_path_buf(), cur_page)).and_then(|ram| {
+                match ram.pixels.as_ref() {
+                    DecodedPixelBuffer::Srgb8(img) => Some(img),
+                    DecodedPixelBuffer::Deep { .. } => None,
+                }
+            })
+        };
+        let had_pixels = active_color_img.is_some();
+
+        let cache_valid = self.cached_reveal_words.as_ref().is_some_and(|c| {
+            c.path == path && c.page_idx == cur_page && c.had_pixels == had_pixels
+        });
+        if !cache_valid {
+            let Some(page_text) = self
+                .text_cache
+                .get(path)
+                .and_then(|doc| doc.pages.get(cur_page))
+                .and_then(Option::as_ref)
+            else {
+                return;
+            };
+            let words = extract_page_words(page_text)
+                .into_iter()
+                .map(|w| {
+                    let low_contrast =
+                        active_color_img.is_some_and(|img| is_match_low_contrast(img, &[w.rect]));
+                    (w, low_contrast)
+                })
+                .collect();
+            self.cached_reveal_words = Some(CachedRevealWords {
+                path: path.to_path_buf(),
+                page_idx: cur_page,
+                had_pixels,
+                words,
+            });
+        }
+
+        let Some(ref cached) = self.cached_reveal_words else {
+            return;
+        };
+
+        let painter = ui.painter().with_clip_rect(available_rect);
+        let mode = self.reveal_mode;
+        let style = self.reveal_style;
+
+        for (word, low_contrast) in &cached.words {
+            if !mode.matches(word.invisible_draw, *low_contrast) {
+                continue;
+            }
+            let screen_rect =
+                placement.uv_rect_to_screen(word.rect.x0, word.rect.y0, word.rect.x1, word.rect.y1);
+            if !screen_rect.intersects(available_rect) || screen_rect.height() < 2.0 {
+                continue;
+            }
+
+            let accent = if word.invisible_draw {
+                egui::Color32::from_rgb(95, 235, 255)
+            } else if *low_contrast {
+                egui::Color32::from_rgb(255, 210, 75)
+            } else {
+                egui::Color32::from_rgb(140, 245, 165)
+            };
+
+            let font_size = (screen_rect.height() * 0.78).clamp(8.0, 42.0);
+            let font_id = egui::FontId::monospace(font_size);
+
+            match style {
+                TextRevealStyle::Pill => {
+                    let galley = painter.layout_no_wrap(word.text.clone(), font_id, accent);
+                    let pad = egui::vec2(3.0, 1.0);
+                    let pill_w = screen_rect.width().max(galley.size().x + pad.x * 2.0);
+                    let pill_h = screen_rect.height().max(galley.size().y + pad.y * 2.0);
+                    let pill_rect = egui::Rect::from_center_size(
+                        screen_rect.center(),
+                        egui::vec2(pill_w, pill_h),
+                    );
+                    painter.rect(
+                        pill_rect,
+                        3.0,
+                        egui::Color32::from_rgba_unmultiplied(16, 18, 24, 212),
+                        egui::Stroke::new(
+                            1.0,
+                            egui::Color32::from_rgba_unmultiplied(
+                                accent.r(),
+                                accent.g(),
+                                accent.b(),
+                                180,
+                            ),
+                        ),
+                        egui::StrokeKind::Inside,
+                    );
+                    let text_pos = egui::pos2(
+                        pill_rect.min.x + (pill_rect.width() - galley.size().x) * 0.5,
+                        pill_rect.min.y + (pill_rect.height() - galley.size().y) * 0.5,
+                    );
+                    painter.galley(text_pos, galley, accent);
+                },
+                TextRevealStyle::Box => {
+                    draw_dashed_rect(
+                        &painter,
+                        screen_rect.expand(1.0),
+                        egui::Stroke::new(1.0, accent),
+                        4.0,
+                        3.0,
+                    );
+                    let shadow = painter.layout_no_wrap(
+                        word.text.clone(),
+                        font_id.clone(),
+                        egui::Color32::from_black_alpha(190),
+                    );
+                    let galley = painter.layout_no_wrap(word.text.clone(), font_id, accent);
+                    let text_pos = egui::pos2(
+                        screen_rect.min.x,
+                        screen_rect.min.y + (screen_rect.height() - galley.size().y) * 0.5,
+                    );
+                    painter.galley(text_pos + egui::vec2(1.0, 1.0), shadow, egui::Color32::BLACK);
+                    painter.galley(text_pos, galley, accent);
+                },
+            }
+        }
+    }
+
     /// Paint yellow/orange highlight boxes for search matches on the current page, plus a
     /// floating high-contrast callout above the active match when zero-contrast/hidden text
     /// is detected.
@@ -1183,9 +1521,9 @@ impl PdfBrowserState {
         }
     }
 
-    /// Render the floating bottom-center PDF page bar and/or inline PDF search bar.
+    /// Render the floating bottom-center PDF bar (shown on both single-page and multi-page PDFs)
+    /// and/or inline PDF search bar.
     ///
-    /// Shown on multi-page PDFs (`page_count > 1`) and on single-page PDFs while search is open.
     /// Returns the bar's screen rect so canvas drag/pan/Peek-A ignores clicks on the controls.
     pub(super) fn render_page_bar(
         &mut self,
@@ -1196,10 +1534,6 @@ impl PdfBrowserState {
     ) -> Option<egui::Rect> {
         let path = self.active_path.clone()?;
         let is_multi = self.page_count.is_some_and(|n| n > 1);
-        if !is_multi && !self.search_open {
-            self.search_input_focused = false;
-            return None;
-        }
 
         let total = self.page_count.unwrap_or(1);
         let cur = self.current_page;
@@ -1224,6 +1558,8 @@ impl PdfBrowserState {
         let mut step_dir: Option<bool> = None;
         let mut close_search = false;
         let mut toggle_search = false;
+        let mut next_reveal_mode: Option<TextRevealMode> = None;
+        let mut toggle_style = false;
 
         let active_snippet = if self.search_open {
             self.active_match_idx.and_then(|idx| self.search_matches.get(idx)).map(|m| {
@@ -1432,10 +1768,10 @@ impl PdfBrowserState {
                                 self.search_input_focused = false;
                             }
 
-                            if is_multi {
-                                ui.horizontal(|ui| {
-                                    ui.spacing_mut().item_spacing.x = 4.0;
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 4.0;
 
+                                if is_multi {
                                     if ui
                                         .add_enabled(can_prev, egui::Button::new("|<").small())
                                         .on_hover_text("First page")
@@ -1522,24 +1858,62 @@ impl PdfBrowserState {
                                     }
 
                                     ui.separator();
+                                }
 
-                                    let find_label = egui::RichText::new("Find").monospace().size(11.0);
-                                    let find_btn = if self.search_open {
-                                        egui::Button::new(find_label.color(egui::Color32::BLACK))
-                                            .fill(egui::Color32::from_rgb(255, 195, 70))
-                                            .small()
-                                    } else {
-                                        egui::Button::new(find_label).small()
-                                    };
+                                let find_label = egui::RichText::new("Find").monospace().size(11.0);
+                                let find_btn = if self.search_open {
+                                    egui::Button::new(find_label.color(egui::Color32::BLACK))
+                                        .fill(egui::Color32::from_rgb(255, 195, 70))
+                                        .small()
+                                } else {
+                                    egui::Button::new(find_label).small()
+                                };
+                                if ui
+                                    .add(find_btn)
+                                    .on_hover_text("Search inside PDF (/)")
+                                    .clicked()
+                                {
+                                    toggle_search = true;
+                                }
+
+                                let reveal_active = self.reveal_mode != TextRevealMode::Off;
+                                let reveal_label = egui::RichText::new(self.reveal_mode.label())
+                                    .monospace()
+                                    .size(11.0);
+                                let reveal_btn = if reveal_active {
+                                    egui::Button::new(reveal_label.color(egui::Color32::BLACK))
+                                        .fill(egui::Color32::from_rgb(95, 225, 245))
+                                        .small()
+                                } else {
+                                    egui::Button::new(reveal_label).small()
+                                };
+                                let reveal_resp =
+                                    ui.add(reveal_btn).on_hover_text(self.reveal_mode.tooltip());
+                                if reveal_resp.clicked() {
+                                    next_reveal_mode = Some(self.reveal_mode.next());
+                                } else if reveal_resp.secondary_clicked() && reveal_active {
+                                    next_reveal_mode = Some(TextRevealMode::Off);
+                                }
+
+                                if reveal_active {
+                                    let style_label =
+                                        egui::RichText::new(self.reveal_style.label())
+                                            .monospace()
+                                            .size(11.0);
                                     if ui
-                                        .add(find_btn)
-                                        .on_hover_text("Search inside PDF (/)")
+                                        .add(egui::Button::new(style_label).small())
+                                        .on_hover_text(self.reveal_style.tooltip())
                                         .clicked()
                                     {
-                                        toggle_search = true;
+                                        toggle_style = true;
                                     }
-                                });
-                            }
+                                    if !self.search_open
+                                        && (indexing_progress.is_some() || indexing_pending)
+                                    {
+                                        ui.add(egui::Spinner::new().size(11.0));
+                                    }
+                                }
+                            });
                         });
                     });
             });
@@ -1559,6 +1933,13 @@ impl PdfBrowserState {
             if let Some(forward) = step_dir {
                 let _ = self.step_match(forward);
             }
+        }
+
+        if let Some(mode) = next_reveal_mode {
+            self.set_reveal_mode(mode, Some(ui.ctx().clone()));
+        }
+        if toggle_style {
+            self.toggle_reveal_style();
         }
 
         if let Some(target) = requested_page {
@@ -1604,10 +1985,11 @@ impl PdfBrowserState {
             self.active_match_idx = None;
             self.active_match_is_hidden = false;
             self.pending_pan_target = None;
+            self.cached_reveal_words = None;
             if let Some(ref tx) = self.cmd_tx {
                 let _ = tx.send(WorkerCommand::Invalidate { path: path.to_path_buf() });
                 let _ = tx.send(WorkerCommand::Open { path: path.to_path_buf() });
-                if self.search_open {
+                if self.search_open || self.reveal_mode != TextRevealMode::Off {
                     let _ = tx.send(WorkerCommand::ExtractText { path: path.to_path_buf() });
                     self.text_in_flight.insert(path.to_path_buf());
                 }
@@ -1667,6 +2049,7 @@ impl PdfBrowserState {
     /// Clear all cached pages, text indices, and worker documents (e.g. on directory change).
     pub(super) fn clear(&mut self) {
         self.active_path = None;
+        self.active_file_id = None;
         self.page_count = None;
         self.current_page = 0;
         self.last_shown_page = None;
@@ -1693,10 +2076,53 @@ impl PdfBrowserState {
         self.active_match_idx = None;
         self.active_match_is_hidden = false;
         self.pending_pan_target = None;
+        self.reveal_mode = TextRevealMode::Off;
+        self.reveal_style = TextRevealStyle::Pill;
+        self.cached_reveal_words = None;
         if let Some(ref tx) = self.cmd_tx {
             let _ = tx.send(WorkerCommand::Clear);
         }
     }
+}
+
+fn draw_dashed_segment(
+    painter: &egui::Painter,
+    start: egui::Pos2,
+    end: egui::Pos2,
+    stroke: egui::Stroke,
+    dash: f32,
+    gap: f32,
+) {
+    let delta = end - start;
+    let total = delta.length();
+    if total <= f32::EPSILON {
+        return;
+    }
+    let dir = delta / total;
+    let step = (dash + gap).max(1.0);
+    let mut dist = 0.0;
+    while dist < total {
+        let seg_end = (dist + dash).min(total);
+        painter.line_segment([start + dir * dist, start + dir * seg_end], stroke);
+        dist += step;
+    }
+}
+
+fn draw_dashed_rect(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    stroke: egui::Stroke,
+    dash: f32,
+    gap: f32,
+) {
+    let tl = rect.left_top();
+    let tr = rect.right_top();
+    let br = rect.right_bottom();
+    let bl = rect.left_bottom();
+    draw_dashed_segment(painter, tl, tr, stroke, dash, gap);
+    draw_dashed_segment(painter, tr, br, stroke, dash, gap);
+    draw_dashed_segment(painter, br, bl, stroke, dash, gap);
+    draw_dashed_segment(painter, bl, tl, stroke, dash, gap);
 }
 
 fn cap_color_image_to_max_texture(mut color_image: egui::ColorImage) -> egui::ColorImage {
@@ -2170,7 +2596,7 @@ mod tests {
 
         let egui_ctx = egui::Context::default();
         let mut browser = PdfBrowserState::with_budgets(PdfConfig::default(), 64 * 1024, 1600);
-        browser.observe_current(Some(&pdf_path), Some(egui_ctx.clone()));
+        browser.observe_current(Some(&pdf_path), Some(101), Some(egui_ctx.clone()));
 
         let deadline = Instant::now() + Duration::from_secs(5);
         while browser.page_count().is_none() && Instant::now() < deadline {
@@ -2209,9 +2635,9 @@ mod tests {
         assert!(browser.vram_pages.contains_key(&(pdf_path.clone(), 1)));
 
         let other = dir.path().join("other.png");
-        browser.observe_current(Some(&other), Some(egui_ctx.clone()));
+        browser.observe_current(Some(&other), Some(202), Some(egui_ctx.clone()));
         assert!(!browser.is_multi_page());
-        browser.observe_current(Some(&pdf_path), Some(egui_ctx.clone()));
+        browser.observe_current(Some(&pdf_path), Some(101), Some(egui_ctx.clone()));
         assert_eq!(browser.current_page(), 1);
         assert_eq!(
             browser.resolve_display_source(&egui_ctx, None, &pdf_path, false).map(|(i, _)| i),
@@ -2287,7 +2713,7 @@ mod tests {
 
         let egui_ctx = egui::Context::default();
         let mut browser = PdfBrowserState::new(PdfConfig::default());
-        browser.observe_current(Some(&pdf_path), Some(egui_ctx.clone()));
+        browser.observe_current(Some(&pdf_path), Some(101), Some(egui_ctx.clone()));
 
         let deadline = Instant::now() + Duration::from_secs(5);
         while browser.page_count().is_none() && Instant::now() < deadline {
@@ -2321,12 +2747,70 @@ mod tests {
 
         // Switching away and returning reuses cached text without re-extracting.
         let other = dir.path().join("other.png");
-        browser.observe_current(Some(&other), Some(egui_ctx.clone()));
-        browser.observe_current(Some(&pdf_path), Some(egui_ctx.clone()));
+        browser.observe_current(Some(&other), Some(202), Some(egui_ctx.clone()));
+        browser.observe_current(Some(&pdf_path), Some(101), Some(egui_ctx.clone()));
         assert!(browser.open_search(Some(egui_ctx.clone())));
         thread::sleep(Duration::from_millis(40));
         browser.poll_results(&egui_ctx);
         assert_eq!(browser.text_pages_extracted, 2);
         Ok(())
+    }
+
+    #[test]
+    fn text_reveal_modes_styles_and_per_file_id_memory() {
+        // Verify 5-mode cycle order.
+        let mut m = TextRevealMode::Off;
+        let mut seen = Vec::new();
+        for _ in 0..5 {
+            seen.push(m);
+            m = m.next();
+        }
+        assert_eq!(
+            seen,
+            vec![
+                TextRevealMode::Off,
+                TextRevealMode::PdfInvisible,
+                TextRevealMode::ZeroContrast,
+                TextRevealMode::HiddenBoth,
+                TextRevealMode::AllText,
+            ]
+        );
+        assert_eq!(m, TextRevealMode::Off);
+
+        // Verify filter truth table across (invisible_draw, low_contrast).
+        assert!(!TextRevealMode::Off.matches(true, true));
+        assert!(TextRevealMode::PdfInvisible.matches(true, false));
+        assert!(!TextRevealMode::PdfInvisible.matches(false, true));
+        assert!(TextRevealMode::ZeroContrast.matches(false, true));
+        assert!(!TextRevealMode::ZeroContrast.matches(true, false));
+        assert!(TextRevealMode::HiddenBoth.matches(true, false));
+        assert!(TextRevealMode::HiddenBoth.matches(false, true));
+        assert!(!TextRevealMode::HiddenBoth.matches(false, false));
+        assert!(TextRevealMode::AllText.matches(false, false));
+
+        // Verify per-PDF in-memory persistence keyed by unique_file_id (survives renames).
+        let mut browser = PdfBrowserState::new(PdfConfig::default());
+        let pdf_a = PathBuf::from("a.pdf");
+        let pdf_a_renamed = PathBuf::from("a_renamed.pdf");
+        let pdf_b = PathBuf::from("b.pdf");
+
+        browser.observe_current(Some(&pdf_a), Some(111), None);
+        assert_eq!(browser.reveal_mode, TextRevealMode::Off);
+        assert_eq!(browser.reveal_style, TextRevealStyle::Pill);
+
+        browser.set_reveal_mode(TextRevealMode::HiddenBoth, None);
+        browser.toggle_reveal_style();
+        assert_eq!(browser.reveal_mode, TextRevealMode::HiddenBoth);
+        assert_eq!(browser.reveal_style, TextRevealStyle::Box);
+
+        // Switching to a different PDF starts at Off + Pill.
+        browser.observe_current(Some(&pdf_b), Some(222), None);
+        assert_eq!(browser.reveal_mode, TextRevealMode::Off);
+        assert_eq!(browser.reveal_style, TextRevealStyle::Pill);
+
+        // Returning to PDF A (even with a new path) restores HiddenBoth + Box via file_id 111.
+        browser.observe_current(Some(&pdf_a_renamed), Some(111), None);
+        assert_eq!(browser.reveal_mode, TextRevealMode::HiddenBoth);
+        assert_eq!(browser.reveal_style, TextRevealStyle::Box);
     }
 }

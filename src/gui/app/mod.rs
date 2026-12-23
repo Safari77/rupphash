@@ -623,7 +623,17 @@ impl eframe::App for GuiApp {
 
         // --- RENDER ---
         let current_image_path = self.state.get_current_image_path().cloned();
-        self.pdf_browser.observe_current(current_image_path.as_deref(), self.egui_ctx.clone());
+        let current_file_id = self
+            .state
+            .groups
+            .get(self.state.current_group_idx)
+            .and_then(|g| g.get(self.state.current_file_idx))
+            .map(|f| f.unique_file_id);
+        self.pdf_browser.observe_current(
+            current_image_path.as_deref(),
+            current_file_id,
+            self.egui_ctx.clone(),
+        );
         if self.compare.observe_current(current_image_path.as_deref(), Instant::now())
             && self.compare.mode == crate::gui::compare::DiffMode::SwitchPulse
         {

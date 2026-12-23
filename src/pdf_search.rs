@@ -68,6 +68,15 @@ pub struct PdfSearchOptions {
     pub skip_hidden: bool,
 }
 
+/// A single word extracted from a PDF page with its merged normalized bounding box.
+#[derive(Debug, Clone)]
+pub struct WordBox {
+    pub text: String,
+    pub rect: NormRect,
+    /// True when every glyph in the word was drawn invisibly (e.g. `3 Tr` OCR or alpha == 0).
+    pub invisible_draw: bool,
+}
+
 /// A single search match within a PDF document.
 #[derive(Debug, Clone)]
 pub struct PdfSearchMatch {
@@ -353,6 +362,41 @@ fn build_snippet(text: &str, start: usize, end: usize) -> (String, String, Strin
     (before_trimmed, matched, after_trimmed)
 }
 
+/// Group `PageText` glyph spans into word-level bounding boxes, breaking on whitespace,
+/// visibility transitions, or large visual jumps across columns/lines.
+#[must_use]
+pub fn extract_page_words(page: &PageText) -> Vec<WordBox> {
+    let mut words = Vec::new();
+    let mut cur: Option<(usize, usize, NormRect, bool)> = None;
+
+    let flush = |cur: &mut Option<(usize, usize, NormRect, bool)>, words: &mut Vec<WordBox>| {
+        if let Some((start, end, rect, invisible_draw)) = cur.take()
+            && let Some(raw) = page.text.get(start..end)
+        {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                words.push(WordBox { text: trimmed.to_string(), rect, invisible_draw });
+            }
+        }
+    };
+
+    for span in &page.spans {
+        let can_merge = cur.is_some_and(|(_, cur_end, _, cur_inv)| {
+            cur_end == span.byte_start && cur_inv == span.invisible
+        });
+
+        if can_merge && let Some((_, ref mut cur_end, ref mut cur_rect, _)) = cur {
+            *cur_end = span.byte_end;
+            *cur_rect = cur_rect.union(span.rect);
+        } else {
+            flush(&mut cur, &mut words);
+            cur = Some((span.byte_start, span.byte_end, span.rect, span.invisible));
+        }
+    }
+    flush(&mut cur, &mut words);
+    words
+}
+
 /// Search extracted pages for `query` under `options`.
 ///
 /// Returns `Ok(vec![])` for empty queries, or `Err(message)` if `options.regex` is true and
@@ -629,5 +673,22 @@ mod tests {
         color_pixels[16 * 32 + 16] = egui::Color32::from_rgb(180, 50, 0);
         let colored = egui::ColorImage::new([32, 32], color_pixels);
         assert!(!is_match_low_contrast(&colored, &rect));
+    }
+
+    #[test]
+    fn extract_page_words_splits_on_spaces_and_visibility_transitions() {
+        let pdf_bytes = build_text_pdf(&[
+            "BT /F1 12 Tf 10 80 Td (Hello World) Tj 3 Tr 0 -30 Td (Hidden OCR) Tj ET",
+        ]);
+        let doc = crate::pdf_render::parse_pdf(pdf_bytes).unwrap();
+        let page = extract_page_text_from_doc(&doc, 0).unwrap();
+        let words = extract_page_words(&page);
+
+        let pairs: Vec<(&str, bool)> =
+            words.iter().map(|w| (w.text.as_str(), w.invisible_draw)).collect();
+        assert_eq!(
+            pairs,
+            vec![("Hello", false), ("World", false), ("Hidden", true), ("OCR", true)]
+        );
     }
 }
