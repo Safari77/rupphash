@@ -125,6 +125,7 @@ impl GuiApp {
             self.compare.clear_paths();
             self.batch_rename.clear_tags();
             self.batch_rename.clear_preview_cache();
+            self.pdf_browser.clear();
 
             // Background directory scanning with batch database lookups
             let sort_order = self.view_mode_sort.clone().unwrap_or_else(|| "name".to_string());
@@ -695,6 +696,7 @@ impl GuiApp {
             self.compare.clear_paths();
             self.batch_rename.clear_tags();
             self.batch_rename.clear_preview_cache();
+            self.pdf_browser.clear();
             self.state.is_loading = count > 0;
             self.cache_dirty = true;
             self.last_preload_pos = None;
@@ -703,6 +705,7 @@ impl GuiApp {
             self.state.marked_for_deletion.clear();
             self.batch_rename.clear_tags();
             self.batch_rename.clear_preview_cache();
+            self.pdf_browser.clear();
             self.state.is_loading = true;
         }
     }

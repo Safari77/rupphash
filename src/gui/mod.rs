@@ -10,6 +10,7 @@ mod gpu_tools;
 pub mod image;
 mod pair_diff;
 mod palette;
+mod pdf_browser;
 mod shadow_enhance;
 mod sharpness;
 mod similar;

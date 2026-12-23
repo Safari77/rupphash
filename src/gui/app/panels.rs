@@ -240,9 +240,15 @@ impl GuiApp {
                     String::new()
                 };
 
+                let pdf_page_status = self
+                    .pdf_browser
+                    .status_info_for(current_image_path)
+                    .map(|(cur, total)| format!(" | Page {cur}/{total}"))
+                    .unwrap_or_default();
+
                 ui.horizontal(|ui| {
                     ui.label(format!(
-                        "W: {}{} | Z: Zoom{}{}{}{}{}{}{}{}{}{}{}{}{}{}{}",
+                        "W: {}{} | Z: Zoom{}{}{}{}{}{}{}{}{}{}{}{}{}{}{}{}",
                         mode_str,
                         extra,
                         rel_tag,
@@ -259,7 +265,8 @@ impl GuiApp {
                         eye_status,
                         stack_status,
                         compare_status,
-                        tags_status
+                        tags_status,
+                        pdf_page_status
                     ));
                     ui.separator();
                     ui.label(pos_str);
@@ -1876,7 +1883,75 @@ impl GuiApp {
                             None
                         };
 
-                        if let Some(src) = forensics_src.or(shadow_src) {
+                        let pdf_secondary = self.pdf_browser.is_browsing_secondary_page(&path);
+                        let pdf_display_idx = if pdf_secondary {
+                            self.pdf_browser.display_page_for(&path).map(|(idx, _)| idx)
+                        } else {
+                            None
+                        };
+                        if pdf_secondary
+                            && need_gpu
+                            && let Some(idx) = pdf_display_idx
+                        {
+                            self.pdf_browser.ensure_gpu_uploaded(self.render_state.as_ref(), idx);
+                        }
+                        let pdf_secondary_src = if pdf_secondary {
+                            self.pdf_browser.display_page_for(&path).map(|(idx, entry)| {
+                                let src = if need_gpu && let Some(ref gpu) = entry.gpu {
+                                    crate::gui::image::ImageSource::Gpu {
+                                        bind_group: gpu.bind_group.clone(),
+                                        size: gpu.size,
+                                    }
+                                } else {
+                                    crate::gui::image::ImageSource::Egui {
+                                        id: entry.texture.id(),
+                                        size: entry.texture.resolution_vec2(),
+                                    }
+                                };
+                                (idx, src)
+                            })
+                        } else {
+                            None
+                        };
+                        let pdf_secondary_err = if pdf_secondary && pdf_secondary_src.is_none() {
+                            self.pdf_browser.current_page_error().map(str::to_string)
+                        } else {
+                            None
+                        };
+
+                        if let Some((shown_idx, src)) = pdf_secondary_src {
+                            self.pdf_browser.note_displayed_page(shown_idx);
+                            let cmp = if matches!(src, crate::gui::image::ImageSource::Gpu { .. }) {
+                                compare_params
+                            } else {
+                                None
+                            };
+                            crate::gui::image::render_image_texture(
+                                self,
+                                ui,
+                                src,
+                                available_rect,
+                                current_group_idx,
+                                cmp,
+                            );
+                        } else if let Some(err_msg) = pdf_secondary_err {
+                            ui.centered_and_justified(|ui| {
+                                ui.vertical_centered(|ui| {
+                                    ui.add_space(20.0);
+                                    ui.label(
+                                        egui::RichText::new("⚠ Failed to render PDF page")
+                                            .size(18.0)
+                                            .color(egui::Color32::from_rgb(255, 160, 0)),
+                                    );
+                                    ui.add_space(10.0);
+                                    ui.label(
+                                        egui::RichText::new(err_msg)
+                                            .size(14.0)
+                                            .color(egui::Color32::LIGHT_GRAY),
+                                    );
+                                });
+                            });
+                        } else if let Some(src) = forensics_src.or(shadow_src) {
                             crate::gui::image::render_image_texture(
                                 self,
                                 ui,
@@ -1893,6 +1968,9 @@ impl GuiApp {
                                 size: gpu.size,
                             }
                         }) {
+                            if !pdf_secondary && self.pdf_browser.is_multi_page() {
+                                self.pdf_browser.note_displayed_page(0);
+                            }
                             // 1a. GPU shader texture (10/16-bit deep or 8-bit with LUT/inspection/diff)
                             crate::gui::image::render_image_texture(
                                 self,
@@ -1908,6 +1986,9 @@ impl GuiApp {
                                 size: texture.resolution_vec2(),
                             }
                         }) {
+                            if !pdf_secondary && self.pdf_browser.is_multi_page() {
+                                self.pdf_browser.note_displayed_page(0);
+                            }
                             // 1b. 8-bit egui texture
                             crate::gui::image::render_image_texture(
                                 self,
@@ -2045,9 +2126,11 @@ impl GuiApp {
                 }
 
                 // Histogram Overlay (toggle with 'I' key)
-                if self.histogram_mode > 0 {
-                    crate::gui::image::render_histogram(self, ui, available_rect, &path);
-                }
+                let hist_rect = if self.histogram_mode > 0 {
+                    crate::gui::image::render_histogram(self, ui, available_rect, &path)
+                } else {
+                    None
+                };
 
                 // EXIF Info Overlay (toggle with 'E' key)
                 if self.show_exif {
@@ -2170,9 +2253,13 @@ impl GuiApp {
                 }
 
                 // Pixel Inspector / Eyedropper reticle & readout card
+                let eyedropper_buf = self
+                    .pdf_browser
+                    .current_page_pixels(&path)
+                    .or_else(|| self.pixel_cache.get(&path).cloned());
                 if self.gpu_tools.eyedropper != crate::gui::gpu_tools::EyedropperMode::Off
                     && let Some(placement) = self.last_image_placement
-                    && let Some(buf) = self.pixel_cache.get(&path)
+                    && let Some(ref buf) = eyedropper_buf
                     && let Some((hex, status)) = crate::gui::gpu_tools::render_eyedropper_overlay(
                         ui,
                         available_rect,
@@ -2184,6 +2271,46 @@ impl GuiApp {
                 {
                     ctx.copy_text(hex);
                     self.set_status(status, false);
+                }
+
+                // Multi-page PDF browser bar + mouse-wheel page turning on the image canvas.
+                if self.pdf_browser.is_multi_page() {
+                    let bottom_inset = if self.state.is_fullscreen { 32.0 } else { 12.0 };
+                    let pdf_bar_rect =
+                        self.pdf_browser.render_page_bar(ui, available_rect, bottom_inset);
+                    if let Some(bar_rect) = pdf_bar_rect {
+                        self.last_hud_rect = Some(match self.last_hud_rect {
+                            Some(existing) => existing.union(bar_rect),
+                            None => bar_rect,
+                        });
+                    }
+
+                    let modal_open = self.state.is_any_dialog_open()
+                        || self.show_dir_picker
+                        || self.show_move_input
+                        || self.batch_rename.dialog_open
+                        || self.batch_rename.bulk_tag.open
+                        || self.move_buckets.dialog_open
+                        || self.command_palette.open
+                        || self.shortcuts_overlay.open
+                        || self.pdf_browser.jump_input_active;
+
+                    if !modal_open {
+                        let pointer_pos = ctx.input(|i| i.pointer.hover_pos());
+                        let over_hist =
+                            pointer_pos.is_some_and(|p| hist_rect.is_some_and(|r| r.contains(p)));
+                        let over_gpu_hud = pointer_pos
+                            .is_some_and(|p| gpu_hud_rect.is_some_and(|r| r.contains(p)));
+                        let in_canvas = pointer_pos.is_some_and(|p| available_rect.contains(p))
+                            && !over_hist
+                            && !over_gpu_hud;
+                        if in_canvas {
+                            let events = ctx.input(|i| i.events.clone());
+                            if self.pdf_browser.handle_wheel_events(&events, Instant::now()) {
+                                ctx.request_repaint();
+                            }
+                        }
+                    }
                 }
             } else {
                 self.last_hud_rect = None;

@@ -205,6 +205,7 @@ impl GuiApp {
         self.batch_rename.migrate_path(old_path, new_path);
         self.move_buckets.migrate_path(old_path, new_path);
         self.thumb_grid.rename_path(old_path, new_path);
+        self.pdf_browser.migrate_renamed_path(old_path, new_path);
         self.clear_retry_state_for_path(old_path);
     }
 
@@ -215,6 +216,7 @@ impl GuiApp {
         self.forensics.remove_path(path);
         self.pair_diff.remove_path(path);
         self.thumb_grid.invalidate_path(path);
+        self.pdf_browser.invalidate_path(path);
         self.shadow_enhance.remove_path(path);
         self.animation_cache.remove(path);
         self.cached_histogram.remove(path);

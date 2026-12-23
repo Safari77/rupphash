@@ -357,21 +357,28 @@ pub fn pdf_first_page_resolution(bytes: &[u8], config: PdfConfig) -> Option<(u32
     Some((plan.width, plan.height))
 }
 
-/// Rasterize the first page of a PDF according to `config` and `mem_limit`.
-pub fn render_pdf_first_page(
-    bytes: &[u8],
+/// Parse raw PDF bytes into a reusable [`Pdf`] document.
+pub fn parse_pdf(bytes: Vec<u8>) -> Result<Pdf, String> {
+    Pdf::new(Arc::new(bytes)).map_err(|e| format!("PDF parse failed: {e:?}"))
+}
+
+/// Rasterize a specific 0-based page from an already-parsed [`Pdf`] document.
+pub fn render_pdf_page_from_doc(
+    pdf: &Pdf,
+    page_index: usize,
     config: PdfConfig,
     mem_limit: u64,
 ) -> Result<image::DynamicImage, String> {
-    let pdf_data = Arc::new(bytes.to_vec());
-    let pdf = Pdf::new(pdf_data).map_err(|e| format!("PDF parse failed: {e:?}"))?;
-
     let pages = pdf.pages();
-    let Some(first_page) = pages.first() else {
-        return Err("PDF document has no pages or render failed".to_string());
+    let Some(page) = pages.get(page_index) else {
+        return Err(if pages.is_empty() {
+            "PDF document has no pages or render failed".to_string()
+        } else {
+            format!("PDF page {} out of range (1..={})", page_index.saturating_add(1), pages.len())
+        });
     };
 
-    let plan = plan_page_render(first_page, config)?;
+    let plan = plan_page_render(page, config)?;
     let estimated_bytes =
         u64::from(plan.width).saturating_mul(u64::from(plan.height)).saturating_mul(4);
     if estimated_bytes > mem_limit {
@@ -392,15 +399,8 @@ pub fn render_pdf_first_page(
 
     let mut ctx = RenderContext::new(target_w, target_h);
     let transform = Affine::scale_non_uniform(plan.x_scale, plan.y_scale)
-        * first_page.initial_transform(true).to_kurbo();
-    hayro::render_into(
-        first_page,
-        &cache,
-        &interpreter_settings,
-        &render_settings,
-        &mut ctx,
-        transform,
-    );
+        * page.initial_transform(true).to_kurbo();
+    hayro::render_into(page, &cache, &interpreter_settings, &render_settings, &mut ctx, transform);
     ctx.flush();
 
     let mut pixmap = Pixmap::new(ctx.width(), ctx.height());
@@ -417,6 +417,26 @@ pub fn render_pdf_first_page(
     image::RgbaImage::from_raw(width, height, raw_bytes)
         .map(image::DynamicImage::ImageRgba8)
         .ok_or_else(|| "PDF document has no pages or render failed".to_string())
+}
+
+/// Rasterize a specific 0-based page of a PDF according to `config` and `mem_limit`.
+pub fn render_pdf_page(
+    bytes: &[u8],
+    page_index: usize,
+    config: PdfConfig,
+    mem_limit: u64,
+) -> Result<image::DynamicImage, String> {
+    let pdf = parse_pdf(bytes.to_vec())?;
+    render_pdf_page_from_doc(&pdf, page_index, config, mem_limit)
+}
+
+/// Rasterize the first page of a PDF according to `config` and `mem_limit`.
+pub fn render_pdf_first_page(
+    bytes: &[u8],
+    config: PdfConfig,
+    mem_limit: u64,
+) -> Result<image::DynamicImage, String> {
+    render_pdf_page(bytes, 0, config, mem_limit)
 }
 
 #[cfg(test)]
@@ -683,5 +703,37 @@ mod tests {
         // 100 * 100 * 4 = 40_000 bytes > 10_000 limit.
         let err = render_pdf_first_page(&pdf_bytes, PdfConfig::default(), 10_000).unwrap_err();
         assert!(err.contains("exceed memory limit"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn multi_page_pdf_renders_distinct_pages_and_rejects_out_of_range() {
+        let p0_pixels = vec![20u8; 24 * 16];
+        let p1_pixels = vec![230u8; 32 * 20];
+        let objs = vec![
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            b"<< /Type /Pages /Kids [3 0 R 6 0 R] /Count 2 >>".to_vec(),
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 24 16] /Resources << /XObject << /Im0 5 0 R >> >> /Contents 4 0 R >>".to_vec(),
+            stream_obj("", b"q 24 0 0 16 0 0 cm /Im0 Do Q"),
+            gray_image_obj(24, 16, &p0_pixels),
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 32 20] /Resources << /XObject << /Im0 8 0 R >> >> /Contents 7 0 R >>".to_vec(),
+            stream_obj("", b"q 32 0 0 20 0 0 cm /Im0 Do Q"),
+            gray_image_obj(32, 20, &p1_pixels),
+        ];
+        let pdf_bytes = build_pdf(&objs);
+
+        let doc = parse_pdf(pdf_bytes).unwrap();
+        assert_eq!(doc.pages().len(), 2);
+
+        let cfg = PdfConfig::default();
+        let img0 = render_pdf_page_from_doc(&doc, 0, cfg, 64 * 1024 * 1024).unwrap().to_rgba8();
+        assert_eq!(img0.dimensions(), (24, 16));
+        assert_eq!(img0.get_pixel(0, 0).0, [20, 20, 20, 255]);
+
+        let img1 = render_pdf_page_from_doc(&doc, 1, cfg, 64 * 1024 * 1024).unwrap().to_rgba8();
+        assert_eq!(img1.dimensions(), (32, 20));
+        assert_eq!(img1.get_pixel(0, 0).0, [230, 230, 230, 255]);
+
+        let err = render_pdf_page_from_doc(&doc, 2, cfg, 64 * 1024 * 1024).unwrap_err();
+        assert!(err.contains("out of range"), "unexpected error: {err}");
     }
 }

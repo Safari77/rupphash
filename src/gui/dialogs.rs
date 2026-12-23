@@ -71,6 +71,10 @@ pub(super) fn handle_input(
             app.move_buckets.dialog_open = false;
             return;
         }
+        if app.pdf_browser.jump_input_active {
+            app.pdf_browser.jump_input_active = false;
+            return;
+        }
         if app.show_move_input {
             app.show_move_input = false;
             // Completion state is per-dialog-session; leaving it behind makes
@@ -124,6 +128,7 @@ pub(super) fn handle_input(
         || app.batch_rename.dialog_open
         || app.batch_rename.bulk_tag.open
         || app.move_buckets.dialog_open
+        || app.pdf_browser.jump_input_active
     {
         return;
     }

@@ -313,6 +313,8 @@ pub struct GuiApp {
     pub(super) thumb_grid: crate::gui::thumb_grid::ThumbGridState,
     // Duplicate-group Laplacian variance sharpness scorer with NCC-tracked ROI (key 'F4')
     pub(super) sharpness: crate::gui::sharpness::SharpnessState,
+    // Multi-page PDF browser (mouse-wheel page stepping, cached Pdf worker, floating page bar)
+    pub(in crate::gui) pdf_browser: crate::gui::pdf_browser::PdfBrowserState,
     // Most recent undoable move operation and which undo kind Ctrl+Z triggers next
     pub(super) last_move_undo: Option<MoveUndoState>,
     pub(super) last_undo_kind: LastUndoKind,
@@ -599,6 +601,7 @@ impl eframe::App for GuiApp {
         }
 
         self.poll_image_preload_results(ctx);
+        self.pdf_browser.poll_results(ctx);
         self.poll_dir_scan_results(ctx);
         self.poll_enrichment_results();
         self.poll_similar_hashing_results(ctx);
@@ -620,6 +623,7 @@ impl eframe::App for GuiApp {
 
         // --- RENDER ---
         let current_image_path = self.state.get_current_image_path().cloned();
+        self.pdf_browser.observe_current(current_image_path.as_deref(), self.egui_ctx.clone());
         if self.compare.observe_current(current_image_path.as_deref(), Instant::now())
             && self.compare.mode == crate::gui::compare::DiffMode::SwitchPulse
         {

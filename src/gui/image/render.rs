@@ -143,7 +143,7 @@ pub(in crate::gui) fn render_image_texture(
                     .groups
                     .get(app.state.current_group_idx)
                     .and_then(|g| g.get(app.state.current_file_idx))
-                    .and_then(|f| f.resolution)
+                    .and_then(|f| app.pdf_browser.current_page_resolution(&f.path).or(f.resolution))
                     .map(|(w, h)| {
                         let res_max = w.max(h) as f32;
                         if res_max > 0.0 { res_max / tex_max } else { 1.0 }

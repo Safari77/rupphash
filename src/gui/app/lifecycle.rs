@@ -237,6 +237,7 @@ impl GuiApp {
                 sh.pdf_config = pdf_config;
                 sh
             },
+            pdf_browser: crate::gui::pdf_browser::PdfBrowserState::new(pdf_config),
             last_move_undo: None,
             last_undo_kind: super::LastUndoKind::None,
             command_palette: crate::gui::palette::CommandPaletteState::default(),

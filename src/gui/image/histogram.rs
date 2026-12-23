@@ -537,7 +537,7 @@ pub(in crate::gui) fn render_histogram(
     ui: &mut egui::Ui,
     available_rect: egui::Rect,
     path: &Path,
-) {
+) -> Option<egui::Rect> {
     let histogram_mode = app.histogram_mode;
 
     // Cache first (HashMap keyed by path, populated during preload or by the
@@ -551,7 +551,7 @@ pub(in crate::gui) fn render_histogram(
         {
             app.histogram_pending.remove(path);
         }
-        return;
+        return None;
     };
 
     let window_width = ui.ctx().input(|i| {
@@ -662,6 +662,7 @@ pub(in crate::gui) fn render_histogram(
     };
 
     draw_histogram(ui, hist_rect, hist_to_draw, &hp.palette, app.histogram_channel, histogram_mode);
+    Some(shield_rect)
 }
 
 /// Draw histogram bars and dominant color palette
