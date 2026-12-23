@@ -867,6 +867,18 @@ impl eframe::App for GuiApp {
         // Timeline / Date Scrubber Panel (bottom of image canvas, above status bar)
         self.render_timeline_panel(ui);
 
+        // Docked PDF page/search/reveal bar below the PDF canvas so controls never overlap the
+        // page. Hidden in fullscreen when idle, and docked whenever PDF search is open.
+        if self.pdf_browser.is_active_pdf()
+            && (!self.state.is_fullscreen || self.pdf_browser.search_open)
+        {
+            let page0_buf =
+                current_image_path.as_ref().and_then(|p| self.pixel_cache.get(p)).map(Arc::as_ref);
+            self.pdf_browser.render_page_bar(ui, page0_buf);
+        } else if !self.pdf_browser.search_open {
+            self.pdf_browser.search_input_focused = false;
+        }
+
         // Central Image Panel
         self.render_central_image_panel(ui, ctx, current_image_path, current_group_idx);
 

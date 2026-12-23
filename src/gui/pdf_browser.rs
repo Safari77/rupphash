@@ -1875,18 +1875,16 @@ impl PdfBrowserState {
         }
     }
 
-    /// Render the floating bottom-center PDF bar (shown on both single-page and multi-page PDFs)
-    /// and/or inline PDF search bar.
-    ///
-    /// Returns the bar's screen rect so canvas drag/pan/Peek-A ignores clicks on the controls.
+    /// Render the docked bottom PDF bar (page navigation, inline search, and hidden-text reveal)
+    /// below the PDF canvas so controls never overlap the PDF page.
     pub(super) fn render_page_bar(
         &mut self,
         ui: &mut egui::Ui,
-        available_rect: egui::Rect,
-        bottom_inset: f32,
         page0_pixels: Option<&DecodedPixelBuffer>,
-    ) -> Option<egui::Rect> {
-        let path = self.active_path.clone()?;
+    ) {
+        let Some(path) = self.active_path.clone() else {
+            return;
+        };
         if self.search_open {
             if let Some(remaining) = self.tick_search_debounce(Instant::now(), page0_pixels) {
                 ui.ctx().request_repaint_after(remaining);
@@ -1910,8 +1908,6 @@ impl PdfBrowserState {
             }
         });
         let indexing_pending = self.text_in_flight.contains(&path) && indexing_progress.is_none();
-
-        let area_pos = egui::pos2(available_rect.center().x, available_rect.max.y - bottom_inset);
 
         let mut requested_page: Option<usize> = None;
         let mut query_edited = false;
@@ -1937,8 +1933,16 @@ impl PdfBrowserState {
                     .get(&path)
                     .and_then(|doc| doc.pages.get(active_page))
                     .and_then(Option::as_ref)?;
+                let low_contrast =
+                    page_color_image_from_ram(&self.ram_pages, &path, active_page, page0_pixels)
+                        .is_some_and(|img| is_match_low_contrast(img, &m.rects));
                 let (before, matched, after) = match_snippet(page_text, m.byte_start, m.byte_end);
-                Some((before, matched, after, self.active_match_is_hidden || m.invisible_draw))
+                Some((
+                    before,
+                    matched,
+                    after,
+                    self.active_match_is_hidden || m.invisible_draw || low_contrast,
+                ))
             })
         } else {
             None
@@ -1946,335 +1950,315 @@ impl PdfBrowserState {
         let search_counter = self.format_search_counter();
         let has_matches = self.active_cached_query().is_some_and(|e| e.total > 0);
 
-        let resp = egui::Area::new(egui::Id::unique("pdf_page_browser_bar"))
-            .pivot(egui::Align2::CENTER_BOTTOM)
-            .fixed_pos(area_pos)
-            .order(egui::Order::Foreground)
-            .interactable(true)
-            .show(ui.ctx(), |ui| {
+        egui::Panel::bottom("pdf_browser_bar")
+            .frame(
                 egui::Frame::new()
-                    .fill(egui::Color32::from_rgba_unmultiplied(18, 20, 26, 228))
-                    .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgb(75, 85, 105)))
-                    .corner_radius(6.0)
-                    .inner_margin(egui::Margin::symmetric(8, 5))
-                    .show(ui, |ui| {
-                        ui.vertical_centered(|ui| {
-                            ui.spacing_mut().item_spacing.y = 4.0;
+                    .fill(egui::Color32::from_rgb(18, 20, 26))
+                    .stroke(egui::Stroke::new(1.0, egui::Color32::from_gray(50)))
+                    .inner_margin(egui::Margin::symmetric(8, 4)),
+            )
+            .show(ui, |ui| {
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 3.0;
 
-                            if self.search_open {
-                                ui.horizontal(|ui| {
-                                    ui.spacing_mut().item_spacing.x = 4.0;
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
 
-                                    let edit = ui.add(
-                                        egui::TextEdit::singleline(&mut self.search_query)
-                                            .desired_width(180.0)
-                                            .hint_text("Search PDF…"),
-                                    );
-                                    if self.search_focus_requested {
-                                        edit.request_focus();
-                                        self.search_focus_requested = false;
-                                    }
-                                    self.search_input_focused = edit.has_focus();
-                                    if edit.changed() {
-                                        query_edited = true;
-                                    }
-                                    if edit.has_focus()
-                                        && ui.input(|i| i.key_pressed(egui::Key::Enter))
-                                    {
-                                        let shift = ui.input(|i| i.modifiers.shift);
-                                        enter_pressed = Some(!shift);
-                                        edit.request_focus();
-                                    }
-
-                                    let toggle_btn = |ui: &mut egui::Ui,
-                                                      label: &str,
-                                                      active: bool,
-                                                      tip: &str|
-                                     -> bool {
-                                        let text = egui::RichText::new(label).monospace().size(11.0);
-                                        let btn = if active {
-                                            egui::Button::new(text.color(egui::Color32::BLACK))
-                                                .fill(egui::Color32::from_rgb(255, 195, 70))
-                                                .small()
-                                        } else {
-                                            egui::Button::new(text).small()
-                                        };
-                                        ui.add(btn).on_hover_text(tip).clicked()
-                                    };
-
-                                    if toggle_btn(
-                                        ui,
-                                        "Aa",
-                                        self.search_options.case_sensitive,
-                                        "Case-sensitive search",
-                                    ) {
-                                        self.search_options.case_sensitive =
-                                            !self.search_options.case_sensitive;
-                                        options_toggled = true;
-                                    }
-                                    if toggle_btn(
-                                        ui,
-                                        ".*",
-                                        self.search_options.regex,
-                                        "Regular expression search",
-                                    ) {
-                                        self.search_options.regex = !self.search_options.regex;
-                                        options_toggled = true;
-                                    }
-                                    if toggle_btn(
-                                        ui,
-                                        "Vis",
-                                        self.search_options.skip_hidden,
-                                        "Skip invisible / zero-contrast text",
-                                    ) {
-                                        self.search_options.skip_hidden =
-                                            !self.search_options.skip_hidden;
-                                        options_toggled = true;
-                                    }
-
-                                    if let Some(ref err) = self.search_error {
-                                        ui.label(
-                                            egui::RichText::new("Regex err")
-                                                .monospace()
-                                                .size(11.0)
-                                                .color(egui::Color32::from_rgb(255, 110, 110)),
-                                        )
-                                        .on_hover_text(err);
-                                    } else {
-                                        if let Some((done, all)) = indexing_progress {
-                                            ui.add(egui::Spinner::new().size(11.0));
-                                            ui.label(
-                                                egui::RichText::new(format!("idx {done}/{all}"))
-                                                    .monospace()
-                                                    .size(10.5)
-                                                    .color(egui::Color32::GRAY),
-                                            );
-                                        } else if indexing_pending {
-                                            ui.add(egui::Spinner::new().size(11.0));
-                                        }
-
-                                        if let Some((counter, color)) = search_counter.as_ref() {
-                                            ui.label(
-                                                egui::RichText::new(counter)
-                                                    .monospace()
-                                                    .size(11.5)
-                                                    .color(*color),
-                                            );
-                                        }
-                                    }
-
-                                    if ui
-                                        .add_enabled(has_matches, egui::Button::new("▲").small())
-                                        .on_hover_text("Previous match (Shift+Enter / Shift+F3)")
-                                        .clicked()
-                                    {
-                                        step_dir = Some(false);
-                                    }
-                                    if ui
-                                        .add_enabled(has_matches, egui::Button::new("▼").small())
-                                        .on_hover_text("Next match (Enter / F3)")
-                                        .clicked()
-                                    {
-                                        step_dir = Some(true);
-                                    }
-                                    if ui
-                                        .add(egui::Button::new("×").small())
-                                        .on_hover_text("Close PDF search (Esc)")
-                                        .clicked()
-                                    {
-                                        close_search = true;
-                                    }
-                                });
-
-                                if let Some((before, matched, after, is_hidden)) = active_snippet {
-                                    ui.horizontal(|ui| {
-                                        ui.spacing_mut().item_spacing.x = 3.0;
-                                        if is_hidden {
-                                            ui.label(
-                                                egui::RichText::new("[hidden]")
-                                                    .monospace()
-                                                    .size(10.5)
-                                                    .strong()
-                                                    .color(egui::Color32::from_rgb(255, 195, 70)),
-                                            );
-                                        }
-                                        if !before.is_empty() {
-                                            ui.label(
-                                                egui::RichText::new(before)
-                                                    .monospace()
-                                                    .size(10.5)
-                                                    .color(egui::Color32::GRAY),
-                                            );
-                                        }
-                                        ui.label(
-                                            egui::RichText::new(matched)
-                                                .monospace()
-                                                .size(10.5)
-                                                .strong()
-                                                .color(egui::Color32::from_rgb(255, 200, 70)),
-                                        );
-                                        if !after.is_empty() {
-                                            ui.label(
-                                                egui::RichText::new(after)
-                                                    .monospace()
-                                                    .size(10.5)
-                                                    .color(egui::Color32::GRAY),
-                                            );
-                                        }
-                                    });
-                                }
-                            } else {
-                                self.search_input_focused = false;
+                        if is_multi {
+                            if ui
+                                .add_enabled(can_prev, egui::Button::new("|<").small())
+                                .on_hover_text("First page")
+                                .clicked()
+                            {
+                                requested_page = Some(0);
+                            }
+                            if ui
+                                .add_enabled(can_prev, egui::Button::new("<").small())
+                                .on_hover_text("Previous page (scroll wheel up)")
+                                .clicked()
+                            {
+                                requested_page = Some(cur.saturating_sub(1));
                             }
 
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 4.0;
-
-                                if is_multi {
-                                    if ui
-                                        .add_enabled(can_prev, egui::Button::new("|<").small())
-                                        .on_hover_text("First page")
-                                        .clicked()
+                            if self.jump_input_active {
+                                let edit_resp = ui.add(
+                                    egui::TextEdit::singleline(&mut self.jump_input_buf)
+                                        .desired_width(48.0)
+                                        .align(egui::Align2::CENTER_CENTER),
+                                );
+                                if self.jump_focus_requested {
+                                    edit_resp.request_focus();
+                                    self.jump_focus_requested = false;
+                                }
+                                let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
+                                let esc = ui.input(|i| i.key_pressed(egui::Key::Escape));
+                                if esc {
+                                    self.jump_input_active = false;
+                                } else if enter || edit_resp.lost_focus() {
+                                    if let Ok(parsed) = self.jump_input_buf.trim().parse::<usize>()
+                                        && parsed >= 1
                                     {
-                                        requested_page = Some(0);
+                                        requested_page = Some(parsed.saturating_sub(1));
                                     }
-                                    if ui
-                                        .add_enabled(can_prev, egui::Button::new("<").small())
-                                        .on_hover_text("Previous page (scroll wheel up)")
-                                        .clicked()
-                                    {
-                                        requested_page = Some(cur.saturating_sub(1));
-                                    }
-
-                                    if self.jump_input_active {
-                                        let edit_resp = ui.add(
-                                            egui::TextEdit::singleline(&mut self.jump_input_buf)
-                                                .desired_width(48.0)
-                                                .align(egui::Align2::CENTER_CENTER),
-                                        );
-                                        if self.jump_focus_requested {
-                                            edit_resp.request_focus();
-                                            self.jump_focus_requested = false;
-                                        }
-                                        let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
-                                        let esc = ui.input(|i| i.key_pressed(egui::Key::Escape));
-                                        if esc {
-                                            self.jump_input_active = false;
-                                        } else if enter || edit_resp.lost_focus() {
-                                            if let Ok(parsed) =
-                                                self.jump_input_buf.trim().parse::<usize>()
-                                                && parsed >= 1
-                                            {
-                                                requested_page = Some(parsed.saturating_sub(1));
-                                            }
-                                            self.jump_input_active = false;
-                                        }
-                                        ui.label(
-                                            egui::RichText::new(format!("/ {total}"))
+                                    self.jump_input_active = false;
+                                }
+                                ui.label(
+                                    egui::RichText::new(format!("/ {total}"))
+                                        .monospace()
+                                        .size(12.0)
+                                        .color(egui::Color32::LIGHT_GRAY),
+                                );
+                            } else {
+                                let label = format!("Page {cur_1} / {total}");
+                                let btn = ui
+                                    .add(
+                                        egui::Button::new(
+                                            egui::RichText::new(label)
                                                 .monospace()
                                                 .size(12.0)
-                                                .color(egui::Color32::LIGHT_GRAY),
-                                        );
+                                                .color(egui::Color32::WHITE),
+                                        )
+                                        .frame(false),
+                                    )
+                                    .on_hover_text(
+                                        "Click to jump to page • Scroll mouse wheel to change pages",
+                                    );
+                                if btn.clicked() {
+                                    self.jump_input_active = true;
+                                    self.jump_input_buf = cur_1.to_string();
+                                    self.jump_focus_requested = true;
+                                }
+                            }
+
+                            if loading {
+                                ui.add(egui::Spinner::new().size(12.0));
+                            }
+
+                            if ui
+                                .add_enabled(can_next, egui::Button::new(">").small())
+                                .on_hover_text("Next page (scroll wheel down)")
+                                .clicked()
+                            {
+                                requested_page = Some(cur.saturating_add(1));
+                            }
+                            if ui
+                                .add_enabled(can_next, egui::Button::new(">|").small())
+                                .on_hover_text("Last page")
+                                .clicked()
+                            {
+                                requested_page = Some(total.saturating_sub(1));
+                            }
+
+                            ui.separator();
+                        }
+
+                        let find_label = egui::RichText::new("Find").monospace().size(11.0);
+                        let find_btn = if self.search_open {
+                            egui::Button::new(find_label.color(egui::Color32::BLACK))
+                                .fill(egui::Color32::from_rgb(255, 195, 70))
+                                .small()
+                        } else {
+                            egui::Button::new(find_label).small()
+                        };
+                        if ui.add(find_btn).on_hover_text("Search inside PDF (/)").clicked() {
+                            toggle_search = true;
+                        }
+
+                        if self.search_open {
+                            let edit = ui.add(
+                                egui::TextEdit::singleline(&mut self.search_query)
+                                    .desired_width(170.0)
+                                    .hint_text("Search PDF…"),
+                            );
+                            if self.search_focus_requested {
+                                edit.request_focus();
+                                self.search_focus_requested = false;
+                            }
+                            self.search_input_focused = edit.has_focus();
+                            if edit.changed() {
+                                query_edited = true;
+                            }
+                            if edit.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                                let shift = ui.input(|i| i.modifiers.shift);
+                                enter_pressed = Some(!shift);
+                                edit.request_focus();
+                            }
+
+                            let toggle_btn =
+                                |ui: &mut egui::Ui, label: &str, active: bool, tip: &str| -> bool {
+                                    let text = egui::RichText::new(label).monospace().size(11.0);
+                                    let btn = if active {
+                                        egui::Button::new(text.color(egui::Color32::BLACK))
+                                            .fill(egui::Color32::from_rgb(255, 195, 70))
+                                            .small()
                                     } else {
-                                        let label = format!("Page {cur_1} / {total}");
-                                        let btn = ui
-                                            .add(
-                                                egui::Button::new(
-                                                    egui::RichText::new(label)
-                                                        .monospace()
-                                                        .size(12.0)
-                                                        .color(egui::Color32::WHITE),
-                                                )
-                                                .frame(false),
-                                            )
-                                            .on_hover_text(
-                                                "Click to jump to page • Scroll mouse wheel to change pages",
-                                            );
-                                        if btn.clicked() {
-                                            self.jump_input_active = true;
-                                            self.jump_input_buf = cur_1.to_string();
-                                            self.jump_focus_requested = true;
-                                        }
-                                    }
-
-                                    if loading {
-                                        ui.add(egui::Spinner::new().size(12.0));
-                                    }
-
-                                    if ui
-                                        .add_enabled(can_next, egui::Button::new(">").small())
-                                        .on_hover_text("Next page (scroll wheel down)")
-                                        .clicked()
-                                    {
-                                        requested_page = Some(cur.saturating_add(1));
-                                    }
-                                    if ui
-                                        .add_enabled(can_next, egui::Button::new(">|").small())
-                                        .on_hover_text("Last page")
-                                        .clicked()
-                                    {
-                                        requested_page = Some(total.saturating_sub(1));
-                                    }
-
-                                    ui.separator();
-                                }
-
-                                let find_label = egui::RichText::new("Find").monospace().size(11.0);
-                                let find_btn = if self.search_open {
-                                    egui::Button::new(find_label.color(egui::Color32::BLACK))
-                                        .fill(egui::Color32::from_rgb(255, 195, 70))
-                                        .small()
-                                } else {
-                                    egui::Button::new(find_label).small()
+                                        egui::Button::new(text).small()
+                                    };
+                                    ui.add(btn).on_hover_text(tip).clicked()
                                 };
-                                if ui
-                                    .add(find_btn)
-                                    .on_hover_text("Search inside PDF (/)")
-                                    .clicked()
-                                {
-                                    toggle_search = true;
-                                }
 
-                                let reveal_active = self.reveal_mode != TextRevealMode::Off;
-                                let reveal_label = egui::RichText::new(self.reveal_mode.label())
-                                    .monospace()
-                                    .size(11.0);
-                                let reveal_btn = if reveal_active {
-                                    egui::Button::new(reveal_label.color(egui::Color32::BLACK))
-                                        .fill(egui::Color32::from_rgb(95, 225, 245))
-                                        .small()
-                                } else {
-                                    egui::Button::new(reveal_label).small()
-                                };
-                                let reveal_resp =
-                                    ui.add(reveal_btn).on_hover_text(self.reveal_mode.tooltip());
-                                if reveal_resp.clicked() {
-                                    next_reveal_mode = Some(self.reveal_mode.next());
-                                } else if reveal_resp.secondary_clicked() && reveal_active {
-                                    next_reveal_mode = Some(TextRevealMode::Off);
-                                }
+                            if toggle_btn(
+                                ui,
+                                "Aa",
+                                self.search_options.case_sensitive,
+                                "Case-sensitive search",
+                            ) {
+                                self.search_options.case_sensitive =
+                                    !self.search_options.case_sensitive;
+                                options_toggled = true;
+                            }
+                            if toggle_btn(
+                                ui,
+                                ".*",
+                                self.search_options.regex,
+                                "Regular expression search",
+                            ) {
+                                self.search_options.regex = !self.search_options.regex;
+                                options_toggled = true;
+                            }
+                            if toggle_btn(
+                                ui,
+                                "Vis",
+                                self.search_options.skip_hidden,
+                                "Skip invisible / zero-contrast text",
+                            ) {
+                                self.search_options.skip_hidden = !self.search_options.skip_hidden;
+                                options_toggled = true;
+                            }
 
-                                if reveal_active {
-                                    let style_label =
-                                        egui::RichText::new(self.reveal_style.label())
+                            if let Some(ref err) = self.search_error {
+                                ui.label(
+                                    egui::RichText::new("Regex err")
+                                        .monospace()
+                                        .size(11.0)
+                                        .color(egui::Color32::from_rgb(255, 110, 110)),
+                                )
+                                .on_hover_text(err);
+                            } else {
+                                if let Some((done, all)) = indexing_progress {
+                                    ui.add(egui::Spinner::new().size(11.0));
+                                    ui.label(
+                                        egui::RichText::new(format!("idx {done}/{all}"))
                                             .monospace()
-                                            .size(11.0);
-                                    if ui
-                                        .add(egui::Button::new(style_label).small())
-                                        .on_hover_text(self.reveal_style.tooltip())
-                                        .clicked()
-                                    {
-                                        toggle_style = true;
-                                    }
-                                    if !self.search_open
-                                        && (indexing_progress.is_some() || indexing_pending)
-                                    {
-                                        ui.add(egui::Spinner::new().size(11.0));
-                                    }
+                                            .size(10.5)
+                                            .color(egui::Color32::GRAY),
+                                    );
+                                } else if indexing_pending {
+                                    ui.add(egui::Spinner::new().size(11.0));
                                 }
-                            });
-                        });
+
+                                if let Some((counter, color)) = search_counter.as_ref() {
+                                    ui.label(
+                                        egui::RichText::new(counter)
+                                            .monospace()
+                                            .size(11.5)
+                                            .color(*color),
+                                    );
+                                }
+                            }
+
+                            if ui
+                                .add_enabled(has_matches, egui::Button::new("▲").small())
+                                .on_hover_text("Previous match (Shift+Enter / Shift+F3)")
+                                .clicked()
+                            {
+                                step_dir = Some(false);
+                            }
+                            if ui
+                                .add_enabled(has_matches, egui::Button::new("▼").small())
+                                .on_hover_text("Next match (Enter / F3)")
+                                .clicked()
+                            {
+                                step_dir = Some(true);
+                            }
+                            if ui
+                                .add(egui::Button::new("×").small())
+                                .on_hover_text("Close PDF search (Esc)")
+                                .clicked()
+                            {
+                                close_search = true;
+                            }
+                        } else {
+                            self.search_input_focused = false;
+                        }
+
+                        ui.separator();
+
+                        let reveal_active = self.reveal_mode != TextRevealMode::Off;
+                        let reveal_label =
+                            egui::RichText::new(self.reveal_mode.label()).monospace().size(11.0);
+                        let reveal_btn = if reveal_active {
+                            egui::Button::new(reveal_label.color(egui::Color32::BLACK))
+                                .fill(egui::Color32::from_rgb(95, 225, 245))
+                                .small()
+                        } else {
+                            egui::Button::new(reveal_label).small()
+                        };
+                        let reveal_resp =
+                            ui.add(reveal_btn).on_hover_text(self.reveal_mode.tooltip());
+                        if reveal_resp.clicked() {
+                            next_reveal_mode = Some(self.reveal_mode.next());
+                        } else if reveal_resp.secondary_clicked() && reveal_active {
+                            next_reveal_mode = Some(TextRevealMode::Off);
+                        }
+
+                        if reveal_active {
+                            let style_label = egui::RichText::new(self.reveal_style.label())
+                                .monospace()
+                                .size(11.0);
+                            if ui
+                                .add(egui::Button::new(style_label).small())
+                                .on_hover_text(self.reveal_style.tooltip())
+                                .clicked()
+                            {
+                                toggle_style = true;
+                            }
+                            if !self.search_open
+                                && (indexing_progress.is_some() || indexing_pending)
+                            {
+                                ui.add(egui::Spinner::new().size(11.0));
+                            }
+                        }
                     });
+
+                    if let Some((before, matched, after, is_hidden)) = active_snippet {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 3.0;
+                            if is_hidden {
+                                ui.label(
+                                    egui::RichText::new("[hidden]")
+                                        .monospace()
+                                        .size(10.5)
+                                        .strong()
+                                        .color(egui::Color32::from_rgb(255, 195, 70)),
+                                );
+                            }
+                            if !before.is_empty() {
+                                ui.label(
+                                    egui::RichText::new(before)
+                                        .monospace()
+                                        .size(10.5)
+                                        .color(egui::Color32::GRAY),
+                                );
+                            }
+                            ui.label(
+                                egui::RichText::new(matched)
+                                    .monospace()
+                                    .size(10.5)
+                                    .strong()
+                                    .color(egui::Color32::from_rgb(255, 200, 70)),
+                            );
+                            if !after.is_empty() {
+                                ui.label(
+                                    egui::RichText::new(after)
+                                        .monospace()
+                                        .size(10.5)
+                                        .color(egui::Color32::GRAY),
+                                );
+                            }
+                        });
+                    }
+                });
             });
 
         if close_search {
@@ -2319,8 +2303,6 @@ impl PdfBrowserState {
         if let Some(target) = requested_page {
             self.set_page(target);
         }
-
-        Some(resp.response.rect)
     }
 
     fn remove_cached_pages_for_path(&mut self, path: &Path) {
