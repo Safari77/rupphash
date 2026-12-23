@@ -737,8 +737,8 @@ pub fn load_image_fast_with_pdf(
     } else if ext.eq_ignore_ascii_case("pdf") {
         img_debug!("[pdf] attempting hayro decode");
         return crate::pdf_render::render_pdf_first_page(bytes, pdf_config, mem_limit).inspect_err(
-            |e| {
-                img_debug!("[pdf] decode failed: {}", e);
+            |_e| {
+                img_debug!("[pdf] decode failed: {}", _e);
             },
         );
     } else if ext.eq_ignore_ascii_case("tif") || ext.eq_ignore_ascii_case("tiff") {
