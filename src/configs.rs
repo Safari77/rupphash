@@ -19,6 +19,7 @@ pub const DEFAULT_DB_SIZE_MB: u32 = 2048;
 pub const DEFAULT_PDF_RENDER_DPI: f32 = 144.0;
 pub const MIN_PDF_RENDER_DPI: f32 = 18.0;
 pub const MAX_PDF_RENDER_DPI: f32 = 1200.0;
+pub const DEFAULT_PDF_PAGE_CACHE_MB: u32 = 1024;
 
 /// Supported camera RAW file extensions (lowercase, without leading dot).
 pub const RAW_EXTS: &[&str] = &[
@@ -374,11 +375,17 @@ pub struct PdfConfig {
     pub render_dpi: f32,
     /// When true (default), PDF pages containing a single full-page raster image render at the embedded image's native pixel resolution instead of `render_dpi`.
     pub native_image_resolution: bool,
+    /// Maximum CPU RAM budget in MiB for caching rendered PDF pages in the GUI page browser (default: `1024`, auto-capped to 25% of system RAM; `0` keeps only the active page with no background prefetch).
+    pub page_cache_mb: u32,
 }
 
 impl Default for PdfConfig {
     fn default() -> Self {
-        Self { render_dpi: DEFAULT_PDF_RENDER_DPI, native_image_resolution: true }
+        Self {
+            render_dpi: DEFAULT_PDF_RENDER_DPI,
+            native_image_resolution: true,
+            page_cache_mb: DEFAULT_PDF_PAGE_CACHE_MB,
+        }
     }
 }
 
@@ -1313,25 +1320,26 @@ extensions = ["png", "jpg"]
         assert!((parsed.pdf.effective_scale() - 2.0).abs() < 1e-6);
 
         let custom = format!(
-            "master_key = \"{}\"\n[pdf]\nrender_dpi = 216.0\nnative_image_resolution = false\n",
+            "master_key = \"{}\"\n[pdf]\nrender_dpi = 216.0\nnative_image_resolution = false\npage_cache_mb = 512\n",
             "22".repeat(32)
         );
         let parsed = parse_and_validate_config_str(Path::new("phdupes.toml"), &custom)?;
         assert_eq!(parsed.pdf.render_dpi, 216.0);
         assert!(!parsed.pdf.native_image_resolution);
+        assert_eq!(parsed.pdf.page_cache_mb, 512);
         assert!((parsed.pdf.effective_scale() - 3.0).abs() < 1e-6);
 
         // Out-of-range and non-finite values clamp safely.
         assert_eq!(
-            PdfConfig { render_dpi: 1.0, native_image_resolution: true }.effective_dpi(),
+            PdfConfig { render_dpi: 1.0, ..PdfConfig::default() }.effective_dpi(),
             MIN_PDF_RENDER_DPI
         );
         assert_eq!(
-            PdfConfig { render_dpi: 5000.0, native_image_resolution: true }.effective_dpi(),
+            PdfConfig { render_dpi: 5000.0, ..PdfConfig::default() }.effective_dpi(),
             MAX_PDF_RENDER_DPI
         );
         assert_eq!(
-            PdfConfig { render_dpi: f32::NAN, native_image_resolution: true }.effective_dpi(),
+            PdfConfig { render_dpi: f32::NAN, ..PdfConfig::default() }.effective_dpi(),
             DEFAULT_PDF_RENDER_DPI
         );
 

@@ -2,7 +2,7 @@ use std::{
     collections::{HashMap, HashSet, VecDeque},
     fs,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, OnceLock},
     thread,
     time::{Duration, Instant},
 };
@@ -10,23 +10,66 @@ use std::{
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use eframe::egui;
 use fast_image_resize::{PixelType, Resizer, images::Image as FastImage};
+use sysinfo::{MemoryRefreshKind, RefreshKind, System};
 
 use crate::{
     configs::PdfConfig,
     gui::{
         gpu_tools::DecodedPixelBuffer,
-        image::{GpuImage, MAX_TEXTURE_SIDE, upload_gpu_image_8bit},
+        image::{GpuImage, ImageSource, MAX_TEXTURE_SIDE, upload_gpu_image_8bit},
     },
 };
 
-/// Maximum number of rendered pages kept in RAM/VRAM for the active PDF.
-const MAX_CACHED_PAGES: usize = 16;
-/// Maximum number of PDFs remembered in the session page-position map.
+/// Default GPU/egui resident texture budget (256 MiB). Pages evicted from VRAM remain in the
+/// CPU RAM tier so returning to them re-uploads in a few milliseconds without re-rendering.
+const DEFAULT_VRAM_BUDGET_BYTES: usize = 256 * 1024 * 1024;
+/// Minimum number of textures kept resident in VRAM regardless of individual page size.
+const MIN_VRAM_TEXTURES: usize = 4;
+/// Minimum auto-capped RAM floor (when `page_cache_mb > 0`) on very low-RAM systems.
+const MIN_AUTO_RAM_FLOOR_BYTES: usize = 64 * 1024 * 1024;
+/// Maximum number of parsed `Pdf` documents cached on the worker thread.
+const MAX_CACHED_DOCS: usize = 3;
+/// Maximum number of PDFs remembered in the session page-position and page-count maps.
 const MAX_REMEMBERED_FILES: usize = 256;
 /// Touchpad smooth-scroll point threshold per page step.
 const POINT_STEP_THRESHOLD: f32 = 48.0;
 /// Inactivity window after which accumulated touchpad scroll points decay.
 const SCROLL_ACCUM_RESET: Duration = Duration::from_millis(250);
+
+type PageKey = (PathBuf, usize);
+
+static TOTAL_SYSTEM_RAM_BYTES: OnceLock<u64> = OnceLock::new();
+
+fn total_system_ram_bytes() -> u64 {
+    *TOTAL_SYSTEM_RAM_BYTES.get_or_init(|| {
+        match System::new_with_specifics(
+            RefreshKind::nothing().with_memory(MemoryRefreshKind::nothing().with_ram()),
+        ) {
+            Ok(mut sys) => {
+                sys.refresh_memory();
+                sys.total_memory()
+            },
+            Err(_) => 0,
+        }
+    })
+}
+
+fn compute_ram_budget_bytes(page_cache_mb: u32, total_system_ram: u64) -> usize {
+    if page_cache_mb == 0 {
+        return 0;
+    }
+    let configured = (page_cache_mb as usize).saturating_mul(1024 * 1024);
+    let quarter_ram = usize::try_from(total_system_ram / 4).unwrap_or(usize::MAX);
+    if quarter_ram > 0 {
+        configured.min(quarter_ram.max(MIN_AUTO_RAM_FLOOR_BYTES))
+    } else {
+        configured
+    }
+}
+
+fn color_image_byte_size(img: &egui::ColorImage) -> usize {
+    img.width().saturating_mul(img.height()).saturating_mul(4)
+}
 
 /// Returns true when `path` has a `.pdf` extension (case-insensitive).
 #[must_use]
@@ -37,6 +80,8 @@ pub(super) fn is_pdf_path(path: &Path) -> bool {
 enum WorkerCommand {
     Open { path: PathBuf },
     RenderPage { path: PathBuf, page_idx: usize, priority: bool },
+    Promote { path: PathBuf, page_idx: usize },
+    PrunePrefetch { path: PathBuf, keep_pages: Vec<usize> },
     Invalidate { path: PathBuf },
     Clear,
 }
@@ -47,25 +92,40 @@ enum WorkerResponse {
     PageFailed { path: PathBuf, page_idx: usize, message: String },
 }
 
-pub(super) struct CachedPdfPage {
-    pub(super) texture: egui::TextureHandle,
-    pub(super) gpu: Option<GpuImage>,
-    pub(super) pixels: Arc<DecodedPixelBuffer>,
-    pub(super) resolution: (u32, u32),
+struct RamCachedPage {
+    pixels: Arc<DecodedPixelBuffer>,
+    resolution: (u32, u32),
+    byte_size: usize,
+    last_used: u64,
 }
 
-/// Manages multi-page PDF browsing in the GUI (mouse-wheel page stepping, background
-/// rendering with cached `Pdf` document, adjacent-page prefetching, and bottom page bar).
+struct VramCachedPage {
+    texture: egui::TextureHandle,
+    gpu: Option<GpuImage>,
+    byte_size: usize,
+    last_used: u64,
+}
+
+/// Manages multi-page PDF browsing in the GUI with a shared two-tier (CPU RAM + VRAM)
+/// true-LRU render cache, directional background prefetching, and a floating page bar.
 pub(super) struct PdfBrowserState {
     pub(super) pdf_config: PdfConfig,
+    ram_budget_bytes: usize,
+    vram_budget_bytes: usize,
+    ram_used_bytes: usize,
+    vram_used_bytes: usize,
+    access_tick: u64,
     active_path: Option<PathBuf>,
     page_count: Option<usize>,
     current_page: usize,
     last_shown_page: Option<usize>,
+    scroll_dir: isize,
     last_page_by_path: HashMap<PathBuf, usize>,
-    pages: HashMap<usize, CachedPdfPage>,
-    failed_pages: HashMap<usize, String>,
-    in_flight: HashSet<usize>,
+    page_count_by_path: HashMap<PathBuf, usize>,
+    ram_pages: HashMap<PageKey, RamCachedPage>,
+    vram_pages: HashMap<PageKey, VramCachedPage>,
+    failed_pages: HashMap<PageKey, String>,
+    in_flight: HashSet<PageKey>,
     cmd_tx: Option<Sender<WorkerCommand>>,
     res_rx: Option<Receiver<WorkerResponse>>,
     scroll_accum_pts: f32,
@@ -73,19 +133,40 @@ pub(super) struct PdfBrowserState {
     pub(super) jump_input_active: bool,
     jump_input_buf: String,
     jump_focus_requested: bool,
+    #[cfg(test)]
+    render_responses_received: usize,
 }
 
 impl PdfBrowserState {
     #[must_use]
     pub(super) fn new(pdf_config: PdfConfig) -> Self {
+        let ram_budget_bytes =
+            compute_ram_budget_bytes(pdf_config.page_cache_mb, total_system_ram_bytes());
+        Self::with_budgets(pdf_config, ram_budget_bytes, DEFAULT_VRAM_BUDGET_BYTES)
+    }
+
+    #[must_use]
+    fn with_budgets(
+        pdf_config: PdfConfig,
+        ram_budget_bytes: usize,
+        vram_budget_bytes: usize,
+    ) -> Self {
         Self {
             pdf_config,
+            ram_budget_bytes,
+            vram_budget_bytes,
+            ram_used_bytes: 0,
+            vram_used_bytes: 0,
+            access_tick: 0,
             active_path: None,
             page_count: None,
             current_page: 0,
             last_shown_page: None,
+            scroll_dir: 1,
             last_page_by_path: HashMap::new(),
-            pages: HashMap::new(),
+            page_count_by_path: HashMap::new(),
+            ram_pages: HashMap::new(),
+            vram_pages: HashMap::new(),
             failed_pages: HashMap::new(),
             in_flight: HashSet::new(),
             cmd_tx: None,
@@ -95,7 +176,14 @@ impl PdfBrowserState {
             jump_input_active: false,
             jump_input_buf: String::new(),
             jump_focus_requested: false,
+            #[cfg(test)]
+            render_responses_received: 0,
         }
+    }
+
+    fn next_tick(&mut self) -> u64 {
+        self.access_tick = self.access_tick.saturating_add(1);
+        self.access_tick
     }
 
     /// True when the active file is a PDF with more than 1 page.
@@ -138,32 +226,39 @@ impl PdfBrowserState {
     /// True when the currently selected page (`> 0`) is still rendering in the background.
     #[must_use]
     pub(super) fn is_current_page_loading(&self) -> bool {
-        self.current_page > 0
-            && !self.pages.contains_key(&self.current_page)
-            && !self.failed_pages.contains_key(&self.current_page)
+        let Some(ref path) = self.active_path else {
+            return false;
+        };
+        if self.current_page == 0 {
+            return false;
+        }
+        let key = (path.clone(), self.current_page);
+        !self.ram_pages.contains_key(&key) && !self.failed_pages.contains_key(&key)
     }
 
     /// Error message if the currently selected page failed to render.
     #[must_use]
     pub(super) fn current_page_error(&self) -> Option<&str> {
-        self.failed_pages.get(&self.current_page).map(String::as_str)
+        let path = self.active_path.as_ref()?;
+        self.failed_pages.get(&(path.clone(), self.current_page)).map(String::as_str)
     }
 
-    /// Cached page entry for the current page, falling back to `last_shown_page` while the
-    /// newly selected page finishes rendering so rapid scrolling never flashes blank.
-    #[must_use]
-    pub(super) fn display_page_for(&self, path: &Path) -> Option<(usize, &CachedPdfPage)> {
+    /// Active or fallback cached secondary page index and RAM entry for `path`.
+    fn display_ram_entry(&self, path: &Path) -> Option<(usize, &RamCachedPage)> {
         if self.active_path.as_deref() != Some(path) || self.current_page == 0 {
             return None;
         }
-        if let Some(entry) = self.pages.get(&self.current_page) {
+        let cur_key = (path.to_path_buf(), self.current_page);
+        if let Some(entry) = self.ram_pages.get(&cur_key) {
             return Some((self.current_page, entry));
         }
         if let Some(prev) = self.last_shown_page
             && prev > 0
-            && let Some(entry) = self.pages.get(&prev)
         {
-            return Some((prev, entry));
+            let prev_key = (path.to_path_buf(), prev);
+            if let Some(entry) = self.ram_pages.get(&prev_key) {
+                return Some((prev, entry));
+            }
         }
         None
     }
@@ -171,13 +266,13 @@ impl PdfBrowserState {
     /// Resolution of the currently displayed secondary PDF page, if available.
     #[must_use]
     pub(super) fn current_page_resolution(&self, path: &Path) -> Option<(u32, u32)> {
-        self.display_page_for(path).map(|(_, p)| p.resolution)
+        self.display_ram_entry(path).map(|(_, p)| p.resolution)
     }
 
     /// Pixel buffer of the currently displayed secondary PDF page (for eyedropper/tools).
     #[must_use]
     pub(super) fn current_page_pixels(&self, path: &Path) -> Option<Arc<DecodedPixelBuffer>> {
-        self.display_page_for(path).map(|(_, p)| Arc::clone(&p.pixels))
+        self.display_ram_entry(path).map(|(_, p)| Arc::clone(&p.pixels))
     }
 
     /// Record which page index was just drawn to screen (used to keep the previous page visible
@@ -186,26 +281,72 @@ impl PdfBrowserState {
         self.last_shown_page = Some(page_idx);
     }
 
-    /// Lazily upload an 8-bit GPU texture for `page_idx` when GPU shaders/LUT/diff are active.
-    pub(super) fn ensure_gpu_uploaded(
+    /// Resolve a drawable `ImageSource` for the currently selected secondary PDF page (`> 0`),
+    /// touching its LRU recency and lazily uploading its CPU bitmap into VRAM if evicted.
+    pub(super) fn resolve_display_source(
         &mut self,
+        ctx: &egui::Context,
         render_state: Option<&egui_wgpu::RenderState>,
-        page_idx: usize,
-    ) -> bool {
-        let Some(entry) = self.pages.get_mut(&page_idx) else {
-            return false;
-        };
-        if entry.gpu.is_some() {
-            return true;
+        path: &Path,
+        need_gpu: bool,
+    ) -> Option<(usize, ImageSource)> {
+        let shown_idx = self.display_ram_entry(path).map(|(idx, _)| idx)?;
+        let key = (path.to_path_buf(), shown_idx);
+        let tick = self.next_tick();
+
+        if let Some(ram) = self.ram_pages.get_mut(&key) {
+            ram.last_used = tick;
         }
-        if let Some(rs) = render_state
-            && let DecodedPixelBuffer::Srgb8(color_img) = entry.pixels.as_ref()
+
+        // Upload from CPU RAM tier into VRAM tier on demand (no PDF re-render).
+        if !self.vram_pages.contains_key(&key) {
+            self.upload_vram_from_ram(ctx, &key, tick);
+        } else if let Some(vram) = self.vram_pages.get_mut(&key) {
+            vram.last_used = tick;
+        }
+
+        if need_gpu
+            && let Some(vram) = self.vram_pages.get_mut(&key)
+            && vram.gpu.is_none()
+            && let Some(rs) = render_state
+            && let Some(ram) = self.ram_pages.get(&key)
+            && let DecodedPixelBuffer::Srgb8(color_img) = ram.pixels.as_ref()
             && let Some(gpu) = upload_gpu_image_8bit(rs, color_img)
         {
-            entry.gpu = Some(gpu);
-            return true;
+            vram.gpu = Some(gpu);
         }
-        false
+
+        self.last_shown_page = Some(shown_idx);
+
+        let vram = self.vram_pages.get(&key)?;
+        let src = if need_gpu && let Some(ref gpu) = vram.gpu {
+            ImageSource::Gpu { bind_group: gpu.bind_group.clone(), size: gpu.size }
+        } else {
+            ImageSource::Egui { id: vram.texture.id(), size: vram.texture.resolution_vec2() }
+        };
+        Some((shown_idx, src))
+    }
+
+    fn upload_vram_from_ram(&mut self, ctx: &egui::Context, key: &PageKey, tick: u64) {
+        let Some((color_img, byte_size)) = self.ram_pages.get(key).and_then(|ram| {
+            let DecodedPixelBuffer::Srgb8(img) = ram.pixels.as_ref() else {
+                return None;
+            };
+            Some((img.clone(), ram.byte_size))
+        }) else {
+            return;
+        };
+
+        let tex_name = format!("pdf_{}_p{}", key.0.display(), key.1);
+        let texture = ctx.load_texture(tex_name, color_img, Default::default());
+        if let Some(old) = self
+            .vram_pages
+            .insert(key.clone(), VramCachedPage { texture, gpu: None, byte_size, last_used: tick })
+        {
+            self.vram_used_bytes = self.vram_used_bytes.saturating_sub(old.byte_size);
+        }
+        self.vram_used_bytes = self.vram_used_bytes.saturating_add(byte_size);
+        self.evict_vram();
     }
 
     fn ensure_worker(&mut self, egui_ctx: Option<egui::Context>) {
@@ -226,7 +367,8 @@ impl PdfBrowserState {
         }
     }
 
-    /// Sync active PDF state whenever the selected file changes.
+    /// Sync active PDF state whenever the selected file changes, preserving rendered pages
+    /// in the shared two-tier LRU cache so switching away and back is instant.
     pub(super) fn observe_current(&mut self, path: Option<&Path>, egui_ctx: Option<egui::Context>) {
         let target_pdf = path.filter(|p| is_pdf_path(p));
         if self.active_path.as_deref() == target_pdf {
@@ -240,11 +382,9 @@ impl PdfBrowserState {
             self.remember_page(prev_path, self.current_page);
         }
 
-        self.pages.clear();
-        self.failed_pages.clear();
-        self.in_flight.clear();
         self.page_count = None;
         self.last_shown_page = None;
+        self.scroll_dir = 1;
         self.scroll_accum_pts = 0.0;
         self.last_scroll_time = None;
         self.jump_input_active = false;
@@ -256,7 +396,18 @@ impl PdfBrowserState {
             self.current_page = self.last_page_by_path.get(&owned).copied().unwrap_or(0);
             self.active_path = Some(owned.clone());
             self.ensure_worker(egui_ctx);
-            if let Some(ref tx) = self.cmd_tx {
+
+            if let Some(&known_count) = self.page_count_by_path.get(&owned) {
+                self.page_count = Some(known_count);
+                if known_count == 0 {
+                    self.current_page = 0;
+                } else if self.current_page >= known_count {
+                    self.current_page = known_count.saturating_sub(1);
+                }
+                if known_count > 1 {
+                    self.queue_needed_pages();
+                }
+            } else if let Some(ref tx) = self.cmd_tx {
                 let _ = tx.send(WorkerCommand::Open { path: owned });
             }
         } else {
@@ -273,7 +424,16 @@ impl PdfBrowserState {
         self.last_page_by_path.insert(path, page);
     }
 
-    /// Drain finished worker responses and upload newly rendered page textures.
+    fn remember_page_count(&mut self, path: PathBuf, count: usize) {
+        if self.page_count_by_path.len() >= MAX_REMEMBERED_FILES
+            && !self.page_count_by_path.contains_key(&path)
+        {
+            self.page_count_by_path.clear();
+        }
+        self.page_count_by_path.insert(path, count);
+    }
+
+    /// Drain finished worker responses and store rendered pages into the two-tier LRU cache.
     pub(super) fn poll_results(&mut self, ctx: &egui::Context) {
         let mut received = Vec::new();
         if let Some(ref rx) = self.res_rx {
@@ -286,6 +446,7 @@ impl PdfBrowserState {
         for resp in received {
             match resp {
                 WorkerResponse::Opened { path, page_count } => {
+                    self.remember_page_count(path.clone(), page_count);
                     if self.active_path.as_deref() != Some(path.as_path()) {
                         continue;
                     }
@@ -301,26 +462,52 @@ impl PdfBrowserState {
                     }
                 },
                 WorkerResponse::PageReady { path, page_idx, image, resolution } => {
-                    if self.active_path.as_deref() != Some(path.as_path()) {
+                    #[cfg(test)]
+                    {
+                        self.render_responses_received =
+                            self.render_responses_received.saturating_add(1);
+                    }
+                    let key = (path.clone(), page_idx);
+                    self.in_flight.remove(&key);
+                    self.failed_pages.remove(&key);
+
+                    let is_active_doc = self.active_path.as_deref() == Some(path.as_path());
+                    if self.ram_budget_bytes == 0
+                        && (!is_active_doc || page_idx != self.current_page)
+                    {
                         continue;
                     }
-                    self.in_flight.remove(&page_idx);
-                    self.failed_pages.remove(&page_idx);
-                    let pixels = Arc::new(DecodedPixelBuffer::Srgb8(image.clone()));
-                    let tex_name = format!("pdf_{}_p{}", path.display(), page_idx);
-                    let texture = ctx.load_texture(tex_name, image, Default::default());
-                    self.pages
-                        .insert(page_idx, CachedPdfPage { texture, gpu: None, pixels, resolution });
-                    self.evict_distant_pages();
-                    need_repaint = true;
+
+                    let byte_size = color_image_byte_size(&image);
+                    let tick = self.next_tick();
+                    let pixels = Arc::new(DecodedPixelBuffer::Srgb8(image));
+                    if let Some(old) = self.ram_pages.insert(
+                        key.clone(),
+                        RamCachedPage { pixels, resolution, byte_size, last_used: tick },
+                    ) {
+                        self.ram_used_bytes = self.ram_used_bytes.saturating_sub(old.byte_size);
+                    }
+                    self.ram_used_bytes = self.ram_used_bytes.saturating_add(byte_size);
+
+                    // Eagerly upload active and immediately adjacent pages to VRAM for zero-jank
+                    // flips; keep farther pages in CPU RAM until actually viewed.
+                    if is_active_doc && page_idx.abs_diff(self.current_page) <= 1 {
+                        self.upload_vram_from_ram(ctx, &key, tick);
+                    }
+
+                    self.evict_ram();
+                    self.evict_vram();
+                    if is_active_doc {
+                        need_repaint = true;
+                    }
                 },
                 WorkerResponse::PageFailed { path, page_idx, message } => {
-                    if self.active_path.as_deref() != Some(path.as_path()) {
-                        continue;
+                    let key = (path.clone(), page_idx);
+                    self.in_flight.remove(&key);
+                    self.failed_pages.insert(key, message);
+                    if self.active_path.as_deref() == Some(path.as_path()) {
+                        need_repaint = true;
                     }
-                    self.in_flight.remove(&page_idx);
-                    self.failed_pages.insert(page_idx, message);
-                    need_repaint = true;
                 },
             }
         }
@@ -330,61 +517,139 @@ impl PdfBrowserState {
         }
     }
 
-    fn evict_distant_pages(&mut self) {
-        while self.pages.len() > MAX_CACHED_PAGES {
-            let current = self.current_page;
-            let last_shown = self.last_shown_page;
-            let farthest = self
-                .pages
-                .keys()
-                .copied()
-                .filter(|&idx| idx != current && Some(idx) != last_shown)
-                .max_by_key(|&idx| idx.abs_diff(current));
-            let Some(victim) = farthest else {
+    fn is_protected_key(&self, key: &PageKey) -> bool {
+        let Some(ref active) = self.active_path else {
+            return false;
+        };
+        if key.0 != *active {
+            return false;
+        }
+        key.1 == self.current_page || self.last_shown_page == Some(key.1)
+    }
+
+    fn evict_ram(&mut self) {
+        while self.ram_used_bytes > self.ram_budget_bytes {
+            let victim = self
+                .ram_pages
+                .iter()
+                .filter(|(k, _)| !self.is_protected_key(k))
+                .min_by_key(|(_, entry)| entry.last_used)
+                .map(|(k, _)| k.clone());
+            let Some(victim_key) = victim else {
                 break;
             };
-            self.pages.remove(&victim);
+            if let Some(removed) = self.ram_pages.remove(&victim_key) {
+                self.ram_used_bytes = self.ram_used_bytes.saturating_sub(removed.byte_size);
+            }
+            if let Some(vram) = self.vram_pages.remove(&victim_key) {
+                self.vram_used_bytes = self.vram_used_bytes.saturating_sub(vram.byte_size);
+            }
         }
+    }
+
+    fn evict_vram(&mut self) {
+        while self.vram_pages.len() > MIN_VRAM_TEXTURES
+            && self.vram_used_bytes > self.vram_budget_bytes
+        {
+            let victim = self
+                .vram_pages
+                .iter()
+                .filter(|(k, _)| !self.is_protected_key(k))
+                .min_by_key(|(_, entry)| entry.last_used)
+                .map(|(k, _)| k.clone());
+            let Some(victim_key) = victim else {
+                break;
+            };
+            if let Some(removed) = self.vram_pages.remove(&victim_key) {
+                self.vram_used_bytes = self.vram_used_bytes.saturating_sub(removed.byte_size);
+            }
+        }
+    }
+
+    /// Compute directional prefetch targets (`+dir`, `-dir`, `+2*dir`) within `1..total`.
+    fn directional_prefetch_targets(&self, total: usize) -> Vec<usize> {
+        if self.ram_budget_bytes == 0 || total <= 1 {
+            return Vec::new();
+        }
+        let dir = if self.scroll_dir < 0 { -1isize } else { 1isize };
+        let offsets = [dir, -dir, dir.saturating_mul(2)];
+        let mut out = Vec::with_capacity(offsets.len());
+        for off in offsets {
+            if let Some(idx) = self.current_page.checked_add_signed(off)
+                && idx > 0
+                && idx < total
+                && !out.contains(&idx)
+            {
+                out.push(idx);
+            }
+        }
+        out
     }
 
     fn queue_needed_pages(&mut self) {
         let Some(total) = self.page_count.filter(|&n| n > 1) else {
             return;
         };
-        let Some(ref path) = self.active_path else {
+        let Some(path) = self.active_path.clone() else {
             return;
         };
-        let Some(ref tx) = self.cmd_tx else {
+        let Some(tx) = self.cmd_tx.clone() else {
             return;
         };
 
         let cur = self.current_page;
-        // Request the active page first (priority = true), then adjacent prefetch pages.
-        let mut targets: Vec<(usize, bool)> = Vec::with_capacity(4);
+        let prefetch = self.directional_prefetch_targets(total);
+
+        let mut keep_pages = Vec::with_capacity(prefetch.len().saturating_add(1));
         if cur > 0 {
-            targets.push((cur, true));
+            keep_pages.push(cur);
         }
-        if cur.saturating_add(1) < total {
-            targets.push((cur.saturating_add(1), false));
-        }
-        if cur > 1 {
-            targets.push((cur.saturating_sub(1), false));
-        }
-        if cur.saturating_add(2) < total {
-            targets.push((cur.saturating_add(2), false));
+        for &p in &prefetch {
+            if !keep_pages.contains(&p) {
+                keep_pages.push(p);
+            }
         }
 
-        for (page_idx, priority) in targets {
-            if page_idx == 0
-                || self.pages.contains_key(&page_idx)
-                || self.in_flight.contains(&page_idx)
-                || self.failed_pages.contains_key(&page_idx)
+        // Prune stale queued prefetches outside the active directional window.
+        let _ = tx.send(WorkerCommand::PrunePrefetch {
+            path: path.clone(),
+            keep_pages: keep_pages.clone(),
+        });
+        self.in_flight.retain(|(p, idx)| *p == path && keep_pages.contains(idx));
+
+        // Promote an already-in-flight active page without re-enqueuing a duplicate render, or
+        // enqueue it at the front if it is not yet in flight.
+        if cur > 0 {
+            let key = (path.clone(), cur);
+            if !self.ram_pages.contains_key(&key) && !self.failed_pages.contains_key(&key) {
+                if self.in_flight.contains(&key) {
+                    let _ = tx.send(WorkerCommand::Promote { path: path.clone(), page_idx: cur });
+                } else if tx
+                    .send(WorkerCommand::RenderPage {
+                        path: path.clone(),
+                        page_idx: cur,
+                        priority: true,
+                    })
+                    .is_ok()
+                {
+                    self.in_flight.insert(key);
+                }
+            }
+        }
+
+        for page_idx in prefetch {
+            let key = (path.clone(), page_idx);
+            if self.ram_pages.contains_key(&key)
+                || self.in_flight.contains(&key)
+                || self.failed_pages.contains_key(&key)
             {
                 continue;
             }
-            if tx.send(WorkerCommand::RenderPage { path: path.clone(), page_idx, priority }).is_ok()
+            if tx
+                .send(WorkerCommand::RenderPage { path: path.clone(), page_idx, priority: false })
+                .is_ok()
             {
-                self.in_flight.insert(page_idx);
+                self.in_flight.insert(key);
             }
         }
     }
@@ -398,11 +663,20 @@ impl PdfBrowserState {
         if clamped == self.current_page {
             return false;
         }
+        self.scroll_dir = if clamped > self.current_page { 1 } else { -1 };
         self.current_page = clamped;
         self.jump_input_active = false;
         if let Some(path) = self.active_path.clone() {
-            self.remember_page(path, clamped);
+            self.remember_page(path.clone(), clamped);
+            let key = (path, clamped);
+            if self.ram_pages.contains_key(&key) {
+                let tick = self.next_tick();
+                if let Some(ram) = self.ram_pages.get_mut(&key) {
+                    ram.last_used = tick;
+                }
+            }
         }
+        self.evict_ram();
         self.queue_needed_pages();
         true
     }
@@ -610,13 +884,33 @@ impl PdfBrowserState {
         Some(resp.response.rect)
     }
 
+    fn remove_cached_pages_for_path(&mut self, path: &Path) {
+        self.ram_pages.retain(|(p, _), entry| {
+            if p == path {
+                self.ram_used_bytes = self.ram_used_bytes.saturating_sub(entry.byte_size);
+                false
+            } else {
+                true
+            }
+        });
+        self.vram_pages.retain(|(p, _), entry| {
+            if p == path {
+                self.vram_used_bytes = self.vram_used_bytes.saturating_sub(entry.byte_size);
+                false
+            } else {
+                true
+            }
+        });
+        self.failed_pages.retain(|(p, _), _| p != path);
+        self.in_flight.retain(|(p, _)| p != path);
+    }
+
     /// Invalidate cached pages and worker document for `path` (e.g. after file edit/reload).
     pub(super) fn invalidate_path(&mut self, path: &Path) {
         self.last_page_by_path.remove(path);
+        self.page_count_by_path.remove(path);
+        self.remove_cached_pages_for_path(path);
         if self.active_path.as_deref() == Some(path) {
-            self.pages.clear();
-            self.failed_pages.clear();
-            self.in_flight.clear();
             self.page_count = None;
             self.last_shown_page = None;
             self.current_page = 0;
@@ -629,30 +923,63 @@ impl PdfBrowserState {
         }
     }
 
-    /// Migrate state when a PDF file is renamed in place.
+    /// Migrate cached pages and session state when a PDF file is renamed in place.
     pub(super) fn migrate_renamed_path(&mut self, old_path: &Path, new_path: &Path) {
-        if let Some(page) = self.last_page_by_path.remove(old_path) {
-            self.last_page_by_path.insert(new_path.to_path_buf(), page);
+        if old_path == new_path {
+            return;
         }
+        let new_buf = new_path.to_path_buf();
+        if let Some(page) = self.last_page_by_path.remove(old_path) {
+            self.last_page_by_path.insert(new_buf.clone(), page);
+        }
+        if let Some(count) = self.page_count_by_path.remove(old_path) {
+            self.page_count_by_path.insert(new_buf.clone(), count);
+        }
+
+        let ram_keys: Vec<PageKey> =
+            self.ram_pages.keys().filter(|(p, _)| p == old_path).cloned().collect();
+        for key in ram_keys {
+            if let Some(entry) = self.ram_pages.remove(&key) {
+                self.ram_pages.insert((new_buf.clone(), key.1), entry);
+            }
+        }
+
+        let vram_keys: Vec<PageKey> =
+            self.vram_pages.keys().filter(|(p, _)| p == old_path).cloned().collect();
+        for key in vram_keys {
+            if let Some(entry) = self.vram_pages.remove(&key) {
+                self.vram_pages.insert((new_buf.clone(), key.1), entry);
+            }
+        }
+
+        self.failed_pages.retain(|(p, _), _| p != old_path);
+        self.in_flight.retain(|(p, _)| p != old_path);
+
         if self.active_path.as_deref() == Some(old_path) {
-            self.active_path = Some(new_path.to_path_buf());
-            self.in_flight.clear();
+            self.active_path = Some(new_buf.clone());
             if let Some(ref tx) = self.cmd_tx {
                 let _ = tx.send(WorkerCommand::Invalidate { path: old_path.to_path_buf() });
-                let _ = tx.send(WorkerCommand::Open { path: new_path.to_path_buf() });
+                let _ = tx.send(WorkerCommand::Open { path: new_buf });
             }
+        } else if let Some(ref tx) = self.cmd_tx {
+            let _ = tx.send(WorkerCommand::Invalidate { path: old_path.to_path_buf() });
         }
     }
 
-    /// Clear all cached pages and drop the cached PDF document (e.g. on directory change).
+    /// Clear all cached pages and drop cached PDF documents (e.g. on directory change).
     pub(super) fn clear(&mut self) {
         self.active_path = None;
         self.page_count = None;
         self.current_page = 0;
         self.last_shown_page = None;
-        self.pages.clear();
+        self.scroll_dir = 1;
+        self.ram_pages.clear();
+        self.vram_pages.clear();
+        self.ram_used_bytes = 0;
+        self.vram_used_bytes = 0;
         self.failed_pages.clear();
         self.in_flight.clear();
+        self.page_count_by_path.clear();
         self.scroll_accum_pts = 0.0;
         self.last_scroll_time = None;
         self.jump_input_active = false;
@@ -693,17 +1020,42 @@ fn cap_color_image_to_max_texture(mut color_image: egui::ColorImage) -> egui::Co
     }
 }
 
+fn get_or_load_doc<'a>(
+    doc_cache: &'a mut VecDeque<(PathBuf, hayro::hayro_syntax::Pdf)>,
+    path: &Path,
+) -> Result<&'a hayro::hayro_syntax::Pdf, String> {
+    if let Some(pos) = doc_cache.iter().position(|(p, _)| p == path) {
+        if pos != 0
+            && let Some(entry) = doc_cache.remove(pos)
+        {
+            doc_cache.push_front(entry);
+        }
+        return doc_cache
+            .front()
+            .map(|(_, doc)| doc)
+            .ok_or_else(|| "PDF document cache empty".to_string());
+    }
+
+    let bytes = fs::read(path).map_err(|e| format!("Failed to read PDF: {e}"))?;
+    let doc = crate::pdf_render::parse_pdf(bytes)?;
+    doc_cache.push_front((path.to_path_buf(), doc));
+    while doc_cache.len() > MAX_CACHED_DOCS {
+        let _ = doc_cache.pop_back();
+    }
+    doc_cache.front().map(|(_, doc)| doc).ok_or_else(|| "PDF document cache empty".to_string())
+}
+
 fn pdf_worker_loop(
     cmd_rx: Receiver<WorkerCommand>,
     res_tx: Sender<WorkerResponse>,
     pdf_config: PdfConfig,
     egui_ctx: Option<egui::Context>,
 ) {
-    let mut cached_doc: Option<(PathBuf, hayro::hayro_syntax::Pdf)> = None;
-    let mut queue: VecDeque<(PathBuf, usize)> = VecDeque::new();
+    let mut doc_cache: VecDeque<(PathBuf, hayro::hayro_syntax::Pdf)> = VecDeque::new();
+    let mut queue: VecDeque<PageKey> = VecDeque::new();
 
     let enqueue =
-        |queue: &mut VecDeque<(PathBuf, usize)>, path: PathBuf, page_idx: usize, priority: bool| {
+        |queue: &mut VecDeque<PageKey>, path: PathBuf, page_idx: usize, priority: bool| {
             if priority {
                 queue.retain(|(p, idx)| !(*p == path && *idx == page_idx));
                 queue.push_front((path, page_idx));
@@ -713,7 +1065,6 @@ fn pdf_worker_loop(
         };
 
     loop {
-        // Block for the next command only when no render work is queued.
         let first_cmd = if queue.is_empty() {
             match cmd_rx.recv() {
                 Ok(cmd) => Some(cmd),
@@ -729,8 +1080,8 @@ fn pdf_worker_loop(
 
         let mut latest_open: Option<PathBuf> = None;
         let handle_cmd = |cmd: WorkerCommand,
-                          cached_doc: &mut Option<(PathBuf, hayro::hayro_syntax::Pdf)>,
-                          queue: &mut VecDeque<(PathBuf, usize)>,
+                          doc_cache: &mut VecDeque<(PathBuf, hayro::hayro_syntax::Pdf)>,
+                          queue: &mut VecDeque<PageKey>,
                           latest_open: &mut Option<PathBuf>| {
             match cmd {
                 WorkerCommand::Open { path } => {
@@ -740,17 +1091,27 @@ fn pdf_worker_loop(
                 WorkerCommand::RenderPage { path, page_idx, priority } => {
                     enqueue(queue, path, page_idx, priority);
                 },
-                WorkerCommand::Invalidate { path } => {
-                    if cached_doc.as_ref().is_some_and(|(p, _)| *p == path) {
-                        *cached_doc = None;
+                WorkerCommand::Promote { path, page_idx } => {
+                    if let Some(pos) =
+                        queue.iter().position(|(p, idx)| *p == path && *idx == page_idx)
+                        && pos != 0
+                        && let Some(item) = queue.remove(pos)
+                    {
+                        queue.push_front(item);
                     }
+                },
+                WorkerCommand::PrunePrefetch { path, keep_pages } => {
+                    queue.retain(|(p, idx)| *p == path && keep_pages.contains(idx));
+                },
+                WorkerCommand::Invalidate { path } => {
+                    doc_cache.retain(|(p, _)| *p != path);
                     queue.retain(|(p, _)| *p != path);
                     if latest_open.as_ref() == Some(&path) {
                         *latest_open = None;
                     }
                 },
                 WorkerCommand::Clear => {
-                    *cached_doc = None;
+                    doc_cache.clear();
                     queue.clear();
                     *latest_open = None;
                 },
@@ -758,29 +1119,16 @@ fn pdf_worker_loop(
         };
 
         if let Some(cmd) = first_cmd {
-            handle_cmd(cmd, &mut cached_doc, &mut queue, &mut latest_open);
+            handle_cmd(cmd, &mut doc_cache, &mut queue, &mut latest_open);
             while let Ok(cmd) = cmd_rx.try_recv() {
-                handle_cmd(cmd, &mut cached_doc, &mut queue, &mut latest_open);
+                handle_cmd(cmd, &mut doc_cache, &mut queue, &mut latest_open);
             }
         }
 
         if let Some(open_path) = latest_open {
-            let page_count = if let Some((ref cached_path, ref doc)) = cached_doc
-                && *cached_path == open_path
-            {
-                doc.pages().len()
-            } else {
-                match fs::read(&open_path)
-                    .map_err(|e| e.to_string())
-                    .and_then(crate::pdf_render::parse_pdf)
-                {
-                    Ok(doc) => {
-                        let count = doc.pages().len();
-                        cached_doc = Some((open_path.clone(), doc));
-                        count
-                    },
-                    Err(_) => 0,
-                }
+            let page_count = match get_or_load_doc(&mut doc_cache, &open_path) {
+                Ok(doc) => doc.pages().len(),
+                Err(_) => 0,
             };
             if res_tx.send(WorkerResponse::Opened { path: open_path, page_count }).is_err() {
                 return;
@@ -795,35 +1143,10 @@ fn pdf_worker_loop(
             continue;
         };
 
-        // Ensure the target document is loaded in the worker cache.
-        let need_load = cached_doc.as_ref().is_none_or(|(p, _)| *p != path);
-        if need_load {
-            match fs::read(&path)
-                .map_err(|e| format!("Failed to read PDF: {e}"))
-                .and_then(crate::pdf_render::parse_pdf)
-            {
-                Ok(doc) => {
-                    cached_doc = Some((path.clone(), doc));
-                },
-                Err(message) => {
-                    if res_tx.send(WorkerResponse::PageFailed { path, page_idx, message }).is_err()
-                    {
-                        return;
-                    }
-                    if let Some(ref ctx) = egui_ctx {
-                        ctx.request_repaint();
-                    }
-                    continue;
-                },
-            }
-        }
-
         let mem_limit = crate::scanner::get_image_memory_limit();
-        let render_result = if let Some((_, ref doc)) = cached_doc {
+        let render_result = get_or_load_doc(&mut doc_cache, &path).and_then(|doc| {
             crate::pdf_render::render_pdf_page_from_doc(doc, page_idx, pdf_config, mem_limit)
-        } else {
-            Err("PDF document unavailable".to_string())
-        };
+        });
 
         let response = match render_result {
             Ok(dyn_img) => {
@@ -864,7 +1187,7 @@ mod tests {
         }
     }
 
-    fn build_three_page_pdf() -> Vec<u8> {
+    fn build_n_page_pdf(page_dims: &[(u32, u32, u8)]) -> Vec<u8> {
         let mut out = Vec::new();
         out.extend_from_slice(b"%PDF-1.4\n");
         let stream_obj = |data: &[u8]| {
@@ -884,19 +1207,32 @@ mod tests {
             obj.extend_from_slice(b"\nendstream");
             obj
         };
-        let objects: Vec<Vec<u8>> = vec![
+
+        let mut kids = String::new();
+        let mut objects: Vec<Vec<u8>> = vec![
             b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
-            b"<< /Type /Pages /Kids [3 0 R 6 0 R 9 0 R] /Count 3 >>".to_vec(),
-            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 20 10] /Resources << /XObject << /Im0 5 0 R >> >> /Contents 4 0 R >>".to_vec(),
-            stream_obj(b"q 20 0 0 10 0 0 cm /Im0 Do Q"),
-            gray_obj(20, 10, 10),
-            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 30 15] /Resources << /XObject << /Im0 8 0 R >> >> /Contents 7 0 R >>".to_vec(),
-            stream_obj(b"q 30 0 0 15 0 0 cm /Im0 Do Q"),
-            gray_obj(30, 15, 120),
-            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 40 20] /Resources << /XObject << /Im0 11 0 R >> >> /Contents 10 0 R >>".to_vec(),
-            stream_obj(b"q 40 0 0 20 0 0 cm /Im0 Do Q"),
-            gray_obj(40, 20, 240),
+            Vec::new(), // placeholder for /Pages
         ];
+        for (i, &(w, h, val)) in page_dims.iter().enumerate() {
+            let page_obj_id = 3 + i * 3;
+            let content_obj_id = page_obj_id + 1;
+            let img_obj_id = page_obj_id + 2;
+            if !kids.is_empty() {
+                kids.push(' ');
+            }
+            kids.push_str(&format!("{page_obj_id} 0 R"));
+            objects.push(
+                format!(
+                    "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {w} {h}] /Resources << /XObject << /Im0 {img_obj_id} 0 R >> >> /Contents {content_obj_id} 0 R >>"
+                )
+                .into_bytes(),
+            );
+            objects.push(stream_obj(format!("q {w} 0 0 {h} 0 0 cm /Im0 Do Q").as_bytes()));
+            objects.push(gray_obj(w, h, val));
+        }
+        objects[1] =
+            format!("<< /Type /Pages /Kids [{kids}] /Count {} >>", page_dims.len()).into_bytes();
+
         let mut offsets = Vec::with_capacity(objects.len());
         for (idx, body) in objects.iter().enumerate() {
             offsets.push(out.len());
@@ -919,27 +1255,34 @@ mod tests {
     }
 
     #[test]
+    fn ram_budget_auto_caps_to_quarter_of_system_ram() {
+        let gib = 1024 * 1024 * 1024u64;
+        assert_eq!(compute_ram_budget_bytes(0, 16 * gib), 0);
+        // 16 GiB RAM: 1024 MiB configured < 4 GiB quarter -> keeps full 1024 MiB.
+        assert_eq!(compute_ram_budget_bytes(1024, 16 * gib), 1024 * 1024 * 1024);
+        // 2 GiB RAM: 1024 MiB configured > 512 MiB quarter -> caps to 512 MiB.
+        assert_eq!(compute_ram_budget_bytes(1024, 2 * gib), 512 * 1024 * 1024);
+    }
+
+    #[test]
     fn wheel_scroll_steps_discrete_lines_and_accumulates_touchpad_points() {
         let mut browser = PdfBrowserState::new(PdfConfig::default());
         browser.active_path = Some(PathBuf::from("doc.pdf"));
         browser.page_count = Some(5);
 
         let t0 = Instant::now();
-        // Scroll down (negative dy) with 3-line detent steps exactly 1 page.
         assert!(
             browser
                 .handle_wheel_events(&[wheel_event(egui::MouseWheelUnit::Line, -3.0, false)], t0)
         );
         assert_eq!(browser.current_page(), 1);
 
-        // Ctrl+wheel is ignored.
         assert!(
             !browser
                 .handle_wheel_events(&[wheel_event(egui::MouseWheelUnit::Line, -1.0, true)], t0)
         );
         assert_eq!(browser.current_page(), 1);
 
-        // Touchpad smooth points accumulate until threshold (48pt) is crossed.
         assert!(
             !browser
                 .handle_wheel_events(&[wheel_event(egui::MouseWheelUnit::Point, -20.0, false)], t0)
@@ -956,7 +1299,6 @@ mod tests {
         );
         assert_eq!(browser.current_page(), 2);
 
-        // Scroll up (positive dy) returns to previous page, clamping at 0.
         assert!(
             browser.handle_wheel_events(&[wheel_event(egui::MouseWheelUnit::Line, 1.0, false)], t0)
         );
@@ -971,7 +1313,6 @@ mod tests {
         );
         assert_eq!(browser.current_page(), 0);
 
-        // Single-page PDF ignores wheel events.
         browser.page_count = Some(1);
         assert!(
             !browser
@@ -980,14 +1321,25 @@ mod tests {
     }
 
     #[test]
-    fn worker_opens_multi_page_pdf_and_renders_requested_page()
+    fn two_tier_lru_cache_survives_vram_eviction_and_file_switches_without_rerender()
     -> Result<(), Box<dyn std::error::Error>> {
         let dir = tempfile::tempdir()?;
-        let pdf_path = dir.path().join("multi.pdf");
-        fs::write(&pdf_path, build_three_page_pdf())?;
+        let pdf_path = dir.path().join("six.pdf");
+        // 6 pages of 20x10 = 800 bytes RGBA each.
+        let pdf_bytes = build_n_page_pdf(&[
+            (20, 10, 10),
+            (20, 10, 40),
+            (20, 10, 80),
+            (20, 10, 120),
+            (20, 10, 160),
+            (20, 10, 200),
+        ]);
+        fs::write(&pdf_path, pdf_bytes)?;
 
         let egui_ctx = egui::Context::default();
-        let mut browser = PdfBrowserState::new(PdfConfig::default());
+        // Generous RAM budget (holds all 5 secondary pages = 4000 bytes), tight VRAM budget
+        // (1600 bytes => caps to MIN_VRAM_TEXTURES = 4 textures).
+        let mut browser = PdfBrowserState::with_budgets(PdfConfig::default(), 64 * 1024, 1600);
         browser.observe_current(Some(&pdf_path), Some(egui_ctx.clone()));
 
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -995,27 +1347,107 @@ mod tests {
             browser.poll_results(&egui_ctx);
             thread::sleep(Duration::from_millis(10));
         }
-        assert_eq!(browser.page_count(), Some(3));
-        assert!(browser.is_multi_page());
+        assert_eq!(browser.page_count(), Some(6));
 
-        // Step to page 2 (index 1) and wait for its rendered texture.
-        assert!(browser.step_pages(1));
-        assert_eq!(browser.current_page(), 1);
-        while browser.current_page_resolution(&pdf_path) != Some((30, 15))
-            && Instant::now() < deadline
-        {
-            browser.poll_results(&egui_ctx);
-            thread::sleep(Duration::from_millis(10));
+        // Visit every secondary page 1..=5 so all 5 are cached in RAM.
+        for page_idx in 1..=5 {
+            assert!(browser.set_page(page_idx));
+            while browser.resolve_display_source(&egui_ctx, None, &pdf_path, false).map(|(i, _)| i)
+                != Some(page_idx)
+                && Instant::now() < deadline
+            {
+                browser.poll_results(&egui_ctx);
+                thread::sleep(Duration::from_millis(10));
+            }
+            assert_eq!(
+                browser.resolve_display_source(&egui_ctx, None, &pdf_path, false).map(|(i, _)| i),
+                Some(page_idx)
+            );
         }
-        assert_eq!(browser.current_page_resolution(&pdf_path), Some((30, 15)));
-        assert_eq!(browser.status_info_for(Some(&pdf_path)), Some((2, 3)));
 
-        // Switching to a non-PDF remembers page 1 and restores it on return.
-        let other = dir.path().join("photo.png");
+        // All 5 secondary pages remain in RAM; VRAM evicted oldest down to MIN_VRAM_TEXTURES (4).
+        assert_eq!(browser.ram_pages.len(), 5);
+        assert_eq!(browser.vram_pages.len(), MIN_VRAM_TEXTURES);
+        assert!(!browser.vram_pages.contains_key(&(pdf_path.clone(), 1)));
+
+        let renders_after_first_pass = browser.render_responses_received;
+        assert_eq!(renders_after_first_pass, 5, "each secondary page should render at most once");
+
+        // Going back to page 1 (evicted from VRAM, still in RAM) re-uploads with ZERO re-render!
+        assert!(browser.set_page(1));
+        assert_eq!(
+            browser.resolve_display_source(&egui_ctx, None, &pdf_path, false).map(|(i, _)| i),
+            Some(1)
+        );
+        assert!(browser.vram_pages.contains_key(&(pdf_path.clone(), 1)));
+
+        // Switching to another file and returning preserves the RAM cache with ZERO re-renders!
+        let other = dir.path().join("other.png");
         browser.observe_current(Some(&other), Some(egui_ctx.clone()));
         assert!(!browser.is_multi_page());
         browser.observe_current(Some(&pdf_path), Some(egui_ctx.clone()));
         assert_eq!(browser.current_page(), 1);
+        assert_eq!(
+            browser.resolve_display_source(&egui_ctx, None, &pdf_path, false).map(|(i, _)| i),
+            Some(1)
+        );
+        thread::sleep(Duration::from_millis(50));
+        browser.poll_results(&egui_ctx);
+        assert_eq!(browser.render_responses_received, renders_after_first_pass);
         Ok(())
+    }
+
+    #[test]
+    fn true_lru_evicts_least_recently_used_ram_page_and_zero_budget_disables_prefetch() {
+        let egui_ctx = egui::Context::default();
+        let path = PathBuf::from("lru.pdf");
+        // Each 10x10 RGBA page = 400 bytes; RAM budget 800 bytes fits 2 pages.
+        let mut browser = PdfBrowserState::with_budgets(PdfConfig::default(), 800, 4096);
+        browser.active_path = Some(path.clone());
+        browser.page_count = Some(6);
+
+        let insert_fake = |b: &mut PdfBrowserState, idx: usize| {
+            let img = egui::ColorImage::new([10, 10], vec![egui::Color32::GRAY; 100]);
+            let tick = b.next_tick();
+            let byte_size = color_image_byte_size(&img);
+            b.ram_pages.insert(
+                (path.clone(), idx),
+                RamCachedPage {
+                    pixels: Arc::new(DecodedPixelBuffer::Srgb8(img)),
+                    resolution: (10, 10),
+                    byte_size,
+                    last_used: tick,
+                },
+            );
+            b.ram_used_bytes = b.ram_used_bytes.saturating_add(byte_size);
+        };
+
+        insert_fake(&mut browser, 1);
+        insert_fake(&mut browser, 2);
+        // Touch page 1 so page 2 becomes the least recently used.
+        browser.current_page = 1;
+        let _ = browser.resolve_display_source(&egui_ctx, None, &path, false);
+
+        // Insert page 5 while viewing page 5 -> page 2 (oldest LRU) is evicted, page 1 survives.
+        browser.current_page = 5;
+        insert_fake(&mut browser, 5);
+        browser.evict_ram();
+        assert!(browser.ram_pages.contains_key(&(path.clone(), 5)));
+        assert!(browser.ram_pages.contains_key(&(path.clone(), 1)));
+        assert!(!browser.ram_pages.contains_key(&(path.clone(), 2)));
+
+        // Directional prefetch: scrolling down prefetches +1, -1, +2; scrolling up prefetches -1, +1, -2.
+        browser.current_page = 3;
+        browser.scroll_dir = 1;
+        assert_eq!(browser.directional_prefetch_targets(6), vec![4, 2, 5]);
+        browser.scroll_dir = -1;
+        assert_eq!(browser.directional_prefetch_targets(6), vec![2, 4, 1]);
+
+        // Zero RAM budget disables background prefetch completely.
+        let mut zero_browser = PdfBrowserState::with_budgets(PdfConfig::default(), 0, 4096);
+        zero_browser.active_path = Some(path);
+        zero_browser.page_count = Some(6);
+        zero_browser.current_page = 3;
+        assert!(zero_browser.directional_prefetch_targets(6).is_empty());
     }
 }

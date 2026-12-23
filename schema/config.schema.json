@@ -113,6 +113,7 @@
       ],
       "default": {
         "native_image_resolution": true,
+        "page_cache_mb": 1024,
         "render_dpi": 144.0
       }
     },
@@ -479,6 +480,13 @@
           "description": "When true (default), PDF pages containing a single full-page raster image render at the embedded image's native pixel resolution instead of `render_dpi`.",
           "type": "boolean",
           "default": true
+        },
+        "page_cache_mb": {
+          "description": "Maximum CPU RAM budget in MiB for caching rendered PDF pages in the GUI page browser (default: `1024`, auto-capped to 25% of system RAM; `0` keeps only the active page with no background prefetch).",
+          "type": "integer",
+          "format": "uint32",
+          "default": 1024,
+          "minimum": 0
         },
         "render_dpi": {
           "description": "Render resolution in DPI for general (vector/text) PDF pages (`18.0..=1200.0`, default: `144.0`, i.e. 2.0x scale).",

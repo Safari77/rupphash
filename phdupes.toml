@@ -172,6 +172,12 @@ render_dpi = 144.0
 # Default: true
 native_image_resolution = true
 
+# Maximum CPU RAM budget in MiB for caching rendered PDF pages in the GUI
+# page browser (auto-capped to 25% of system RAM; 0 disables background page
+# caching and keeps only the currently displayed page).
+# Range: >= 0 | Default: 1024
+page_cache_mb = 1024
+
 # Named reference GPS coordinates used for distance and bearing search queries
 # (e.g. `near:home:10km`). Supports both `{ lat = ..., lon = ... }` and
 # `[lon, lat]` (note longitude-first order in the array form).

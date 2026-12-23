@@ -646,7 +646,7 @@ mod tests {
             Some((160, 120))
         );
         // Custom 216 DPI = 3.0x => 240x180.
-        let cfg_216 = PdfConfig { render_dpi: 216.0, native_image_resolution: true };
+        let cfg_216 = PdfConfig { render_dpi: 216.0, ..PdfConfig::default() };
         assert_eq!(pdf_first_page_resolution(&visible_text_pdf, cfg_216), Some((240, 180)));
     }
 
@@ -667,9 +667,11 @@ mod tests {
         assert_eq!(pdf_first_page_resolution(&clipped_pdf, PdfConfig::default()), Some((80, 60)));
 
         // Disabling native_image_resolution applies configured DPI.
-        let cfg_72 = PdfConfig { render_dpi: 72.0, native_image_resolution: false };
+        let cfg_72 =
+            PdfConfig { render_dpi: 72.0, native_image_resolution: false, ..PdfConfig::default() };
         assert_eq!(pdf_first_page_resolution(&clipped_pdf, cfg_72), Some((80, 60)));
-        let cfg_144 = PdfConfig { render_dpi: 144.0, native_image_resolution: false };
+        let cfg_144 =
+            PdfConfig { render_dpi: 144.0, native_image_resolution: false, ..PdfConfig::default() };
         assert_eq!(pdf_first_page_resolution(&clipped_pdf, cfg_144), Some((160, 120)));
 
         // Painted vector stroke disqualifies native image detection.

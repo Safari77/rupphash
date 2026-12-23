@@ -1884,32 +1884,13 @@ impl GuiApp {
                         };
 
                         let pdf_secondary = self.pdf_browser.is_browsing_secondary_page(&path);
-                        let pdf_display_idx = if pdf_secondary {
-                            self.pdf_browser.display_page_for(&path).map(|(idx, _)| idx)
-                        } else {
-                            None
-                        };
-                        if pdf_secondary
-                            && need_gpu
-                            && let Some(idx) = pdf_display_idx
-                        {
-                            self.pdf_browser.ensure_gpu_uploaded(self.render_state.as_ref(), idx);
-                        }
                         let pdf_secondary_src = if pdf_secondary {
-                            self.pdf_browser.display_page_for(&path).map(|(idx, entry)| {
-                                let src = if need_gpu && let Some(ref gpu) = entry.gpu {
-                                    crate::gui::image::ImageSource::Gpu {
-                                        bind_group: gpu.bind_group.clone(),
-                                        size: gpu.size,
-                                    }
-                                } else {
-                                    crate::gui::image::ImageSource::Egui {
-                                        id: entry.texture.id(),
-                                        size: entry.texture.resolution_vec2(),
-                                    }
-                                };
-                                (idx, src)
-                            })
+                            self.pdf_browser.resolve_display_source(
+                                ctx,
+                                self.render_state.as_ref(),
+                                &path,
+                                need_gpu,
+                            )
                         } else {
                             None
                         };
@@ -1919,8 +1900,7 @@ impl GuiApp {
                             None
                         };
 
-                        if let Some((shown_idx, src)) = pdf_secondary_src {
-                            self.pdf_browser.note_displayed_page(shown_idx);
+                        if let Some((_shown_idx, src)) = pdf_secondary_src {
                             let cmp = if matches!(src, crate::gui::image::ImageSource::Gpu { .. }) {
                                 compare_params
                             } else {
