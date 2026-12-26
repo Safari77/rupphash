@@ -890,7 +890,8 @@ impl GuiApp {
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .and_then(|s| crate::fileops::split_command_line(s).into_iter().next())
+            .and_then(|s| crate::fileops::split_command_line(s).ok())
+            .and_then(|tokens| tokens.into_iter().next())
             .map(|bin| {
                 std::path::Path::new(&bin)
                     .file_name()

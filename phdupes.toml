@@ -7,10 +7,12 @@
 # This `.toml` template is validated against `schema/config.schema.json`
 # via `.taplo.toml` (Taplo) and `tombi.toml` (Tombi).
 
-# Required. 32-byte XChaCha20Poly1305 encryption key for the `redb` cache
-# encoded as 64 hexadecimal characters (optional `0x` prefix).
-# Replace with your own random 32-byte key (or let `phdupes` generate one on
-# first run). Changing this key renders an existing encrypted cache unreadable.
+# Required. 32-byte master key used with BLAKE3 KDF to derive per-table
+# XChaCha20Poly1305 encryption keys and keyed hashes for `<cache_dir>/phdupes_redb_v2`
+# and `<config_dir>/phdupes_state.redb`, encoded as 64 hexadecimal characters
+# (optional `0x` prefix). Replace with your own random 32-byte key (or let
+# `phdupes` generate one on first run). Startup verifies this key against
+# `db_meta` in both databases and fails fast on mismatch.
 master_key = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 
 # Maximum in-memory `redb` cache size in MiB.
@@ -130,7 +132,10 @@ sdr_peak_nits = 203.0
 stack_raw = false
 
 # Optional external viewer/editor command invoked from the right-click context
-# menu. Replaces `{path}` with the file path, or appends the path when omitted.
+# menu. Supports single/double quotes (inside double quotes, `\` escapes only
+# `"` and `\` so Windows paths stay intact). Replaces `{path}` losslessly with
+# the file path, or appends the path when omitted. When unset, opens the OS
+# default handler (Win32 `ShellExecuteW` on Windows, `open` on macOS, `xdg-open` on Linux).
 # Default: unset
 external_editor = "darktable {path}"
 

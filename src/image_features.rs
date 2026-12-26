@@ -123,9 +123,14 @@ impl ImageFeatures {
         self.tags.keys().copied().collect()
     }
 
-    /// Merge tags from another ImageFeatures (overwrites existing)
-    #[allow(dead_code)]
+    /// Merge tags (and non-zero dimensions) from another `ImageFeatures`.
+    /// Incoming tag values overwrite existing values for the same tag ID while
+    /// preserving all other existing tags.
     pub fn merge(&mut self, other: &ImageFeatures) {
+        if other.width > 0 && other.height > 0 {
+            self.width = other.width;
+            self.height = other.height;
+        }
         for (k, v) in &other.tags {
             self.tags.insert(*k, v.clone());
         }

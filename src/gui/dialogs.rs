@@ -69,7 +69,7 @@ pub(super) fn handle_input(
             return;
         }
         if app.move_buckets.dialog_open {
-            app.move_buckets.dialog_open = false;
+            app.move_buckets.close_dialog();
             return;
         }
         if app.pdf_browser.jump_input_active {
@@ -623,7 +623,7 @@ pub(super) fn handle_input(
                 && app.alt_tag_mode == crate::gui::alt_modes::AltTagMode::Move
                 && app.move_buckets.has_any_tags()
             {
-                app.move_buckets.dialog_open = true;
+                app.move_buckets.open_dialog();
             } else {
                 open_or_trigger_move(app, force_edit, intent);
             }
@@ -1409,7 +1409,7 @@ pub(super) fn handle_dialogs(
                 app.cycle_alt_tag_mode();
             },
             InputIntent::OpenMoveBuckets => {
-                app.move_buckets.dialog_open = true;
+                app.move_buckets.open_dialog();
             },
             InputIntent::OpenBatchRename { force_all_tags } => {
                 let has_marked = !app.state.marked_for_deletion.is_empty();

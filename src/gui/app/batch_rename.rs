@@ -379,13 +379,10 @@ impl GuiApp {
                 continue;
             };
             let dir_str = self.move_buckets.dir_for_slot(slot).to_string();
-            let dir_path = std::path::PathBuf::from(&dir_str);
-            let dest = match crate::fileops::DestinationDir::open(&dir_path) {
-                Ok(d) => d,
-                Err(e) => {
-                    errors.push(format!("[{slot}] {dir_str}: {e}"));
-                    continue;
-                },
+            let Some(dest) = self.move_buckets.take_opened_dir(slot) else {
+                errors
+                    .push(format!("[{slot}] {dir_str}: destination directory handle unavailable"));
+                continue;
             };
             for res in crate::fileops::move_files_into(&dest, &sources) {
                 match res.outcome {
@@ -439,12 +436,13 @@ impl GuiApp {
         }
 
         if errors.is_empty() {
-            self.move_buckets.dialog_open = false;
+            self.move_buckets.close_dialog();
             self.set_status(
                 format!("Moved {} file(s) across Move buckets (Ctrl+Z to undo).", moved_set.len()),
                 false,
             );
         } else {
+            self.move_buckets.refresh_opened_dirs();
             self.state.error_popup = Some(format!(
                 "Moved {} file(s), {} failed:\n\n{}\n\n(Press any key to dismiss)",
                 moved_set.len(),

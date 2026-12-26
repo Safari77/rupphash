@@ -1159,7 +1159,13 @@ pub fn scan_and_group(
 
     let hash_start = Instant::now();
     let (tx, rx) = bounded(4096);
-    let db_handle = ctx.start_db_writer(rx);
+    let db_handle = match ctx.start_db_writer(rx) {
+        Ok(h) => Some(h),
+        Err(e) => {
+            eprintln!("[ERROR] Failed to spawn DB writer thread ({e}); scanning without caching");
+            None
+        },
+    };
     let processed_count = AtomicUsize::new(0);
 
     // Run the heavy parsing inside the constrained pool
@@ -1423,7 +1429,9 @@ pub fn scan_and_group(
     });
 
     drop(tx);
-    if let Err(e) = db_handle.join() {
+    if let Some(handle) = db_handle
+        && let Err(e) = handle.join()
+    {
         eprintln!("[ERROR] DB writer thread panicked: {:?}", e);
     }
 

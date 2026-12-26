@@ -20,7 +20,6 @@ crossbeam-channel = "0.5"
 crossterm = "0.29"
 dirs = "7"
 fast_image_resize = "6"
-file-id = "0.2"
 flate2 = { version = "1.1", features = [
   "rust_backend",
 ], default-features = false }
@@ -69,6 +68,7 @@ zeroize = "1.9"
 zune-jpeg = "0.5"
 oklab = "1"
 mp4parse = "0.17"
+cap-std = "4"
 rustix = { version = "1", features = ["fs"] }
 num-integer = "0.1"
 tempfile = "3"
@@ -130,6 +130,14 @@ path = "src/position_test.rs"
 [target.'cfg(not(target_os = "windows"))'.dependencies]
 jemallocator = "0.5"
 xattr = "1.7"
+
+[target.'cfg(windows)'.dependencies]
+file-id = "0.2"
+windows-sys = { version = "0.61", features = [
+  "Win32_Foundation",
+  "Win32_UI_Shell",
+  "Win32_UI_WindowsAndMessaging",
+] }
 
 [features]
 default = []

@@ -277,6 +277,8 @@ pub struct GuiApp {
     pub(super) transient_retry_counts: HashMap<PathBuf, u8>,
     // Channel to send database updates (view mode caches features without coefficients)
     pub(super) db_tx: Option<Sender<crate::db::DbUpdate>>,
+    // Background db-writer join handle, joined in Drop after dropping db_tx
+    pub(super) db_handle: Option<std::thread::JoinHandle<()>>,
     // Channel to receive file batches from background directory scan
     pub(super) dir_scan_rx: Option<Receiver<Vec<FileMetadata>>>,
     // Total file count from directory (for progress display)
@@ -643,6 +645,20 @@ impl eframe::App for GuiApp {
         let current_view_mode =
             *self.group_views.get(&current_group_idx).unwrap_or(&GroupViewState::default());
 
+        let dropped_db_writes = self.ctx.dropped_db_writes();
+        if dropped_db_writes > 0 {
+            egui::Panel::top("db_write_drop_warning").show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.colored_label(
+                        egui::Color32::from_rgb(255, 190, 60),
+                        format!(
+                            "Warning: {dropped_db_writes} background cache write(s) were dropped (check disk space or database lock)."
+                        ),
+                    );
+                });
+            });
+        }
+
         if !self.state.is_fullscreen {
             self.render_status_bar(ui, current_image_path.as_deref(), current_view_mode);
 
@@ -691,7 +707,7 @@ impl eframe::App for GuiApp {
                     self.batch_rename.open_dialog(false, has_marked);
                 }
                 if mode_actions.open_move_dialog {
-                    self.move_buckets.dialog_open = true;
+                    self.move_buckets.open_dialog();
                 }
                 if let Some(r) = mode_actions.set_rating {
                     self.set_rating_current(r);

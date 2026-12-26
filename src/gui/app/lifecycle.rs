@@ -199,6 +199,7 @@ impl GuiApp {
             search_index_dirty: true,
             transient_retry_counts: HashMap::new(),
             db_tx: None,
+            db_handle: None,
             dir_scan_rx: None,
             dir_total_count: None,
             pending_selection_restore: None,
@@ -336,7 +337,7 @@ impl GuiApp {
 
         // Start database writer for view mode
         let (db_tx_send, db_rx) = unbounded::<crate::db::DbUpdate>();
-        let _db_handle = app.ctx.start_db_writer(db_rx);
+        app.db_handle = Some(app.ctx.start_db_writer(db_rx)?);
         app.db_tx = Some(db_tx_send);
 
         // Background directory scanning with batch database lookups
@@ -567,6 +568,14 @@ impl GuiApp {
 
 impl Drop for GuiApp {
     fn drop(&mut self) {
+        // Flush pending view-mode database writes by disconnecting the channel and joining the writer.
+        self.db_tx.take();
+        if let Some(handle) = self.db_handle.take()
+            && let Err(e) = handle.join()
+        {
+            eprintln!("[ERROR-EXIT] DB writer thread panicked during shutdown: {:?}", e);
+        }
+
         // Save window size and panel width to config
         let mut gui_config = self.ctx.gui_config.clone();
 

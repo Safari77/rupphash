@@ -1,31 +1,39 @@
-#[cfg(unix)] use std::os::fd::OwnedFd;
 use std::{
+    borrow::Cow,
     ffi::{OsStr, OsString},
     path::{Path, PathBuf},
     time::SystemTime,
 };
 
-use file_id::FileId;
+use cap_std::fs::{
+    Dir as CapDir, FileType as CapFileType, Metadata as CapMetadata, OpenOptions as CapOpenOptions,
+};
+#[cfg(windows)] use file_id::FileId;
+#[cfg(any(windows, test))]
+use siphasher::sip128::{Hasher128, SipHasher13};
 
 // Standard filename limit for most filesystems
 pub(crate) const MAX_FILENAME_BYTES: usize = 255;
 
-/// Holds an open handle to the destination directory plus cached metadata.
+/// Fixed domain-separated SipHash-1-3 keys for mixing Windows 128-bit `HighRes`
+/// `(volume_serial_number, file_id)` pairs into a stable `u128` file key.
+#[cfg(any(windows, test))]
+const FILE_KEY_SIP_K0: u64 = 0x7068_6475_7065_735F; // "phdupes_"
+#[cfg(any(windows, test))]
+const FILE_KEY_SIP_K1: u64 = 0x6669_6C65_5F6B_6579; // "file_key"
+
+/// Holds a capability-confined handle to the destination directory plus cached metadata.
 ///
-/// On Unix the `OwnedFd` is kept alive for the entire confirm+move sequence,
-/// so all `renameat`/`openat` calls resolve against the same inode the user
-/// confirmed in the dialog. This closes the TOCTOU window where the path
-/// could be swapped between dialog display and the move itself.
-///
-/// On Windows there is no dirfd, so we just store the path and rely on
-/// path-based operations.
+/// The [`CapDir`] handle stays open for the entire confirm+move sequence across both
+/// Unix and Windows, so all destination file operations resolve against the same
+/// directory inode/handle the user confirmed in the dialog. This closes the TOCTOU
+/// window where the path could be swapped between dialog display and the move itself.
 #[derive(Debug)]
 pub struct DestinationDir {
     pub path: PathBuf,
     pub mtime: Option<SystemTime>,
     pub fs_type: String,
-    #[cfg(unix)]
-    pub dir_fd: OwnedFd,
+    pub dir: CapDir,
 }
 
 impl DestinationDir {
@@ -34,46 +42,12 @@ impl DestinationDir {
     /// # Errors
     /// Returns [`std::io::Error`] if `path` cannot be opened or is not a directory.
     pub fn open(path: &Path) -> std::io::Result<Self> {
-        #[cfg(unix)]
-        {
-            use rustix::fs::{Mode, OFlags};
-
-            // O_DIRECTORY ensures we error out cleanly if path is not a dir,
-            // O_CLOEXEC keeps the fd from leaking across exec.
-            let dir_fd = rustix::fs::open(
-                path,
-                OFlags::DIRECTORY | OFlags::RDONLY | OFlags::CLOEXEC,
-                Mode::empty(),
-            )?;
-
-            // Read mtime through a duplicated fd wrapped as std::fs::File.
-            // This avoids poking platform-specific rustix::fs::Stat fields
-            // (which differ between linux_raw and libc backends, and use
-            // st_mtimespec on macOS). The duplicate is dropped at the end
-            // of this scope, leaving dir_fd intact.
-            let mtime = {
-                let cloned = dir_fd.try_clone()?;
-                let f = std::fs::File::from(cloned);
-                f.metadata().and_then(|m| m.modified()).ok()
-            };
-
-            let fs_type = detect_fs_type(&dir_fd);
-
-            Ok(Self { path: path.to_path_buf(), mtime, fs_type, dir_fd })
-        }
-
-        #[cfg(not(unix))]
-        {
-            let metadata = std::fs::metadata(path)?;
-            if !metadata.is_dir() {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::NotADirectory,
-                    "destination is not a directory",
-                ));
-            }
-            let mtime = metadata.modified().ok();
-            Ok(Self { path: path.to_path_buf(), mtime, fs_type: "unknown".to_string() })
-        }
+        let dir = CapDir::open_ambient_dir(path, cap_std::ambient_authority())?;
+        let meta: Option<CapMetadata> = dir.dir_metadata().ok();
+        let mtime =
+            meta.as_ref().and_then(|m| m.modified().ok()).map(cap_std::time::SystemTime::into_std);
+        let fs_type = detect_fs_type(&dir);
+        Ok(Self { path: path.to_path_buf(), mtime, fs_type, dir })
     }
 
     /// Convert the cached mtime to a [`jiff::Timestamp`] for UI display.
@@ -96,8 +70,8 @@ pub struct MoveResult {
 }
 
 /// Move every file in `sources` into `dest`. The destination directory's
-/// open fd is reused for every file (TOCTOU-safe). Per-file results are
-/// returned in input order; one failure does not abort the rest.
+/// open [`CapDir`] handle is reused for every file (TOCTOU-safe). Per-file
+/// results are returned in input order; one failure does not abort the rest.
 #[must_use]
 pub fn move_files_into(dest: &DestinationDir, sources: &[PathBuf]) -> Vec<MoveResult> {
     sources.iter().map(|src| move_one(dest, src)).collect()
@@ -116,11 +90,22 @@ fn move_one(dest: &DestinationDir, src: &Path) -> MoveResult {
         };
     };
 
-    // Names stay as OsStr end to end: rustix's openat/renameat_with take any
-    // Arg, so there is no reason to reject the non-UTF-8 names that turn up on
-    // media copied from other systems.
+    // Names stay as OsStr end to end so non-UTF-8 filenames are preserved without loss.
     let (final_name, outcome) = try_move_with_retry(dest, src, dst_name_os);
     MoveResult { source: src.to_path_buf(), destination: dest.path.join(&final_name), outcome }
+}
+
+/// Open the parent directory of `src` as a confined [`CapDir`] and return `(parent_dir, file_name)`.
+fn open_source_parent(src: &Path) -> std::io::Result<(CapDir, OsString)> {
+    let file_name = src.file_name().ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "source path has no filename")
+    })?;
+    let parent = match src.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let dir = CapDir::open_ambient_dir(parent, cap_std::ambient_authority())?;
+    Ok((dir, file_name.to_os_string()))
 }
 
 /// Run the move; on ENAMETOOLONG, truncate the filename and retry once.
@@ -145,8 +130,9 @@ fn try_move_with_retry(
     (dst_name.to_os_string(), outcome)
 }
 
-/// Single move attempt: rename within the same fs, copy+delete across fs
-/// boundaries. Always uses NOREPLACE / `O_EXCL` so we never overwrite.
+/// Single move attempt: atomic no-replace rename/link within the same fs,
+/// copy+fsync+delete across fs boundaries. Always uses NOREPLACE / `linkat` /
+/// `create_new` (`O_EXCL`) so an existing destination is never overwritten.
 fn try_move(dest: &DestinationDir, src: &Path, dst_name: &OsStr) -> std::io::Result<()> {
     #[cfg(any(target_os = "linux", target_os = "android"))]
     {
@@ -156,14 +142,12 @@ fn try_move(dest: &DestinationDir, src: &Path, dst_name: &OsStr) -> std::io::Res
             Err(e) => {
                 // AlreadyExists and InvalidFilename (ENAMETOOLONG) are user-meaningful;
                 // only CrossesDevices, Unsupported, or InvalidInput (FAT/Android rejecting
-                // RENAME_NOREPLACE) should fall through to copy+unlink. Other source/permission
-                // errors (ENOENT, EACCES, EROFS) are returned immediately.
+                // RENAME_NOREPLACE) fall through to copy+unlink. Source and permission
+                // errors (ENOENT, EACCES, EPERM, EROFS) are returned immediately.
                 let raw = e.raw_os_error();
                 let should_fallback = matches!(
                     raw,
-                    Some(
-                        libc::EXDEV | libc::ENOSYS | libc::EINVAL | libc::EPERM | libc::EOPNOTSUPP
-                    )
+                    Some(libc::EXDEV | libc::ENOSYS | libc::EINVAL | libc::EOPNOTSUPP)
                 );
                 if !should_fallback {
                     return Err(e);
@@ -174,38 +158,89 @@ fn try_move(dest: &DestinationDir, src: &Path, dst_name: &OsStr) -> std::io::Res
             },
         }
 
-        // 2. Fallback: copy via openat with O_EXCL on the kept-open dirfd, then unlink src.
+        // 2. Fallback: copy via open_with(create_new) on the kept-open CapDir, then unlink src.
         copy_move_into(dest, src, dst_name)
     }
 
     #[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
     {
-        // No renameat_with on macOS/BSD; go straight to the openat+O_EXCL fallback,
-        // which still preserves no-overwrite semantics via the kept-open dirfd.
+        use std::os::fd::AsFd;
+
+        use rustix::fs::{AtFlags, linkat};
+
+        // 1. Try atomic no-replace same-FS move via linkat + unlinkat on confined dirfds.
+        //    Preserves inode, hard links, xattrs, and requires zero extra disk space.
+        let (src_dir, src_name) = open_source_parent(src)?;
+        match linkat(
+            src_dir.as_fd(),
+            src_name.as_os_str(),
+            dest.dir.as_fd(),
+            dst_name,
+            AtFlags::empty(),
+        ) {
+            Ok(()) => {
+                src_dir.remove_file(&src_name)?;
+                return Ok(());
+            },
+            Err(err) => {
+                let io_err: std::io::Error = err.into();
+                let raw = io_err.raw_os_error();
+                let should_fallback = matches!(
+                    raw,
+                    Some(
+                        libc::EXDEV | libc::EOPNOTSUPP | libc::EINVAL | libc::EMLINK | libc::ENOSYS
+                    )
+                );
+                if !should_fallback {
+                    return Err(io_err);
+                }
+                eprintln!(
+                    "[DEBUG] linkat failed: {io_err} (errno: {raw:?}). Trying copy fallback..."
+                );
+            },
+        }
+
+        // 2. Fallback: cross-FS / hardlink-unsupported copy+fsync+unlink.
         copy_move_into(dest, src, dst_name)
     }
 
     #[cfg(not(unix))]
     {
-        // Windows: hard_link gives us no-overwrite semantics for free.
-        let dst_path = dest.path.join(dst_name);
-        if let Err(e) = std::fs::hard_link(src, &dst_path) {
+        // Windows: keep both source parent and destination pinned via CapDir handles.
+        let (src_dir, src_name) = open_source_parent(src)?;
+        let src_meta = src_dir.symlink_metadata(&src_name)?;
+        if !is_regular_non_symlink(src_meta.file_type()) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "source is not a regular file",
+            ));
+        }
+
+        // hard_link gives atomic no-overwrite semantics on the same volume.
+        if let Err(e) = src_dir.hard_link(&src_name, &dest.dir, dst_name) {
             if e.kind() == std::io::ErrorKind::AlreadyExists || is_name_too_long(&e) {
                 return Err(e);
             }
             // Cross-volume or unsupported -> copy with create_new + delete.
             eprintln!("[DEBUG] hard_link failed: {e}. Trying copy fallback...");
-            let reader = std::fs::File::open(src)?;
-            let writer =
-                std::fs::OpenOptions::new().write(true).create_new(true).open(&dst_path)?;
-            if let Err(copy_err) = copy_windows_contents(&dst_path, reader, writer) {
-                let _ = std::fs::remove_file(&dst_path);
+            let reader = src_dir.open(&src_name)?.into_std();
+            let mut opts = CapOpenOptions::new();
+            opts.write(true).create_new(true);
+            let writer = dest.dir.open_with(dst_name, &opts)?.into_std();
+            let dst_display = dest.path.join(dst_name);
+            if let Err(copy_err) = copy_windows_contents(&dst_display, reader, writer) {
+                let _ = dest.dir.remove_file(dst_name);
                 return Err(copy_err);
             }
         }
-        std::fs::remove_file(src)?;
+        src_dir.remove_file(&src_name)?;
         Ok(())
     }
+}
+
+#[cfg(not(unix))]
+fn is_regular_non_symlink(ft: CapFileType) -> bool {
+    ft.is_file() && !ft.is_symlink()
 }
 
 /// Restore access and modification timestamps via the open file handle
@@ -242,12 +277,13 @@ fn copy_windows_contents(
 /// Rename `src` to `dst` without overwriting an existing destination.
 ///
 /// Uses Linux `renameat2(..., RENAME_NOREPLACE)` where supported, falling back
-/// to a non-existence check plus `std::fs::rename` on filesystems/platforms
-/// without `RENAME_NOREPLACE`.
+/// to a non-following `symlink_metadata` check plus `std::fs::rename` on
+/// filesystems/platforms without `RENAME_NOREPLACE` (so dangling symlinks at
+/// `dst` are detected and never overwritten).
 ///
 /// # Errors
 /// Returns [`std::io::Error`] with [`std::io::ErrorKind::AlreadyExists`] if `dst`
-/// already exists, or the underlying filesystem error.
+/// already exists (including as a dangling symlink), or the underlying filesystem error.
 pub fn rename_noreplace(src: &Path, dst: &Path) -> std::io::Result<()> {
     #[cfg(any(target_os = "linux", target_os = "android"))]
     {
@@ -268,11 +304,19 @@ pub fn rename_noreplace(src: &Path, dst: &Path) -> std::io::Result<()> {
         }
     }
 
-    if dst.try_exists()? {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::AlreadyExists,
-            format!("destination already exists: {}", dst.display()),
-        ));
+    rename_noreplace_fallback(src, dst)
+}
+
+fn rename_noreplace_fallback(src: &Path, dst: &Path) -> std::io::Result<()> {
+    match std::fs::symlink_metadata(dst) {
+        Ok(_) => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                format!("destination already exists: {}", dst.display()),
+            ));
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {},
+        Err(e) => return Err(e),
     }
     std::fs::rename(src, dst)
 }
@@ -286,24 +330,43 @@ fn try_renameat_noreplace(
 ) -> std::io::Result<()> {
     use std::os::fd::AsFd;
 
-    use rustix::fs::{CWD, RenameFlags, renameat_with};
+    use rustix::fs::{RenameFlags, renameat_with};
 
-    // Source path resolves against CWD; destination resolves against the
-    // kept-open dirfd, so the destination half is TOCTOU-safe.
-    renameat_with(CWD, src, dest.dir_fd.as_fd(), dst_name, RenameFlags::NOREPLACE)?;
+    // Pin both source parent and destination directories via CapDir handles.
+    let (src_dir, src_name) = open_source_parent(src)?;
+    renameat_with(
+        src_dir.as_fd(),
+        src_name.as_os_str(),
+        dest.dir.as_fd(),
+        dst_name,
+        RenameFlags::NOREPLACE,
+    )?;
     Ok(())
 }
 
-/// Copy + delete via the kept-open dirfd. Uses `O_EXCL` so we never overwrite,
-/// and restores permissions / timestamps / xattrs on a best-effort basis.
+/// Copy + fsync + delete via confined [`CapDir`] handles. Uses `O_NOFOLLOW | O_NONBLOCK`
+/// when opening the source (rejecting symlinks and never blocking on FIFOs), `O_EXCL`
+/// (`create_new`) so an existing destination is never overwritten, `fsync`s both the new
+/// file and `dest.dir` before unlinking, and verifies `(dev, ino)` identity before
+/// unlinking the source.
 #[cfg(unix)]
 fn copy_move_into(dest: &DestinationDir, src: &Path, dst_name: &OsStr) -> std::io::Result<()> {
-    use std::os::fd::AsFd;
+    use std::os::{fd::AsFd, unix::fs::MetadataExt as _};
 
-    use rustix::fs::{AtFlags, Mode, OFlags, openat, unlinkat};
+    use cap_std::fs::{MetadataExt as _, OpenOptionsExt as _};
+    use rustix::fs::{Mode, OFlags, openat};
 
-    // Open source for reading and ensure it is a regular file (never follow or copy a directory/FIFO).
-    let reader = std::fs::File::open(src)?;
+    let (src_dir, src_name) = open_source_parent(src)?;
+
+    // Open source relative to pinned parent dir with O_NOFOLLOW | O_NONBLOCK so
+    // symlinks fail with ELOOP and writerless FIFOs never block in open(2).
+    let src_fd = openat(
+        src_dir.as_fd(),
+        src_name.as_os_str(),
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?;
+    let reader = std::fs::File::from(src_fd);
     let src_meta = reader.metadata()?;
     if !src_meta.is_file() {
         return Err(std::io::Error::new(
@@ -311,25 +374,19 @@ fn copy_move_into(dest: &DestinationDir, src: &Path, dst_name: &OsStr) -> std::i
             "source is not a regular file",
         ));
     }
+    let src_dev = src_meta.dev();
+    let src_ino = src_meta.ino();
 
-    // Create destination via openat on the kept-open dirfd. O_EXCL ensures
-    // we never overwrite an existing file. Mode 0o600 is restrictive at
-    // creation; the real perms are restored below from the source metadata.
-    // Everything that can fail *after* this point must unlink what we just
-    // created: a half-written file (ENOSPC, EIO) would otherwise stay behind
-    // and make every retry fail with EEXIST.
-    let owned_fd = openat(
-        dest.dir_fd.as_fd(),
-        dst_name,
-        OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC,
-        Mode::from_bits_truncate(0o600),
-    )?;
-    // Convert rustix OwnedFd to std::fs::File so we can use std::io::copy
-    // and other std-friendly APIs (set_permissions, sync_all).
-    let writer = std::fs::File::from(owned_fd);
+    // Create destination via CapDir with O_EXCL (create_new) and restrictive
+    // mode 0o600; real permissions (masked to 0o0777) are restored after copy.
+    // Everything that can fail after this point must unlink the destination so
+    // a partial write (ENOSPC, EIO) never blocks retries with EEXIST.
+    let mut dst_opts = CapOpenOptions::new();
+    dst_opts.write(true).create_new(true).mode(0o600);
+    let writer = dest.dir.open_with(dst_name, &dst_opts)?.into_std();
 
     if let Err(e) = copy_contents_and_metadata(dest, dst_name, &src_meta, reader, writer) {
-        if let Err(unlink_err) = unlinkat(dest.dir_fd.as_fd(), dst_name, AtFlags::empty()) {
+        if let Err(unlink_err) = dest.dir.remove_file(dst_name) {
             eprintln!(
                 "[WARN] Failed to remove partial file {:?}: {unlink_err}",
                 dest.path.join(dst_name),
@@ -338,9 +395,22 @@ fn copy_move_into(dest: &DestinationDir, src: &Path, dst_name: &OsStr) -> std::i
         return Err(e);
     }
 
-    // NOTE: if this fails the copy is already durable, so we keep it and report
-    // rather than unwinding — the caller sees the error and both copies exist.
-    std::fs::remove_file(src)?;
+    // Re-check source (dev, ino) via non-following lstat on the pinned parent dir
+    // before unlinking so a concurrent replacement at `src` is never deleted.
+    // The durable copy in `dest` is preserved on mismatch or unlink error.
+    let cur_meta = src_dir.symlink_metadata(&src_name)?;
+    let cur_ft: CapFileType = cur_meta.file_type();
+    if !cur_ft.is_file()
+        || cur_ft.is_symlink()
+        || cur_meta.dev() != src_dev
+        || cur_meta.ino() != src_ino
+    {
+        return Err(std::io::Error::other(
+            "source file changed during copy; kept durable destination copy and left source intact",
+        ));
+    }
+
+    src_dir.remove_file(&src_name)?;
     Ok(())
 }
 
@@ -354,6 +424,8 @@ fn copy_contents_and_metadata(
     mut reader: std::fs::File,
     mut writer: std::fs::File,
 ) -> std::io::Result<()> {
+    use std::os::fd::AsFd;
+
     use xattr::FileExt;
 
     // Copy data.
@@ -390,17 +462,28 @@ fn copy_contents_and_metadata(
     // Restore timestamps via the file handle (avoids path-based TOCTOU).
     restore_timestamps(&writer, metadata, &dest.path.join(dst_name));
 
-    // Fsync before unlinking the source so the new file is durable.
+    // Fsync file data/inode and the destination directory entry before unlinking
+    // the source so the moved file is crash-durable.
     writer.sync_all()?;
+    if let Err(e) = rustix::fs::fsync(dest.dir.as_fd()) {
+        // Ignore EINVAL/EROFS/EBADF only on virtual filesystems that disallow dir fsync;
+        // propagate genuine I/O errors (EIO, ENOSPC, EDQUOT).
+        let io_err: std::io::Error = e.into();
+        if !matches!(io_err.raw_os_error(), Some(libc::EINVAL | libc::EROFS)) {
+            return Err(io_err);
+        }
+    }
 
     Ok(())
 }
 
-/// Look up the filesystem type via `fstatfs` on Linux/Android. Other Unix
-/// platforms don't expose a portable `f_type` magic, so we report `"unknown"`.
+/// Look up the filesystem type via `fstatfs` on Linux/Android. Other platforms
+/// don't expose a portable `f_type` magic, so we report `"unknown"`.
 #[cfg(any(target_os = "linux", target_os = "android"))]
-fn detect_fs_type(dir_fd: &OwnedFd) -> String {
-    match rustix::fs::fstatfs(dir_fd) {
+fn detect_fs_type(dir: &CapDir) -> String {
+    use std::os::fd::AsFd;
+
+    match rustix::fs::fstatfs(dir.as_fd()) {
         Ok(statfs) => {
             #[allow(clippy::cast_sign_loss)]
             let magic = statfs.f_type as u64;
@@ -411,8 +494,8 @@ fn detect_fs_type(dir_fd: &OwnedFd) -> String {
     }
 }
 
-#[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
-fn detect_fs_type(_dir_fd: &OwnedFd) -> String {
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+fn detect_fs_type(_dir: &CapDir) -> String {
     "unknown".to_string()
 }
 
@@ -502,32 +585,69 @@ const fn truncate_str_to_byte_limit(s: &str, max_bytes: usize) -> &str {
     s.split_at(s.floor_char_boundary(max_bytes)).0
 }
 
+/// Mix a Windows 64-bit volume serial number and 128-bit `HighRes` file ID into
+/// a stable 128-bit key using SipHash-1-3.
+#[cfg(any(windows, test))]
+#[must_use]
+fn mix_high_res_file_id(volume_serial_number: u64, file_id: u128) -> u128 {
+    use std::hash::Hasher as _;
+
+    let mut hasher = SipHasher13::new_with_keys(FILE_KEY_SIP_K0, FILE_KEY_SIP_K1);
+    hasher.write(&volume_serial_number.to_le_bytes());
+    hasher.write(&file_id.to_le_bytes());
+    hasher.finish128().as_u128()
+}
+
+/// Return a stable OS file identity key (`u128`) for a regular file without
+/// following symlinks or blocking on FIFOs.
+///
+/// Returns `None` for symlinks, directories, FIFOs, or paths that cannot be
+/// opened/inspected.
 #[must_use]
 pub fn get_file_key(path: &Path) -> Option<u128> {
-    // 1. Fallback for non-Unix/Windows: Return truncated blake3 of path
-    #[cfg(not(any(unix, windows)))]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     {
-        let hash = blake3::hash(path.to_string_lossy().as_bytes());
-        // Take the first 16 bytes (128 bits)
-        let mut bytes = [0u8; 16];
-        bytes.copy_from_slice(&hash.as_bytes()[0..16]);
-        return Some(u128::from_le_bytes(bytes));
+        use std::os::unix::fs::MetadataExt as _;
+
+        use rustix::fs::{Mode, OFlags};
+
+        // O_PATH requires no read permission (so mode-000 files stay indexed for
+        // retry-after-chmod in --view mode), O_NOFOLLOW rejects symlinks with ELOOP,
+        // and O_NONBLOCK prevents blocking on FIFOs.
+        let fd = rustix::fs::open(
+            path,
+            OFlags::PATH | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .ok()?;
+        let file = std::fs::File::from(fd);
+        let meta = file.metadata().ok()?;
+        if !meta.file_type().is_file() {
+            return None;
+        }
+        Some((u128::from(meta.dev()) << 64) | u128::from(meta.ino()))
     }
 
-    // 2. Standard Logic for Unix/Windows
-    #[cfg(any(unix, windows))]
+    #[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
     {
-        let id = {
-            #[cfg(unix)]
-            {
-                file_id::get_file_id(path).ok()?
-            }
-            #[cfg(windows)]
-            {
-                file_id::get_high_res_file_id(path).ok()?
-            }
-        };
+        use std::os::unix::fs::MetadataExt as _;
 
+        // lstat never follows symlinks, never opens/blocks on FIFOs, and does not
+        // require read permission on the target file.
+        let meta = std::fs::symlink_metadata(path).ok()?;
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            return None;
+        }
+        Some((u128::from(meta.dev()) << 64) | u128::from(meta.ino()))
+    }
+
+    #[cfg(windows)]
+    {
+        let meta = std::fs::symlink_metadata(path).ok()?;
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            return None;
+        }
+        let id = file_id::get_high_res_file_id(path).ok()?;
         Some(match id {
             FileId::Inode { device_id, inode_number } => {
                 (u128::from(device_id) << 64) | u128::from(inode_number)
@@ -536,61 +656,197 @@ pub fn get_file_key(path: &Path) -> Option<u128> {
                 (u128::from(volume_serial_number) << 64) | u128::from(file_index)
             },
             FileId::HighRes { volume_serial_number, file_id } => {
-                file_id ^ (u128::from(volume_serial_number) << 64)
+                mix_high_res_file_id(volume_serial_number, file_id)
             },
         })
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    {
+        let meta = std::fs::symlink_metadata(path).ok()?;
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            return None;
+        }
+        let hash = blake3::hash(path.to_string_lossy().as_bytes());
+        let first_16 = hash.as_bytes().first_chunk::<16>()?;
+        Some(u128::from_le_bytes(*first_16))
     }
 }
 
 /// Split a command template string into argv tokens respecting single and double quotes.
-#[must_use]
-pub fn split_command_line(cmd: &str) -> Vec<String> {
+///
+/// Inside double quotes, `\` escapes only `"` and `\` (so Windows paths like
+/// `"C:\Program Files\app.exe"` stay intact). Outside quotes, `\` is literal on
+/// Windows and escapes the following character on Unix. Empty quoted arguments
+/// (`""` / `''`) are preserved.
+///
+/// # Errors
+/// Returns [`std::io::Error`] with [`std::io::ErrorKind::InvalidInput`] if a
+/// single- or double-quoted string is not closed.
+pub fn split_command_line(cmd: &str) -> std::io::Result<Vec<String>> {
+    split_command_line_impl(cmd, cfg!(windows))
+}
+
+fn split_command_line_impl(cmd: &str, windows_mode: bool) -> std::io::Result<Vec<String>> {
     let mut args = Vec::new();
     let mut current = String::new();
+    let mut token_started = false;
     let mut quote: Option<char> = None;
-    let mut escaped = false;
+    let mut chars = cmd.chars().peekable();
 
-    for ch in cmd.chars() {
-        if escaped {
-            current.push(ch);
-            escaped = false;
-            continue;
-        }
+    while let Some(ch) = chars.next() {
         match quote {
-            Some(q) if ch == q => quote = None,
-            Some('"') if ch == '\\' => escaped = true,
-            Some(_) => current.push(ch),
+            Some('\'') => {
+                if ch == '\'' {
+                    quote = None;
+                } else {
+                    current.push(ch);
+                }
+            },
+            Some('"') => {
+                if ch == '"' {
+                    quote = None;
+                } else if ch == '\\' {
+                    if let Some(&next) = chars.peek()
+                        && (next == '"' || next == '\\')
+                    {
+                        let _ = chars.next();
+                        current.push(next);
+                    } else {
+                        current.push('\\');
+                    }
+                } else {
+                    current.push(ch);
+                }
+            },
             None => match ch {
-                '\'' | '"' => quote = Some(ch),
-                '\\' => escaped = true,
-                c if c.is_whitespace() => {
-                    if !current.is_empty() {
-                        args.push(std::mem::take(&mut current));
+                '\'' | '"' => {
+                    quote = Some(ch);
+                    token_started = true;
+                },
+                '\\' if !windows_mode => {
+                    token_started = true;
+                    if let Some(next) = chars.next() {
+                        current.push(next);
+                    } else {
+                        current.push('\\');
                     }
                 },
-                c => current.push(c),
+                c if c.is_whitespace() => {
+                    if token_started {
+                        args.push(std::mem::take(&mut current));
+                        token_started = false;
+                    }
+                },
+                c => {
+                    token_started = true;
+                    current.push(c);
+                },
             },
+            Some(_) => {},
         }
     }
-    if escaped {
-        current.push('\\');
+
+    if quote.is_some() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "unclosed quote in command line",
+        ));
     }
-    if !current.is_empty() {
+    if token_started {
         args.push(current);
     }
-    args
+    Ok(args)
+}
+
+/// Prefix a relative path starting with `-` with `./` so external tools cannot
+/// misinterpret it as a command-line option flag.
+#[cfg(any(unix, test))]
+fn safe_path_arg(path: &Path) -> Cow<'_, Path> {
+    if path.is_relative() {
+        #[cfg(unix)]
+        let starts_with_dash = {
+            use std::os::unix::ffi::OsStrExt as _;
+            path.as_os_str().as_bytes().first() == Some(&b'-')
+        };
+        #[cfg(not(unix))]
+        let starts_with_dash = path.to_str().is_some_and(|s| s.starts_with('-'));
+
+        if starts_with_dash {
+            let mut prefixed = OsString::from("./");
+            prefixed.push(path.as_os_str());
+            return Cow::Owned(PathBuf::from(prefixed));
+        }
+    }
+    Cow::Borrowed(path)
+}
+
+/// Replace all `{path}` placeholders in `template` with `path` losslessly as an [`OsString`].
+fn substitute_path_arg(template: &str, path: &OsStr) -> OsString {
+    let mut out = OsString::with_capacity(template.len().saturating_add(path.len()));
+    let mut first = true;
+    for part in template.split("{path}") {
+        if !first {
+            out.push(path);
+        }
+        out.push(part);
+        first = false;
+    }
+    out
+}
+
+/// Open `path` with the Windows shell default handler via `ShellExecuteW`,
+/// avoiding `cmd.exe` shell metacharacter interpretation.
+#[cfg(windows)]
+fn shell_open_windows(path: &Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt as _;
+
+    use windows_sys::Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL};
+
+    let wide_path: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    if wide_path.iter().take(wide_path.len().saturating_sub(1)).any(|&u| u == 0) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "path contains interior NUL byte",
+        ));
+    }
+    let wide_op: [u16; 5] = [b'o' as u16, b'p' as u16, b'e' as u16, b'n' as u16, 0];
+
+    // SAFETY: `wide_op` and `wide_path` are valid NUL-terminated UTF-16 buffers
+    // that remain alive for the synchronous `ShellExecuteW` call; null pointers
+    // are explicitly permitted by the Win32 API for hwnd, parameters, and directory.
+    let result = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            wide_op.as_ptr(),
+            wide_path.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+
+    // Win32 ShellExecuteW returns an HINSTANCE > 32 on success.
+    if (result as isize) <= 32 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 /// Open the OS file manager focused on `path` (or its parent directory on Linux/Unix).
+///
+/// # Errors
+/// Returns [`std::io::Error`] if spawning the OS file manager fails.
 pub fn reveal_in_file_manager(path: &Path) -> std::io::Result<()> {
     #[cfg(target_os = "macos")]
     {
-        std::process::Command::new("open").arg("-R").arg(path).spawn()?;
+        let safe = safe_path_arg(path);
+        std::process::Command::new("open").arg("-R").arg(safe.as_ref()).spawn()?;
         return Ok(());
     }
     #[cfg(target_os = "windows")]
     {
-        let mut arg = std::ffi::OsString::from("/select,");
+        let mut arg = OsString::from("/select,");
         arg.push(path);
         std::process::Command::new("explorer").arg(arg).spawn()?;
         return Ok(());
@@ -601,34 +857,44 @@ pub fn reveal_in_file_manager(path: &Path) -> std::io::Result<()> {
             Some(p) if !p.as_os_str().is_empty() => p,
             _ => Path::new("."),
         };
-        std::process::Command::new("xdg-open").arg(target).spawn()?;
+        let safe = safe_path_arg(target);
+        std::process::Command::new("xdg-open").arg(safe.as_ref()).spawn()?;
         Ok(())
     }
 }
 
 /// Launch `path` using the configured `external_editor` template or the OS default handler.
+///
+/// When `editor_cmd` contains `{path}`, each placeholder is replaced losslessly as an
+/// [`OsString`]; otherwise `path` is appended as the final argument.
+///
+/// # Errors
+/// Returns [`std::io::Error`] if `editor_cmd` has invalid quoting or spawning fails.
 pub fn open_with_external_app(path: &Path, editor_cmd: Option<&str>) -> std::io::Result<()> {
     if let Some(raw) = editor_cmd.map(str::trim).filter(|s| !s.is_empty()) {
-        let tokens = split_command_line(raw);
+        let tokens = split_command_line(raw)?;
         let Some((program, rest)) = tokens.split_first() else {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
                 "external_editor command is empty",
             ));
         };
-        let path_str = path.to_string_lossy();
         let mut cmd = std::process::Command::new(program);
         let mut replaced = false;
         for arg in rest {
             if arg.contains("{path}") {
-                cmd.arg(arg.replace("{path}", &path_str));
+                cmd.arg(substitute_path_arg(arg, path.as_os_str()));
                 replaced = true;
             } else {
                 cmd.arg(arg);
             }
         }
         if !replaced {
-            cmd.arg(path);
+            #[cfg(unix)]
+            let final_path = safe_path_arg(path);
+            #[cfg(not(unix))]
+            let final_path = Cow::Borrowed(path);
+            cmd.arg(final_path.as_ref());
         }
         cmd.spawn()?;
         return Ok(());
@@ -636,17 +902,18 @@ pub fn open_with_external_app(path: &Path, editor_cmd: Option<&str>) -> std::io:
 
     #[cfg(target_os = "macos")]
     {
-        std::process::Command::new("open").arg(path).spawn()?;
+        let safe = safe_path_arg(path);
+        std::process::Command::new("open").arg(safe.as_ref()).spawn()?;
         return Ok(());
     }
     #[cfg(target_os = "windows")]
     {
-        std::process::Command::new("cmd").args(["/C", "start", ""]).arg(path).spawn()?;
-        return Ok(());
+        shell_open_windows(path)
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
-        std::process::Command::new("xdg-open").arg(path).spawn()?;
+        let safe = safe_path_arg(path);
+        std::process::Command::new("xdg-open").arg(safe.as_ref()).spawn()?;
         Ok(())
     }
 }
@@ -728,12 +995,162 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(unix)]
     #[test]
-    fn split_command_line_handles_quotes_and_spaces() {
+    fn rename_noreplace_fallback_refuses_dangling_symlink() -> Result<(), Box<dyn std::error::Error>>
+    {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir()?;
+        let src = dir.path().join("real.jpg");
+        let dangling = dir.path().join("dangling.jpg");
+        std::fs::write(&src, b"real")?;
+        symlink(dir.path().join("nonexistent_target"), &dangling)?;
+
+        let err = rename_noreplace_fallback(&src, &dangling);
+        assert!(
+            matches!(&err, Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists),
+            "expected AlreadyExists on dangling symlink, got {err:?}"
+        );
+        assert!(std::fs::symlink_metadata(&dangling)?.file_type().is_symlink());
+        assert_eq!(std::fs::read(&src)?, b"real");
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn copy_move_into_rejects_symlink_and_fifo_without_blocking()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::fs::symlink;
+
+        let src_dir = tempfile::tempdir()?;
+        let dst_dir = tempfile::tempdir()?;
+        let dest = DestinationDir::open(dst_dir.path())?;
+
+        // 1. Symlink to regular file must be rejected by O_NOFOLLOW.
+        let target = src_dir.path().join("target.jpg");
+        std::fs::write(&target, b"secret")?;
+        let link = src_dir.path().join("link.jpg");
+        symlink(&target, &link)?;
+
+        let link_err = copy_move_into(&dest, &link, OsStr::new("link.jpg"));
+        assert!(link_err.is_err(), "copy_move_into must reject symlink");
+        assert!(!dst_dir.path().join("link.jpg").exists());
+        assert!(std::fs::symlink_metadata(&link)?.file_type().is_symlink());
+
+        // 2. Writerless FIFO must fail promptly with InvalidInput (never block).
+        let fifo = src_dir.path().join("pipe.jpg");
+        rustix::fs::mknodat(
+            rustix::fs::CWD,
+            &fifo,
+            rustix::fs::FileType::Fifo,
+            rustix::fs::Mode::from_bits_truncate(0o600),
+            0,
+        )?;
+        let fifo_err = copy_move_into(&dest, &fifo, OsStr::new("pipe.jpg"));
+        assert!(
+            matches!(&fifo_err, Err(e) if e.kind() == std::io::ErrorKind::InvalidInput),
+            "expected InvalidInput for FIFO, got {fifo_err:?}"
+        );
+        assert!(!dst_dir.path().join("pipe.jpg").exists());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn get_file_key_rejects_symlink_and_fifo_without_blocking()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir()?;
+        let regular = dir.path().join("img.jpg");
+        std::fs::write(&regular, b"hello")?;
+        assert!(get_file_key(&regular).is_some());
+
+        let link = dir.path().join("link.jpg");
+        symlink(&regular, &link)?;
+        assert_eq!(get_file_key(&link), None);
+
+        let fifo = dir.path().join("pipe.jpg");
+        rustix::fs::mknodat(
+            rustix::fs::CWD,
+            &fifo,
+            rustix::fs::FileType::Fifo,
+            rustix::fs::Mode::from_bits_truncate(0o600),
+            0,
+        )?;
+        assert_eq!(get_file_key(&fifo), None);
+        assert_eq!(get_file_key(dir.path()), None);
+
+        // Mode-000 regular files must still return a key (used by --view retry-after-chmod)
+        let unreadable = dir.path().join("unreadable.jpg");
+        std::fs::write(&unreadable, b"secret")?;
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&unreadable, std::fs::Permissions::from_mode(0o000))?;
+        let key = get_file_key(&unreadable);
+        std::fs::set_permissions(&unreadable, std::fs::Permissions::from_mode(0o644))?;
+        assert!(key.is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn mix_high_res_file_id_avoids_xor_cancellation() {
+        let a =
+            mix_high_res_file_id(0x1111_2222_3333_4444, 0x1111_2222_3333_4444_0000_0000_0000_0001);
+        let b =
+            mix_high_res_file_id(0x5555_6666_7777_8888, 0x5555_6666_7777_8888_0000_0000_0000_0001);
+        assert_ne!(a, b);
+        // Deterministic across invocations
         assert_eq!(
-            split_command_line("darktable --configdir \"/tmp/my cfg\" '{path}'"),
+            a,
+            mix_high_res_file_id(0x1111_2222_3333_4444, 0x1111_2222_3333_4444_0000_0000_0000_0001)
+        );
+    }
+
+    #[test]
+    fn split_command_line_handles_quotes_spaces_windows_paths_and_errors() {
+        assert_eq!(
+            split_command_line("darktable --configdir \"/tmp/my cfg\" '{path}'").unwrap(),
             vec!["darktable", "--configdir", "/tmp/my cfg", "{path}"]
         );
-        assert!(split_command_line("   ").is_empty());
+        assert!(split_command_line("   ").unwrap().is_empty());
+
+        // Preserves Windows backslashes inside double quotes and unquoted in Windows mode
+        assert_eq!(
+            split_command_line_impl(
+                r#""C:\Program Files\darktable\bin\darktable.exe" C:\imgs\a.jpg {path}"#,
+                true
+            )
+            .unwrap(),
+            vec![r"C:\Program Files\darktable\bin\darktable.exe", r"C:\imgs\a.jpg", "{path}"]
+        );
+
+        // Preserves empty quoted args
+        assert_eq!(split_command_line(r#"cmd "" '' arg"#).unwrap(), vec!["cmd", "", "", "arg"]);
+
+        // Rejects unclosed quotes
+        assert_eq!(
+            split_command_line("darktable \"/unclosed").unwrap_err().kind(),
+            std::io::ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            split_command_line("darktable '/unclosed").unwrap_err().kind(),
+            std::io::ErrorKind::InvalidInput
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn substitute_path_arg_preserves_non_utf8_and_safe_path_prefixes_dash() {
+        use std::os::unix::ffi::OsStrExt as _;
+
+        let raw_path = OsStr::from_bytes(b"/tmp/photo_\xff.jpg");
+        let replaced = substitute_path_arg("--file={path}", raw_path);
+        assert_eq!(replaced.as_bytes(), b"--file=/tmp/photo_\xff.jpg");
+
+        let dash_rel = Path::new("-evil.jpg");
+        assert_eq!(safe_path_arg(dash_rel).as_ref(), Path::new("./-evil.jpg"));
+        let abs = Path::new("/tmp/-ok.jpg");
+        assert_eq!(safe_path_arg(abs).as_ref(), Path::new("/tmp/-ok.jpg"));
     }
 }

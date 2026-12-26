@@ -868,10 +868,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         println!("Pruning entries older than {seconds} seconds from PDQ hash database...");
 
         match ctx.prune(seconds) {
-            Ok((meta_count, hash_count)) => {
+            Ok(stats) => {
                 println!("Success.");
-                println!("  - Removed {meta_count} expired file entries.");
-                println!("  - Removed {hash_count} orphaned hash entries.");
+                println!("  - Removed {} expired file metadata entries.", stats.meta_removed);
+                println!("  - Removed {} orphaned PDQ hash entries.", stats.hash_removed);
+                println!("  - Removed {} orphaned feature entries.", stats.feature_removed);
+                println!("  - Removed {} orphaned coefficient entries.", stats.coeff_removed);
+                println!("  - Removed {} orphaned pixel hash entries.", stats.pixel_removed);
             },
             Err(e) => {
                 eprintln!("Pruning failed: {e}");

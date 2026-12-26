@@ -5,6 +5,8 @@ use std::{
 
 use eframe::egui;
 
+use crate::fileops::DestinationDir;
+
 pub(super) const SLOT_COUNT: usize = 5;
 
 /// Active operation targeted by `Alt+1..5` (and cleared by `Alt+0`).
@@ -66,9 +68,14 @@ pub(super) const fn move_slot_color(slot: u8) -> egui::Color32 {
 }
 
 /// Session-scoped Move bucket queues `[1..=5]` with editable target directories.
+///
+/// While `dialog_open` is true, `opened_dirs` retains an open [`DestinationDir`]
+/// handle for each valid non-empty slot so moves execute against the exact
+/// directory inode/handle confirmed in the dialog (TOCTOU-safe).
 #[derive(Debug, Default)]
 pub(super) struct MoveBucketsState {
     pub dirs: [String; SLOT_COUNT],
+    pub opened_dirs: [Option<DestinationDir>; SLOT_COUNT],
     pub tags: HashMap<PathBuf, u8>,
     pub dialog_open: bool,
 }
@@ -76,7 +83,53 @@ pub(super) struct MoveBucketsState {
 impl MoveBucketsState {
     #[must_use]
     pub fn new(initial_dirs: [String; SLOT_COUNT]) -> Self {
-        Self { dirs: initial_dirs, tags: HashMap::new(), dialog_open: false }
+        Self {
+            dirs: initial_dirs,
+            opened_dirs: std::array::from_fn(|_| None),
+            tags: HashMap::new(),
+            dialog_open: false,
+        }
+    }
+
+    /// Open the Move Buckets dialog and eagerly open [`DestinationDir`] handles
+    /// for every configured non-empty slot.
+    pub fn open_dialog(&mut self) {
+        self.dialog_open = true;
+        self.refresh_opened_dirs();
+    }
+
+    /// Close the Move Buckets dialog and drop all retained directory handles.
+    pub fn close_dialog(&mut self) {
+        self.dialog_open = false;
+        for slot in &mut self.opened_dirs {
+            *slot = None;
+        }
+    }
+
+    /// Re-open the retained [`DestinationDir`] handle for slot index `idx`.
+    pub fn refresh_slot(&mut self, idx: usize) {
+        let Some(dir_str) = self.dirs.get(idx) else {
+            return;
+        };
+        let trimmed = dir_str.trim();
+        let next =
+            if trimmed.is_empty() { None } else { DestinationDir::open(Path::new(trimmed)).ok() };
+        if let Some(slot_ref) = self.opened_dirs.get_mut(idx) {
+            *slot_ref = next;
+        }
+    }
+
+    /// Refresh retained [`DestinationDir`] handles for all slots.
+    pub fn refresh_opened_dirs(&mut self) {
+        for idx in 0..SLOT_COUNT {
+            self.refresh_slot(idx);
+        }
+    }
+
+    /// Take the retained [`DestinationDir`] handle for 1-based `slot`.
+    pub fn take_opened_dir(&mut self, slot: u8) -> Option<DestinationDir> {
+        let idx = usize::from(slot.checked_sub(1)?);
+        self.opened_dirs.get_mut(idx).and_then(Option::take)
     }
 
     #[must_use]
@@ -355,37 +408,43 @@ pub(super) fn render_move_buckets_dialog(
                             .strong()
                             .color(move_slot_color(slot)),
                     );
+                    let mut edited = false;
+                    let mut is_empty_str = true;
                     if let Some(dir_buf) = state.dirs.get_mut(idx) {
-                        ui.add(
+                        let resp = ui.add(
                             egui::TextEdit::singleline(dir_buf)
                                 .desired_width(370.0)
                                 .hint_text("/path/to/destination"),
                         );
-                        let trimmed = dir_buf.trim();
-                        if trimmed.is_empty() {
-                            ui.label(
-                                egui::RichText::new("unset")
-                                    .small()
-                                    .color(egui::Color32::GRAY),
-                            );
-                            if count > 0 {
-                                invalid_queued_slots.push(slot);
-                            }
-                        } else if Path::new(trimmed).is_dir() {
-                            ui.label(
-                                egui::RichText::new("OK")
-                                    .small()
-                                    .color(egui::Color32::LIGHT_GREEN),
-                            );
-                        } else {
-                            ui.label(
-                                egui::RichText::new("missing")
-                                    .small()
-                                    .color(egui::Color32::from_rgb(255, 110, 110)),
-                            );
-                            if count > 0 {
-                                invalid_queued_slots.push(slot);
-                            }
+                        edited = resp.changed();
+                        is_empty_str = dir_buf.trim().is_empty();
+                    }
+                    if edited {
+                        state.refresh_slot(idx);
+                    }
+                    if is_empty_str {
+                        ui.label(
+                            egui::RichText::new("unset")
+                                .small()
+                                .color(egui::Color32::GRAY),
+                        );
+                        if count > 0 {
+                            invalid_queued_slots.push(slot);
+                        }
+                    } else if state.opened_dirs.get(idx).and_then(Option::as_ref).is_some() {
+                        ui.label(
+                            egui::RichText::new("OK")
+                                .small()
+                                .color(egui::Color32::LIGHT_GREEN),
+                        );
+                    } else {
+                        ui.label(
+                            egui::RichText::new("missing")
+                                .small()
+                                .color(egui::Color32::from_rgb(255, 110, 110)),
+                        );
+                        if count > 0 {
+                            invalid_queued_slots.push(slot);
                         }
                     }
                     if count > 0 && ui.small_button("Clear").clicked() {
@@ -465,7 +524,7 @@ pub(super) fn render_move_buckets_dialog(
         });
 
     if close {
-        state.dialog_open = false;
+        state.close_dialog();
     }
     action
 }
