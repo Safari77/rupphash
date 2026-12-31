@@ -14,7 +14,9 @@ mod types;
 pub use gpu::GpuImage;
 pub(super) use gpu::{init_gpu_image_pipeline, upload_gpu_image, upload_gpu_image_8bit};
 pub(super) use histogram::{render_histogram, spawn_histogram_pool};
-pub(super) use loader::{ImageLoadRequest, ImageLoadResponse, spawn_image_loader_pool};
+pub(super) use loader::{
+    ImageLoadRequest, ImageLoadResponse, ImageLoaderConfig, spawn_image_loader_pool,
+};
 pub use lut::{CubeLut3d, LutGpuResource, upload_lut_to_gpu};
 pub(super) use metadata::{LoadedFileMeta, update_file_metadata};
 pub(super) use render::{CompareRenderParams, ImageSource, render_exif, render_image_texture};

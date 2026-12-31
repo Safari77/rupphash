@@ -400,11 +400,14 @@ fn view_and_flatten_scans_include_unreadable_file_and_retry_loads_after_chmod()
     let (mut app, _dummy_rx) = make_test_app(dir.path(), true, vec![canonical_img.clone()])?;
     let gui_cfg = crate::configs::GuiConfig::default();
     let (loader_tx, loader_rx) = crate::gui::image::spawn_image_loader_pool(
-        false,
-        [0u8; 32],
-        crate::db::PaletteConfig::from_gui_config(&gui_cfg),
-        crate::db::HdrConfig::from_gui_config(&gui_cfg),
-        crate::db::PdfConfig::default(),
+        crate::gui::image::ImageLoaderConfig {
+            use_thumbnails: false,
+            content_key: [0u8; 32],
+            palette: crate::db::PaletteConfig::from_gui_config(&gui_cfg),
+            hdr: crate::db::HdrConfig::from_gui_config(&gui_cfg),
+            pdf: crate::db::PdfConfig::default(),
+            svg: crate::db::SvgConfig::default(),
+        },
         Arc::new(AtomicBool::new(false)),
         Arc::new(crate::gui::image::DeepColorCaps::default()),
     );
@@ -582,7 +585,7 @@ fn flatten_refresh_follows_external_rename_by_file_id() -> Result<(), Box<dyn st
 
     let (mut app, _rx) = make_test_app(dir.path(), true, vec![c_canon.clone(), h_canon.clone()])?;
     if let Some(group) = app.state.groups.first_mut() {
-        if let Some(f0) = group.get_mut(0) {
+        if let Some(f0) = group.first_mut() {
             f0.unique_file_id = c_id;
         }
         if let Some(f1) = group.get_mut(1) {
@@ -623,7 +626,7 @@ fn batch_rename_updates_groups_marks_and_tags() -> Result<(), Box<dyn std::error
     let (mut app, _rx) =
         make_test_app(dir.path(), false, vec![p_new.clone(), p_old.clone(), p_cat2.clone()])?;
     if let Some(group) = app.state.groups.first_mut() {
-        if let Some(f0) = group.get_mut(0) {
+        if let Some(f0) = group.first_mut() {
             f0.modified = Timestamp::from_second(2000)?;
             f0.exif_timestamp = Some(2000);
         }

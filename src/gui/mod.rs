@@ -21,4 +21,11 @@ mod timeline;
 
 pub use app::GuiApp;
 
+/// Optional CLI overrides for vector/document rasterization in GUI view mode.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct RenderOverrides {
+    pub pdf_dpi: Option<f32>,
+    pub svg_scale: Option<f32>,
+}
+
 const APP_TITLE: &str = "phdupes";

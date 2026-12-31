@@ -76,12 +76,19 @@ fn deep_to_colorimage(pixels: &DeepPixels, width: u32, height: u32) -> egui::Col
 pub(in crate::gui) type ImageLoadRequest = (PathBuf, usize, usize);
 pub(in crate::gui) type ImageLoadResponse = (ImageLoadRequest, ImageLoadResult);
 
+/// Configuration captured once when spawning the background image loader pool.
+#[derive(Clone, Copy)]
+pub(in crate::gui) struct ImageLoaderConfig {
+    pub use_thumbnails: bool,
+    pub content_key: [u8; 32],
+    pub palette: crate::db::PaletteConfig,
+    pub hdr: crate::db::HdrConfig,
+    pub pdf: crate::db::PdfConfig,
+    pub svg: crate::db::SvgConfig,
+}
+
 pub(in crate::gui) fn spawn_image_loader_pool(
-    use_thumbnails: bool,
-    content_key: [u8; 32],
-    palette_config: crate::db::PaletteConfig,
-    hdr_config: crate::db::HdrConfig,
-    pdf_config: crate::db::PdfConfig,
+    config: ImageLoaderConfig,
     histogram_enabled: Arc<AtomicBool>,
     deep_caps: Arc<DeepColorCaps>,
 ) -> (Sender<ImageLoadRequest>, Receiver<ImageLoadResponse>) {
@@ -96,9 +103,6 @@ pub(in crate::gui) fn spawn_image_loader_pool(
         let hist_flag = Arc::clone(&histogram_enabled);
         let caps = Arc::clone(&deep_caps);
 
-        let pcfg = palette_config;
-        let hcfg = hdr_config;
-        let pdf_cfg = pdf_config;
         thread::spawn(move || {
             while let Ok((path, g_idx, f_idx)) = rx_clone.recv() {
                 // Load & Process (Resize + Orientation)
@@ -144,7 +148,7 @@ pub(in crate::gui) fn spawn_image_loader_pool(
                             Ok((frames, durations, dims, orientation)) => {
                                 // Compute content_hash
                                 let content_hash = {
-                                    let mut hasher = blake3::Hasher::new_keyed(&content_key);
+                                    let mut hasher = blake3::Hasher::new_keyed(&config.content_key);
                                     hasher.update(bytes);
                                     *hasher.finalize().as_bytes()
                                 };
@@ -172,80 +176,82 @@ pub(in crate::gui) fn spawn_image_loader_pool(
                     }
                 }
 
-                let result = match load_and_process_image_with_hash(
-                    &path,
-                    use_thumbnails,
-                    &content_key,
-                    hcfg,
-                    pdf_cfg,
-                    &caps,
-                    prefetched,
-                ) {
-                    Ok((decoded, dims, orientation, content_hash, exif_timestamp)) => {
-                        // Only compute histogram + palette when the overlay is enabled;
-                        // if the user toggles it on later, render_histogram queues the
-                        // miss on the histogram pool rather than decoding inline.
-                        let hist_palette = if hist_flag.load(Ordering::Relaxed) {
-                            // The analysis code works on 8-bit ColorImages; a 10-bit
-                            // decode is unpacked to one here, which costs nothing in
-                            // accuracy since it downsamples to 128x128 anyway.
-                            let (analysis_img, pre_resized) = match &decoded {
-                                DecodedImage::Srgb8(img) => (
-                                    Cow::Borrowed(img),
-                                    img.resolution() != [dims.0 as usize, dims.1 as usize],
-                                ),
-                                DecodedImage::Deep { width, height, pixels } => (
-                                    Cow::Owned(deep_to_colorimage(pixels, *width, *height)),
-                                    *width != dims.0 || *height != dims.1,
-                                ),
+                let result =
+                    match load_and_process_image_with_hash(&path, config, &caps, prefetched) {
+                        Ok((decoded, dims, orientation, content_hash, exif_timestamp)) => {
+                            // Only compute histogram + palette when the overlay is enabled;
+                            // if the user toggles it on later, render_histogram queues the
+                            // miss on the histogram pool rather than decoding inline.
+                            let hist_palette = if hist_flag.load(Ordering::Relaxed) {
+                                // The analysis code works on 8-bit ColorImages; a 10-bit
+                                // decode is unpacked to one here, which costs nothing in
+                                // accuracy since it downsamples to 128x128 anyway.
+                                let (analysis_img, pre_resized) = match &decoded {
+                                    DecodedImage::Srgb8(img) => (
+                                        Cow::Borrowed(img),
+                                        img.resolution() != [dims.0 as usize, dims.1 as usize],
+                                    ),
+                                    DecodedImage::Deep { width, height, pixels } => (
+                                        Cow::Owned(deep_to_colorimage(pixels, *width, *height)),
+                                        *width != dims.0 || *height != dims.1,
+                                    ),
+                                };
+                                let hp = compute_histogram_from_colorimage(
+                                    &analysis_img,
+                                    config.palette,
+                                    pre_resized,
+                                );
+
+                                // Log dominant colors as gamma-encoded sRGB values
+                                let colors_str: Vec<String> = hp
+                                    .palette
+                                    .iter()
+                                    .map(|(c, w)| {
+                                        format!(
+                                            "({}, {}, {} {:.0}%)",
+                                            c.r(),
+                                            c.g(),
+                                            c.b(),
+                                            w * 100.0
+                                        )
+                                    })
+                                    .collect();
+                                eprintln!(
+                                    "[PALETTE] {:?}: [{}]",
+                                    path.file_name().unwrap_or_default(),
+                                    colors_str.join(", ")
+                                );
+
+                                Some(hp)
+                            } else {
+                                None
                             };
-                            let hp =
-                                compute_histogram_from_colorimage(&analysis_img, pcfg, pre_resized);
 
-                            // Log dominant colors as gamma-encoded sRGB values
-                            let colors_str: Vec<String> = hp
-                                .palette
-                                .iter()
-                                .map(|(c, w)| {
-                                    format!("({}, {}, {} {:.0}%)", c.r(), c.g(), c.b(), w * 100.0)
-                                })
-                                .collect();
-                            eprintln!(
-                                "[PALETTE] {:?}: [{}]",
-                                path.file_name().unwrap_or_default(),
-                                colors_str.join(", ")
-                            );
-
-                            Some(hp)
-                        } else {
-                            None
-                        };
-
-                        match decoded {
-                            DecodedImage::Srgb8(img) => ImageLoadResult::Loaded(
-                                img,
-                                dims,
-                                orientation,
-                                content_hash,
-                                exif_timestamp,
-                                hist_palette,
-                            ),
-                            DecodedImage::Deep { width, height, pixels } => {
-                                ImageLoadResult::LoadedDeep {
-                                    pixels,
-                                    width,
-                                    height,
-                                    resolution: dims,
+                            match decoded {
+                                DecodedImage::Srgb8(img) => ImageLoadResult::Loaded(
+                                    img,
+                                    dims,
                                     orientation,
                                     content_hash,
                                     exif_timestamp,
                                     hist_palette,
-                                }
-                            },
-                        }
-                    },
-                    Err(failure) => ImageLoadResult::Failed(failure),
-                };
+                                ),
+                                DecodedImage::Deep { width, height, pixels } => {
+                                    ImageLoadResult::LoadedDeep {
+                                        pixels,
+                                        width,
+                                        height,
+                                        resolution: dims,
+                                        orientation,
+                                        content_hash,
+                                        exif_timestamp,
+                                        hist_palette,
+                                    }
+                                },
+                            }
+                        },
+                        Err(failure) => ImageLoadResult::Failed(failure),
+                    };
                 let _ = tx_clone.send(((path, g_idx, f_idx), result));
             }
         });
@@ -258,10 +264,7 @@ type ProcessedImageWithHash = (DecodedImage, (u32, u32), u8, [u8; 32], Option<i6
 
 fn load_and_process_image_with_hash(
     path: &Path,
-    use_thumbnails: bool,
-    content_key: &[u8; 32],
-    hdr_config: crate::db::HdrConfig,
-    pdf_config: crate::db::PdfConfig,
+    config: ImageLoaderConfig,
     caps: &DeepColorCaps,
     prefetched: Option<Vec<u8>>,
 ) -> Result<ProcessedImageWithHash, ImageLoadFailure> {
@@ -275,7 +278,7 @@ fn load_and_process_image_with_hash(
 
     // Compute content_hash using BLAKE3
     let content_hash = {
-        let mut hasher = blake3::Hasher::new_keyed(content_key);
+        let mut hasher = blake3::Hasher::new_keyed(&config.content_key);
         hasher.update(&bytes);
         *hasher.finalize().as_bytes()
     };
@@ -298,9 +301,10 @@ fn load_and_process_image_with_hash(
     let (img, dims, orientation) = load_and_process_image_from_bytes(
         path,
         &bytes,
-        use_thumbnails,
-        hdr_config,
-        pdf_config,
+        config.use_thumbnails,
+        config.hdr,
+        config.pdf,
+        config.svg,
         caps,
     )
     .map_err(ImageLoadFailure::from_decode_error)?;
@@ -528,6 +532,7 @@ fn load_and_process_image_from_bytes(
     use_thumbnails: bool,
     hdr_config: crate::db::HdrConfig,
     pdf_config: crate::db::PdfConfig,
+    svg_config: crate::db::SvgConfig,
     caps: &DeepColorCaps,
 ) -> Result<(DecodedImage, (u32, u32), u8), String> {
     if is_raw_ext(path) {
@@ -645,11 +650,11 @@ fn load_and_process_image_from_bytes(
 
     let dyn_img = if matches!(
         ext.as_str(),
-        "jpg" | "jpeg" | "jxl" | "pdf" | "tif" | "tiff" | "heic" | "heif"
+        "jpg" | "jpeg" | "jxl" | "pdf" | "svg" | "svgz" | "tif" | "tiff" | "heic" | "heif"
     ) {
         eprintln!("[DEBUG-GUI] attempting scanner decode for {:?}", path);
 
-        match crate::scanner::load_image_fast_with_pdf(path, bytes, pdf_config) {
+        match crate::scanner::load_image_fast_with_configs(path, bytes, pdf_config, svg_config) {
             Ok(dyn_img) => {
                 eprintln!("[DEBUG-GUI] scanner decode SUCCESS for {:?}", path);
                 if matches!(ext.as_str(), "heic" | "heif")

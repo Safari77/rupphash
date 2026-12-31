@@ -46,6 +46,7 @@ mod raw_exif;
 mod scanner;
 mod search_index;
 mod state;
+mod svg_render;
 mod ui;
 
 use rupphash::{exif_extract, exif_types, hamminghash, image_features, pdqhash, position};
@@ -388,6 +389,10 @@ struct Cli {
     #[arg(long, value_name = "DPI")]
     pdf_dpi: Option<f32>,
 
+    /// Uniform rasterization scale for SVG/SVGZ files (0.25-16.0, overrides `[svg].render_scale` in phdupes.toml)
+    #[arg(long, value_name = "SCALE")]
+    svg_scale: Option<f32>,
+
     /// Show all supported EXIF tag names for use in [gui] exif_tags configuration and exit
     #[arg(long)]
     show_exif_tags: bool,
@@ -474,6 +479,18 @@ impl Cli {
                 "PDF render DPI must be between {} and {}. Got {dpi}.",
                 configs::MIN_PDF_RENDER_DPI,
                 configs::MAX_PDF_RENDER_DPI
+            ));
+        }
+
+        if let Some(scale) = self.svg_scale
+            && (!scale.is_finite()
+                || !(configs::MIN_SVG_RENDER_SCALE..=configs::MAX_SVG_RENDER_SCALE)
+                    .contains(&scale))
+        {
+            return Err(format!(
+                "SVG render scale must be between {} and {}. Got {scale}.",
+                configs::MIN_SVG_RENDER_SCALE,
+                configs::MAX_SVG_RENDER_SCALE
             ));
         }
 
@@ -1139,7 +1156,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             args.use_trash,
             args.raw_thumbnails,
             args.view_flatten,
-            args.pdf_dpi,
+            gui::RenderOverrides { pdf_dpi: args.pdf_dpi, svg_scale: args.svg_scale },
         )?
         .with_move_target(args.move_marked.clone())
         .with_slideshow_interval(args.slideshow)
@@ -1158,6 +1175,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let mut ctx = AppContext::with_algorithm(hash_algorithm)?;
         if let Some(dpi) = args.pdf_dpi {
             ctx.pdf_config.render_dpi = dpi;
+        }
+        if let Some(scale) = args.svg_scale {
+            ctx.svg_config.render_scale = scale;
         }
         let (final_groups, final_infos) = if args.view_flatten {
             let (batch_tx, batch_rx) = crossbeam_channel::unbounded::<Vec<FileMetadata>>();
@@ -1203,6 +1223,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut ctx = AppContext::with_algorithm(hash_algorithm)?;
     if let Some(dpi) = args.pdf_dpi {
         ctx.pdf_config.render_dpi = dpi;
+    }
+    if let Some(scale) = args.svg_scale {
+        ctx.svg_config.render_scale = scale;
     }
 
     let dup_sort_order = if let Some(ref cli_sort) = args.sort {
@@ -1488,5 +1511,21 @@ blake3: cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc  pdqhas
         let pdf_dpi_nan =
             Cli::try_parse_from(["phdupes", "--pdf-dpi", "NaN", "."]).expect("should parse");
         assert!(pdf_dpi_nan.validate().is_err());
+
+        let svg_scale_ok =
+            Cli::try_parse_from(["phdupes", "--svg-scale", "2.0", "."]).expect("should parse");
+        assert!(svg_scale_ok.validate().is_ok());
+
+        let svg_scale_low =
+            Cli::try_parse_from(["phdupes", "--svg-scale", "0.1", "."]).expect("should parse");
+        assert!(svg_scale_low.validate().is_err());
+
+        let svg_scale_high =
+            Cli::try_parse_from(["phdupes", "--svg-scale", "20", "."]).expect("should parse");
+        assert!(svg_scale_high.validate().is_err());
+
+        let svg_scale_nan =
+            Cli::try_parse_from(["phdupes", "--svg-scale", "NaN", "."]).expect("should parse");
+        assert!(svg_scale_nan.validate().is_err());
     }
 }

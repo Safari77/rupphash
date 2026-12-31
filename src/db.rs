@@ -26,7 +26,7 @@ use zeroize::{Zeroize, Zeroizing};
 
 pub use crate::configs::{
     ConfigError, GroupingConfig, GuiConfig, HdrConfig, PaletteConfig, PaletteSort, PdfConfig,
-    RenameConfig,
+    RenameConfig, SvgConfig,
 };
 use crate::{
     configs::{
@@ -663,6 +663,7 @@ pub struct AppContext {
     pub gui_config: GuiConfig,
     pub rename_config: RenameConfig,
     pub pdf_config: PdfConfig,
+    pub svg_config: SvgConfig,
     pub locations: HashMap<String, Point<f64>>,
     pub map_providers: HashMap<String, String>,
     pub selected_provider: String,
@@ -1300,6 +1301,7 @@ impl AppContext {
             gui_config: loaded.gui,
             rename_config: loaded.rename,
             pdf_config: loaded.pdf,
+            svg_config: loaded.svg,
             locations: loaded.locations,
             map_providers: loaded.map_providers,
             selected_provider: loaded.selected_provider,
@@ -1354,6 +1356,7 @@ impl AppContext {
             gui_config: GuiConfig::default(),
             rename_config: RenameConfig::default(),
             pdf_config: PdfConfig::default(),
+            svg_config: SvgConfig::default(),
             locations: HashMap::new(),
             map_providers: HashMap::new(),
             selected_provider: String::new(),

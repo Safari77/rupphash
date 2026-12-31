@@ -30,6 +30,7 @@ pub(super) struct ThumbGridState {
     req_tx: Option<Sender<PathBuf>>,
     res_rx: Option<Receiver<DecodeOutcome>>,
     pub pdf_config: crate::db::PdfConfig,
+    pub svg_config: crate::db::SvgConfig,
 }
 
 impl Default for ThumbGridState {
@@ -48,6 +49,7 @@ impl Default for ThumbGridState {
             req_tx: None,
             res_rx: None,
             pdf_config: crate::db::PdfConfig::default(),
+            svg_config: crate::db::SvgConfig::default(),
         }
     }
 }
@@ -130,6 +132,7 @@ impl ThumbGridState {
         let (res_tx, res_rx) = unbounded::<DecodeOutcome>();
         let shared_rx = Arc::new(Mutex::new(req_rx));
         let pdf_config = self.pdf_config;
+        let svg_config = self.svg_config;
 
         for worker_idx in 0..WORKER_COUNT {
             let rx = Arc::clone(&shared_rx);
@@ -152,6 +155,7 @@ impl ThumbGridState {
                             &path,
                             THUMB_GRID_MAX_SIDE,
                             pdf_config,
+                            svg_config,
                         );
                         if tx.send((path, decoded)).is_err() {
                             return;

@@ -24,7 +24,7 @@ use zune_jpeg::JpegDecoder as ZuneDecoder;
 pub use crate::configs::RAW_EXTS;
 use crate::{
     FileMetadata, GroupInfo, GroupStatus,
-    configs::{GroupSortOrder, PdfConfig},
+    configs::{GroupSortOrder, PdfConfig, SvgConfig},
     db::{
         AppContext, CachedCoefficients, DbUpdate, EnrichmentResult, HashValue, compute_meta_key,
         create_feature_update, create_pdq_hash_update,
@@ -51,8 +51,8 @@ const IMAGE_EXTS: &[&str] = &[
     "tiff", "tif", "avif", "heic", "heif", "tga", "pbm", // hayro-jpeg2000
     "jp2", "j2k", // image-extras
     "xbm", "xpm", "ora", "otb", "pcx", "sgi", "wbmp",
-    // hayro pdf, jxl - update also load_image_fast fast path
-    "jxl", "pdf",
+    // hayro pdf, jxl, resvg svg/svgz - update also load_image_fast_with_configs fast path
+    "jxl", "pdf", "svg", "svgz",
 ];
 
 trait BufReadSeek: std::io::BufRead + std::io::Seek {}
@@ -611,13 +611,14 @@ pub fn decode_heic(bytes: &[u8]) -> Result<DynamicImage, String> {
 }
 
 pub fn load_image_fast(path: &Path, bytes: &[u8]) -> Result<image::DynamicImage, String> {
-    load_image_fast_with_pdf(path, bytes, PdfConfig::default())
+    load_image_fast_with_configs(path, bytes, PdfConfig::default(), SvgConfig::default())
 }
 
-pub fn load_image_fast_with_pdf(
+pub fn load_image_fast_with_configs(
     path: &Path,
     bytes: &[u8],
     pdf_config: PdfConfig,
+    svg_config: SvgConfig,
 ) -> Result<image::DynamicImage, String> {
     let ext = path.extension().and_then(|e| e.to_str()).unwrap_or_default();
 
@@ -741,6 +742,11 @@ pub fn load_image_fast_with_pdf(
                 img_debug!("[pdf] decode failed: {}", _e);
             },
         );
+    } else if ext.eq_ignore_ascii_case("svg") || ext.eq_ignore_ascii_case("svgz") {
+        img_debug!("[svg] attempting resvg decode");
+        return crate::svg_render::render_svg(bytes, svg_config, mem_limit).inspect_err(|_e| {
+            img_debug!("[svg] decode failed: {}", _e);
+        });
     } else if ext.eq_ignore_ascii_case("tif") || ext.eq_ignore_ascii_case("tiff") {
         use std::io::Cursor;
 
@@ -948,7 +954,12 @@ pub fn get_supported_exif_tags() -> Vec<(&'static str, &'static str)> {
     ]
 }
 
-fn get_resolution(path: &Path, bytes: Option<&[u8]>, pdf_config: PdfConfig) -> Option<(u32, u32)> {
+fn get_resolution(
+    path: &Path,
+    bytes: Option<&[u8]>,
+    pdf_config: PdfConfig,
+    svg_config: SvgConfig,
+) -> Option<(u32, u32)> {
     // 1. Handle RAW images
     if is_raw_ext(path) {
         let data_cow;
@@ -1010,6 +1021,23 @@ fn get_resolution(path: &Path, bytes: Option<&[u8]>, pdf_config: PdfConfig) -> O
                 },
             };
             return crate::pdf_render::pdf_first_page_resolution(data_slice, pdf_config);
+        }
+
+        // 2.7 Handle SVG/SVGZ dimensions without full rasterization
+        if ext.eq_ignore_ascii_case("svg") || ext.eq_ignore_ascii_case("svgz") {
+            let data_cow;
+            let data_slice = match bytes {
+                Some(b) => b,
+                None => {
+                    data_cow = fs::read(path).ok()?;
+                    &data_cow
+                },
+            };
+            return crate::svg_render::svg_resolution(
+                data_slice,
+                svg_config,
+                get_image_memory_limit(),
+            );
         }
     }
 
@@ -1318,8 +1346,13 @@ pub fn scan_and_group(
                                 load_image_fast(Path::new("raw_thumb.jpg"), &thumb.data).ok();
                         }
                     } else {
-                        img_for_hashing =
-                            load_image_fast_with_pdf(path, b, ctx_ref.pdf_config).ok();
+                        img_for_hashing = load_image_fast_with_configs(
+                            path,
+                            b,
+                            ctx_ref.pdf_config,
+                            ctx_ref.svg_config,
+                        )
+                        .ok();
                     }
 
                     if let Some(img) = &img_for_hashing {
@@ -1396,7 +1429,8 @@ pub fn scan_and_group(
                             new_coeffs = Some((ck, cached_coeffs));
                         }
                     } else if resolution.is_none() && !is_raw {
-                        resolution = get_resolution(path, Some(b), ctx_ref.pdf_config);
+                        resolution =
+                            get_resolution(path, Some(b), ctx_ref.pdf_config, ctx_ref.svg_config);
                     }
                 }
 
@@ -2910,7 +2944,12 @@ pub struct PdqHashResult {
 }
 
 /// Decode an image for PDQ hashing, matching `scan_and_group`'s RAW thumbnail strategy.
-fn decode_image_for_pdq(path: &Path, bytes: &[u8], pdf_config: PdfConfig) -> Option<DynamicImage> {
+fn decode_image_for_pdq(
+    path: &Path,
+    bytes: &[u8],
+    pdf_config: PdfConfig,
+    svg_config: SvgConfig,
+) -> Option<DynamicImage> {
     if is_raw_ext(path) {
         if let Ok(mut raw) = rsraw::RawImage::open(bytes)
             && let Ok(thumbs) = raw.extract_thumbs()
@@ -2923,7 +2962,7 @@ fn decode_image_for_pdq(path: &Path, bytes: &[u8], pdf_config: PdfConfig) -> Opt
         }
         None
     } else {
-        load_image_fast_with_pdf(path, bytes, pdf_config).ok()
+        load_image_fast_with_configs(path, bytes, pdf_config, svg_config).ok()
     }
 }
 
@@ -2985,7 +3024,7 @@ pub fn compute_pdq_for_file(
     };
 
     let content_hash = *blake3::keyed_hash(&ctx.content_key, &bytes).as_bytes();
-    let Some(img) = decode_image_for_pdq(path, &bytes, ctx.pdf_config) else {
+    let Some(img) = decode_image_for_pdq(path, &bytes, ctx.pdf_config, ctx.svg_config) else {
         return PdqHashResult {
             unique_file_id,
             pdqhash: None,
@@ -3237,6 +3276,8 @@ mod tests {
         assert!(is_raw_ext(Path::new("photo.CR3")));
         assert!(!is_raw_ext(Path::new("photo.JPG")));
         assert!(is_image_ext(Path::new("photo.JXL")));
+        assert!(is_image_ext(Path::new("icon.SVG")));
+        assert!(is_image_ext(Path::new("diagram.svgz")));
         assert!(!is_image_ext(Path::new("notes.txt")));
     }
 

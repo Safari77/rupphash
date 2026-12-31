@@ -822,13 +822,21 @@ impl GuiApp {
         let color_img = if let Some(buf) = self.pixel_cache.get(path) {
             Ok(buf.to_color_image())
         } else {
-            image::open(path)
+            std::fs::read(path)
+                .map_err(|e| e.to_string())
+                .and_then(|bytes| {
+                    crate::scanner::load_image_fast_with_configs(
+                        path,
+                        &bytes,
+                        self.ctx.pdf_config,
+                        self.ctx.svg_config,
+                    )
+                })
                 .map(|dyn_img| {
                     let rgba = dyn_img.to_rgba8();
                     let size = [rgba.width() as usize, rgba.height() as usize];
                     eframe::egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw())
                 })
-                .map_err(|e| e.to_string())
         };
 
         match color_img {

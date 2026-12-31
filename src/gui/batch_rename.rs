@@ -337,6 +337,7 @@ pub(super) struct BatchRenameState {
     thumb_req_tx: Option<Sender<PathBuf>>,
     thumb_res_rx: Option<Receiver<ThumbWorkerResult>>,
     pub(super) pdf_config: crate::db::PdfConfig,
+    pub(super) svg_config: crate::db::SvgConfig,
 }
 
 impl Default for BatchRenameState {
@@ -380,6 +381,7 @@ impl BatchRenameState {
             thumb_req_tx: None,
             thumb_res_rx: None,
             pdf_config: crate::db::PdfConfig::default(),
+            svg_config: crate::db::SvgConfig::default(),
         }
     }
 
@@ -645,6 +647,7 @@ impl BatchRenameState {
         let (res_tx, res_rx) = crossbeam_channel::unbounded::<ThumbWorkerResult>();
         let egui_ctx = ctx.clone();
         let pdf_config = self.pdf_config;
+        let svg_config = self.svg_config;
 
         let spawned =
             std::thread::Builder::new().name("phdupes-rename-thumb".to_string()).spawn(move || {
@@ -665,6 +668,7 @@ impl BatchRenameState {
                         &target,
                         PREVIEW_THUMB_MAX_SIDE,
                         pdf_config,
+                        svg_config,
                     );
                     if res_tx.send((target, Some(decoded))).is_err() {
                         break;

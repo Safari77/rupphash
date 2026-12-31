@@ -71,21 +71,25 @@ impl GuiApp {
         let palette_config = crate::db::PaletteConfig::from_gui_config(&ctx.gui_config);
         let hdr_config = crate::db::HdrConfig::from_gui_config(&ctx.gui_config);
         let pdf_config = ctx.pdf_config;
+        let svg_config = ctx.svg_config;
         let histogram_enabled = Arc::new(AtomicBool::new(false));
 
         // Populated in run() once the swapchain format and device features are known.
         let deep_caps = Arc::new(crate::gui::image::DeepColorCaps::default());
         let (tx, rx) = crate::gui::image::spawn_image_loader_pool(
-            use_raw_thumbnails,
-            ctx.content_key,
-            palette_config,
-            hdr_config,
-            pdf_config,
+            crate::gui::image::ImageLoaderConfig {
+                use_thumbnails: use_raw_thumbnails,
+                content_key: ctx.content_key,
+                palette: palette_config,
+                hdr: hdr_config,
+                pdf: pdf_config,
+                svg: svg_config,
+            },
             Arc::clone(&histogram_enabled),
             Arc::clone(&deep_caps),
         );
         let (histogram_request_tx, histogram_result_rx) =
-            crate::gui::image::spawn_histogram_pool(palette_config, pdf_config);
+            crate::gui::image::spawn_histogram_pool(palette_config, pdf_config, svg_config);
 
         // panel_width is saved in logical points (after font_scale applied)
         let panel_width = ctx.gui_config.panel_width.unwrap_or(450.0);
@@ -223,6 +227,7 @@ impl GuiApp {
                     initial_rename_prefixes,
                 );
                 br.pdf_config = pdf_config;
+                br.svg_config = svg_config;
                 br
             },
             alt_tag_mode: crate::gui::alt_modes::AltTagMode::default(),
@@ -231,11 +236,13 @@ impl GuiApp {
             thumb_grid: {
                 let mut tg = crate::gui::thumb_grid::ThumbGridState::default();
                 tg.pdf_config = pdf_config;
+                tg.svg_config = svg_config;
                 tg
             },
             sharpness: {
                 let mut sh = crate::gui::sharpness::SharpnessState::default();
                 sh.pdf_config = pdf_config;
+                sh.svg_config = svg_config;
                 sh
             },
             pdf_browser: crate::gui::pdf_browser::PdfBrowserState::new(pdf_config),
@@ -284,7 +291,7 @@ impl GuiApp {
         use_trash: bool,
         use_raw_thumbnails: bool,
         view_flatten: bool,
-        pdf_dpi_override: Option<f32>,
+        render_overrides: crate::gui::RenderOverrides,
     ) -> anyhow::Result<Self> {
         let mut state = AppState::new(
             Vec::new(),
@@ -330,8 +337,11 @@ impl GuiApp {
         };
 
         let mut ctx = crate::db::AppContext::new()?;
-        if let Some(dpi) = pdf_dpi_override {
+        if let Some(dpi) = render_overrides.pdf_dpi {
             ctx.pdf_config.render_dpi = dpi;
+        }
+        if let Some(scale) = render_overrides.svg_scale {
+            ctx.svg_config.render_scale = scale;
         }
         let mut app = Self::from_parts(ctx, state, scan_config, use_raw_thumbnails);
 

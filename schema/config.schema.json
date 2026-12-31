@@ -143,6 +143,19 @@
         "null"
       ],
       "default": null
+    },
+    "svg": {
+      "description": "SVG rasterization settings (`[svg]`).",
+      "allOf": [
+        {
+          "$ref": "#/definitions/SvgConfig"
+        }
+      ],
+      "default": {
+        "max_render_side": 8192,
+        "min_render_side": 512,
+        "render_scale": 1.0
+      }
     }
   },
   "additionalProperties": false,
@@ -547,6 +560,37 @@
           "description": "Combine multiple search terms with logical OR instead of AND (default: `false`).",
           "type": "boolean",
           "default": false
+        }
+      },
+      "additionalProperties": false
+    },
+    "SvgConfig": {
+      "description": "SVG rasterization settings (`[svg]`).",
+      "type": "object",
+      "properties": {
+        "max_render_side": {
+          "description": "Maximum longer-side pixel dimension for rasterized SVGs (`64..=16384`, default: `8192`). Larger SVGs scale down proportionally to fit.",
+          "type": "integer",
+          "format": "uint32",
+          "default": 8192,
+          "maximum": 16384,
+          "minimum": 64
+        },
+        "min_render_side": {
+          "description": "Minimum longer-side pixel dimension when rasterizing small SVGs such as icons (`0..=8192`, default: `512`; `0` disables upscaling).",
+          "type": "integer",
+          "format": "uint32",
+          "default": 512,
+          "maximum": 8192,
+          "minimum": 0
+        },
+        "render_scale": {
+          "description": "Uniform rasterization scale multiplier applied to the SVG's intrinsic CSS pixel size (`0.25..=16.0`, default: `1.0`).",
+          "type": "number",
+          "format": "float",
+          "default": 1.0,
+          "maximum": 16.0,
+          "minimum": 0.25
         }
       },
       "additionalProperties": false

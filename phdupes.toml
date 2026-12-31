@@ -183,6 +183,23 @@ native_image_resolution = true
 # Range: >= 0 | Default: 1024
 page_cache_mb = 1024
 
+# SVG rasterization settings (`[svg]`).
+[svg]
+# Uniform rasterization scale multiplier applied to the SVG's intrinsic CSS
+# pixel size (CSS reference DPI is fixed at 96).
+# Range: 0.25..=16.0 | Default: 1.0 | CLI override: --svg-scale <SCALE>
+render_scale = 1.0
+
+# Minimum longer-side pixel dimension when rasterizing small SVGs (e.g. icons).
+# Set to 0 to disable upscaling and keep intrinsic dimensions.
+# Range: 0..=8192 | Default: 512
+min_render_side = 512
+
+# Maximum longer-side pixel dimension for rasterized SVGs. Larger SVGs scale
+# down proportionally to fit within this bound.
+# Range: 64..=16384 | Default: 8192
+max_render_side = 8192
+
 # Named reference GPS coordinates used for distance and bearing search queries
 # (e.g. `near:home:10km`). Supports both `{ lat = ..., lon = ... }` and
 # `[lon, lat]` (note longitude-first order in the array form).

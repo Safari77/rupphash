@@ -507,6 +507,7 @@ pub(super) struct SharpnessState {
     job_tx: Option<mpsc::Sender<SharpnessJob>>,
     res_rx: Option<mpsc::Receiver<SharpnessResult>>,
     pub pdf_config: crate::db::PdfConfig,
+    pub svg_config: crate::db::SvgConfig,
 }
 
 impl SharpnessState {
@@ -548,6 +549,7 @@ impl SharpnessState {
         let (job_tx, job_rx) = mpsc::channel::<SharpnessJob>();
         let (res_tx, res_rx) = mpsc::channel::<SharpnessResult>();
         let pdf_config = self.pdf_config;
+        let svg_config = self.svg_config;
 
         let _ = thread::Builder::new().name("phdupes-sharpness".to_string()).spawn(move || {
             let mut decoded_cache: HashMap<PathBuf, GrayBuf> = HashMap::new();
@@ -565,8 +567,12 @@ impl SharpnessState {
 
                 for p in &job.paths {
                     if !decoded_cache.contains_key(p)
-                        && let Ok(color_img) =
-                            super::image::load_preview_thumbnail(p, ANALYSIS_MAX_SIDE, pdf_config)
+                        && let Ok(color_img) = super::image::load_preview_thumbnail(
+                            p,
+                            ANALYSIS_MAX_SIDE,
+                            pdf_config,
+                            svg_config,
+                        )
                     {
                         decoded_cache.insert(p.clone(), GrayBuf::from_color_image(&color_img));
                     }

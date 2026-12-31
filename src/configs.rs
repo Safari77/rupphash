@@ -20,6 +20,14 @@ pub const DEFAULT_PDF_RENDER_DPI: f32 = 144.0;
 pub const MIN_PDF_RENDER_DPI: f32 = 18.0;
 pub const MAX_PDF_RENDER_DPI: f32 = 1200.0;
 pub const DEFAULT_PDF_PAGE_CACHE_MB: u32 = 1024;
+pub const DEFAULT_SVG_RENDER_SCALE: f32 = 1.0;
+pub const MIN_SVG_RENDER_SCALE: f32 = 0.25;
+pub const MAX_SVG_RENDER_SCALE: f32 = 16.0;
+pub const DEFAULT_SVG_MIN_RENDER_SIDE: u32 = 512;
+pub const MAX_SVG_MIN_RENDER_SIDE: u32 = 8192;
+pub const DEFAULT_SVG_MAX_RENDER_SIDE: u32 = 8192;
+pub const MIN_SVG_MAX_RENDER_SIDE: u32 = 64;
+pub const MAX_SVG_MAX_RENDER_SIDE: u32 = 16384;
 
 /// Supported camera RAW file extensions (lowercase, without leading dot).
 pub const RAW_EXTS: &[&str] = &[
@@ -405,6 +413,59 @@ impl PdfConfig {
     #[must_use]
     pub fn effective_scale(self) -> f64 {
         f64::from(self.effective_dpi()) / 72.0
+    }
+}
+
+/// SVG rasterization settings (`[svg]`).
+#[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct SvgConfig {
+    /// Uniform rasterization scale multiplier applied to the SVG's intrinsic CSS pixel size (`0.25..=16.0`, default: `1.0`).
+    #[schemars(range(min = 0.25, max = 16.0))]
+    pub render_scale: f32,
+    /// Minimum longer-side pixel dimension when rasterizing small SVGs such as icons (`0..=8192`, default: `512`; `0` disables upscaling).
+    #[schemars(range(min = 0, max = 8192))]
+    pub min_render_side: u32,
+    /// Maximum longer-side pixel dimension for rasterized SVGs (`64..=16384`, default: `8192`). Larger SVGs scale down proportionally to fit.
+    #[schemars(range(min = 64, max = 16384))]
+    pub max_render_side: u32,
+}
+
+impl Default for SvgConfig {
+    fn default() -> Self {
+        Self {
+            render_scale: DEFAULT_SVG_RENDER_SCALE,
+            min_render_side: DEFAULT_SVG_MIN_RENDER_SIDE,
+            max_render_side: DEFAULT_SVG_MAX_RENDER_SIDE,
+        }
+    }
+}
+
+impl SvgConfig {
+    /// Effective render scale clamped to `MIN_SVG_RENDER_SCALE..=MAX_SVG_RENDER_SCALE`, falling
+    /// back to `DEFAULT_SVG_RENDER_SCALE` if non-finite.
+    #[must_use]
+    pub fn effective_scale(self) -> f64 {
+        let clamped = if self.render_scale.is_finite() {
+            self.render_scale.clamp(MIN_SVG_RENDER_SCALE, MAX_SVG_RENDER_SCALE)
+        } else {
+            DEFAULT_SVG_RENDER_SCALE
+        };
+        f64::from(clamped)
+    }
+
+    /// Effective maximum longer-side pixel dimension clamped to
+    /// `MIN_SVG_MAX_RENDER_SIDE..=MAX_SVG_MAX_RENDER_SIDE`.
+    #[must_use]
+    pub fn effective_max_side(self) -> u32 {
+        self.max_render_side.clamp(MIN_SVG_MAX_RENDER_SIDE, MAX_SVG_MAX_RENDER_SIDE)
+    }
+
+    /// Effective minimum longer-side pixel dimension clamped to
+    /// `0..=MAX_SVG_MIN_RENDER_SIDE` and capped at [`Self::effective_max_side`].
+    #[must_use]
+    pub fn effective_min_side(self) -> u32 {
+        self.min_render_side.min(MAX_SVG_MIN_RENDER_SIDE).min(self.effective_max_side())
     }
 }
 
@@ -800,6 +861,9 @@ pub struct Config {
     /// PDF rasterization settings (`[pdf]`).
     #[serde(default)]
     pdf: PdfConfig,
+    /// SVG rasterization settings (`[svg]`).
+    #[serde(default)]
+    svg: SvgConfig,
     /// Named reference GPS coordinates used for distance/bearing search queries (`[locations]`).
     #[serde(default)]
     locations: HashMap<String, LocationOption>,
@@ -859,6 +923,7 @@ pub struct LoadedConfig {
     pub gui: GuiConfig,
     pub rename: RenameConfig,
     pub pdf: PdfConfig,
+    pub svg: SvgConfig,
     pub locations: HashMap<String, Point<f64>>,
     pub map_providers: HashMap<String, String>,
     pub selected_provider: String,
@@ -1005,6 +1070,7 @@ pub fn load_or_init_config() -> Result<LoadedConfig, ConfigError> {
             gui: GuiConfig::default(),
             rename: RenameConfig::default(),
             pdf: PdfConfig::default(),
+            svg: SvgConfig::default(),
             locations: HashMap::new(),
             map_providers: default_map_providers(),
             selected_provider: Some("OpenStreetMap".to_string()),
@@ -1037,6 +1103,7 @@ pub fn load_or_init_config() -> Result<LoadedConfig, ConfigError> {
         gui: mem::take(&mut cfg.gui),
         rename: mem::take(&mut cfg.rename),
         pdf: cfg.pdf,
+        svg: cfg.svg,
         locations,
         map_providers,
         selected_provider,
@@ -1175,6 +1242,7 @@ mod tests {
             gui: GuiConfig::default(),
             rename: RenameConfig::default(),
             pdf: PdfConfig::default(),
+            svg: SvgConfig::default(),
             locations: HashMap::new(),
             map_providers: default_map_providers(),
             selected_provider: Some("OpenStreetMap".to_string()),
@@ -1227,6 +1295,7 @@ extensions = ["png", "jpg"]
             gui: GuiConfig::default(),
             rename: RenameConfig::default(),
             pdf: PdfConfig::default(),
+            svg: SvgConfig::default(),
             locations: HashMap::new(),
             map_providers: default_map_providers(),
             selected_provider: Some("OpenStreetMap".to_string()),
@@ -1262,6 +1331,7 @@ extensions = ["png", "jpg"]
             gui: GuiConfig::default(),
             rename: RenameConfig::default(),
             pdf: PdfConfig::default(),
+            svg: SvgConfig::default(),
             locations: HashMap::new(),
             map_providers: default_map_providers(),
             selected_provider: Some("OpenStreetMap".to_string()),
@@ -1309,6 +1379,64 @@ extensions = ["png", "jpg"]
         assert!(cfg.saved_searches.contains_key("Golden Hour 4+"));
         assert!(!cfg.rename.prefixes.is_empty());
         assert_eq!(cfg.pdf, PdfConfig::default());
+        assert_eq!(cfg.svg, SvgConfig::default());
+        Ok(())
+    }
+
+    #[test]
+    fn svg_config_defaults_clamping_and_validation() -> Result<(), Box<dyn std::error::Error>> {
+        let minimal = format!("master_key = \"{}\"\n", "11".repeat(32));
+        let parsed = parse_and_validate_config_str(Path::new("phdupes.toml"), &minimal)?;
+        assert_eq!(parsed.svg, SvgConfig::default());
+        assert!((parsed.svg.effective_scale() - 1.0).abs() < 1e-6);
+        assert_eq!(parsed.svg.effective_min_side(), DEFAULT_SVG_MIN_RENDER_SIDE);
+        assert_eq!(parsed.svg.effective_max_side(), DEFAULT_SVG_MAX_RENDER_SIDE);
+
+        let custom = format!(
+            "master_key = \"{}\"\n[svg]\nrender_scale = 2.5\nmin_render_side = 0\nmax_render_side = 4096\n",
+            "22".repeat(32)
+        );
+        let parsed = parse_and_validate_config_str(Path::new("phdupes.toml"), &custom)?;
+        assert_eq!(parsed.svg.render_scale, 2.5);
+        assert_eq!(parsed.svg.min_render_side, 0);
+        assert_eq!(parsed.svg.max_render_side, 4096);
+        assert!((parsed.svg.effective_scale() - 2.5).abs() < 1e-6);
+        assert_eq!(parsed.svg.effective_min_side(), 0);
+        assert_eq!(parsed.svg.effective_max_side(), 4096);
+
+        // Out-of-range and non-finite values clamp safely, and min cannot exceed max.
+        assert!(
+            (SvgConfig { render_scale: 0.01, ..SvgConfig::default() }.effective_scale()
+                - f64::from(MIN_SVG_RENDER_SCALE))
+            .abs()
+                < 1e-6
+        );
+        assert!(
+            (SvgConfig { render_scale: 100.0, ..SvgConfig::default() }.effective_scale()
+                - f64::from(MAX_SVG_RENDER_SCALE))
+            .abs()
+                < 1e-6
+        );
+        assert!(
+            (SvgConfig { render_scale: f32::NAN, ..SvgConfig::default() }.effective_scale()
+                - f64::from(DEFAULT_SVG_RENDER_SCALE))
+            .abs()
+                < 1e-6
+        );
+        let inverted = SvgConfig { render_scale: 1.0, min_render_side: 2048, max_render_side: 256 };
+        assert_eq!(inverted.effective_max_side(), 256);
+        assert_eq!(inverted.effective_min_side(), 256);
+        assert_eq!(
+            SvgConfig { max_render_side: 1, ..SvgConfig::default() }.effective_max_side(),
+            MIN_SVG_MAX_RENDER_SIDE
+        );
+        assert_eq!(
+            SvgConfig { max_render_side: 99_999, ..SvgConfig::default() }.effective_max_side(),
+            MAX_SVG_MAX_RENDER_SIDE
+        );
+
+        let bad = format!("master_key = \"{}\"\n[svg]\nbogus = 123\n", "33".repeat(32));
+        assert!(parse_and_validate_config_str(Path::new("phdupes.toml"), &bad).is_err());
         Ok(())
     }
 
@@ -1395,6 +1523,7 @@ extensions = ["png", "jpg"]
             gui: GuiConfig::default(),
             rename: RenameConfig::default(),
             pdf: PdfConfig::default(),
+            svg: SvgConfig::default(),
             locations: HashMap::new(),
             map_providers: default_map_providers(),
             selected_provider: Some("OpenStreetMap".to_string()),

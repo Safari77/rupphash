@@ -34,6 +34,7 @@ tiff = "0.11"
 jiff = { version = "1.1", features = ["serde"] }
 jpeg-decoder = "0.3"
 jxl-oxide = { version = "0.12", features = ["moxcms", "image"] }
+resvg = { version = "0.50", default-features = false, features = ["raster-images"] }
 exif = { git = "https://github.com/kamadak/exif-rs", rev = "7cb491cd22aa4a586f37c0c0c3ef5c9ae207d337" }
 libc = "0.2"
 libheif-rs = { version = "3.1", features = ["image"] }
@@ -140,7 +141,9 @@ windows-sys = { version = "0.61", features = [
 ] }
 
 [features]
-default = []
+default = ["svg-text"]
+# Enable SVG <text> rendering with system fonts via resvg/usvg (fontdb, harfrust, unicode-*).
+svg-text = ["resvg/text", "resvg/system-fonts", "resvg/memmap-fonts"]
 # To include the Sarasa font into binary, copy it to assets/fonts/Sarasa-Regular.ttc
 # and run cargo build --release --features embed-fonts
 embed-fonts = []

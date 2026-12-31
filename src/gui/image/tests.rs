@@ -78,11 +78,14 @@ fn loader_pool_reports_permission_denied_then_loads_after_chmod()
 
     let gui_cfg = crate::configs::GuiConfig::default();
     let (tx, rx) = spawn_image_loader_pool(
-        false,
-        [0u8; 32],
-        crate::db::PaletteConfig::from_gui_config(&gui_cfg),
-        crate::db::HdrConfig::from_gui_config(&gui_cfg),
-        crate::db::PdfConfig::default(),
+        ImageLoaderConfig {
+            use_thumbnails: false,
+            content_key: [0u8; 32],
+            palette: crate::db::PaletteConfig::from_gui_config(&gui_cfg),
+            hdr: crate::db::HdrConfig::from_gui_config(&gui_cfg),
+            pdf: crate::db::PdfConfig::default(),
+            svg: crate::db::SvgConfig::default(),
+        },
         Arc::new(AtomicBool::new(false)),
         Arc::new(DeepColorCaps::default()),
     );
@@ -127,8 +130,35 @@ fn load_preview_thumbnail_downscales_and_preserves_aspect() -> Result<(), Box<dy
     let img = image::RgbImage::from_pixel(400, 200, image::Rgb([40, 120, 200]));
     img.save(&img_path)?;
 
-    let thumb = load_preview_thumbnail(&img_path, 100, crate::db::PdfConfig::default())
-        .map_err(std::io::Error::other)?;
+    let thumb = load_preview_thumbnail(
+        &img_path,
+        100,
+        crate::db::PdfConfig::default(),
+        crate::db::SvgConfig::default(),
+    )
+    .map_err(std::io::Error::other)?;
+    assert_eq!(thumb.resolution(), [100, 50]);
+    Ok(())
+}
+
+#[test]
+fn load_preview_thumbnail_decodes_svg() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let svg_path = dir.path().join("badge.svg");
+    std::fs::write(
+        &svg_path,
+        br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 200 100">
+            <rect width="200" height="100" fill="rgb(20,140,220)" />
+        </svg>"#,
+    )?;
+
+    let thumb = load_preview_thumbnail(
+        &svg_path,
+        100,
+        crate::db::PdfConfig::default(),
+        crate::db::SvgConfig::default(),
+    )
+    .map_err(std::io::Error::other)?;
     assert_eq!(thumb.resolution(), [100, 50]);
     Ok(())
 }

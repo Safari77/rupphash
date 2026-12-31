@@ -317,6 +317,7 @@ fn compute_histogram_from_image(
     path: &Path,
     palette_config: crate::db::PaletteConfig,
     pdf_config: crate::db::PdfConfig,
+    svg_config: crate::db::SvgConfig,
 ) -> Option<HistPalette> {
     let ext = path
         .extension()
@@ -325,9 +326,13 @@ fn compute_histogram_from_image(
         .unwrap_or_default();
 
     // Fast path for formats the `image` crate doesn't support natively
-    if matches!(ext.as_str(), "heic" | "heif" | "jp2" | "j2k" | "jxl" | "pdf" | "tif" | "tiff") {
+    if matches!(
+        ext.as_str(),
+        "heic" | "heif" | "jp2" | "j2k" | "jxl" | "pdf" | "svg" | "svgz" | "tif" | "tiff"
+    ) {
         if let Ok(bytes) = std::fs::read(path) {
-            match crate::scanner::load_image_fast_with_pdf(path, &bytes, pdf_config) {
+            match crate::scanner::load_image_fast_with_configs(path, &bytes, pdf_config, svg_config)
+            {
                 Ok(dyn_img) => {
                     // Explicit return here exits the function early with our data
                     return Some(compute_histogram_from_dynamic_image(&dyn_img, palette_config));
@@ -484,6 +489,7 @@ fn compute_histogram_from_raw(
 pub(in crate::gui) fn spawn_histogram_pool(
     palette_config: crate::db::PaletteConfig,
     pdf_config: crate::db::PdfConfig,
+    svg_config: crate::db::SvgConfig,
 ) -> (Sender<PathBuf>, Receiver<(PathBuf, Option<HistPalette>)>) {
     let (tx, rx) = unbounded::<PathBuf>();
     let (result_tx, result_rx) = unbounded();
@@ -495,12 +501,13 @@ pub(in crate::gui) fn spawn_histogram_pool(
         let tx_clone = result_tx.clone();
         let pcfg = palette_config;
         let pdf_cfg = pdf_config;
+        let svg_cfg = svg_config;
         thread::spawn(move || {
             while let Ok(path) = rx_clone.recv() {
                 let data = if is_raw_ext(&path) {
                     compute_histogram_from_raw(&path, pcfg)
                 } else {
-                    compute_histogram_from_image(&path, pcfg, pdf_cfg)
+                    compute_histogram_from_image(&path, pcfg, pdf_cfg, svg_cfg)
                 };
 
                 if let Some(ref d) = data {
